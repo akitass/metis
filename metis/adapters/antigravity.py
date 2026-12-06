@@ -1,0 +1,185 @@
+"""Antigravity harness adapter (`.agents/hooks.json` and event payload translation)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from metis.adapters import (
+    NormalizedPreInvocationEvent,
+    NormalizedSessionStartEvent,
+    NormalizedStopEvent,
+    clean_prompt_query,
+    format_python_command_for_shell,
+)
+
+ANTIGRAVITY_HOOK_KEY = "metis-memory"
+HOOK_COMMAND_MARKER = "metis hook"
+
+
+def _extract_candidates(payload: dict[str, Any]) -> tuple[str, ...]:
+    if not isinstance(payload, dict):
+        return ()
+    out: list[str] = []
+    cwd_val = payload.get("cwd")
+    if isinstance(cwd_val, str) and cwd_val.strip():
+        out.append(cwd_val)
+    ws_paths = payload.get("workspacePaths")
+    if isinstance(ws_paths, list):
+        for item in ws_paths:
+            if isinstance(item, str) and item.strip():
+                out.append(item)
+    return tuple(out)
+
+
+def _is_first_turn_from_invocation_num(payload: dict[str, Any]) -> bool:
+    """Translate Antigravity's `invocationNum` into harness-agnostic `is_first_turn`."""
+    if not isinstance(payload, dict):
+        return True
+    raw = payload.get("invocationNum")
+    if raw is None or isinstance(raw, bool):
+        return True
+    if isinstance(raw, (int, float)):
+        return raw <= 1
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return True
+        try:
+            return float(stripped) <= 1
+        except ValueError:
+            return True
+    return True
+
+
+class AntigravityAdapter:
+    """Translates Antigravity lifecycle hooks to and from Metis normalized events."""
+
+    name = "antigravity"
+
+    def parse_session_start(self, payload: dict[str, Any]) -> NormalizedSessionStartEvent:
+        return NormalizedSessionStartEvent(vault_candidates=_extract_candidates(payload))
+
+    def format_session_start(self, context: str) -> dict[str, Any]:
+        if not context.strip():
+            return {}
+        return {
+            "injectSteps": [
+                {
+                    "systemMessage": {
+                        "systemMessage": context,
+                    }
+                }
+            ]
+        }
+
+    def parse_pre_invocation(self, payload: dict[str, Any]) -> NormalizedPreInvocationEvent:
+        if not isinstance(payload, dict):
+            return NormalizedPreInvocationEvent()
+        query = clean_prompt_query(
+            payload.get("lastUserInput") or payload.get("query") or payload.get("prompt")
+        )
+        return NormalizedPreInvocationEvent(
+            query=query,
+            is_first_turn=_is_first_turn_from_invocation_num(payload),
+            vault_candidates=_extract_candidates(payload),
+        )
+
+    def format_pre_invocation(self, context: str) -> dict[str, Any]:
+        if not context.strip():
+            return {}
+        return {
+            "injectSteps": [
+                {
+                    "systemMessage": {
+                        "systemMessage": context,
+                    }
+                }
+            ],
+            "terminationBehavior": "",
+        }
+
+    def parse_stop(self, payload: dict[str, Any]) -> NormalizedStopEvent:
+        if not isinstance(payload, dict):
+            return NormalizedStopEvent()
+        return NormalizedStopEvent(
+            session_id=str(payload.get("conversationId") or payload.get("session_id") or "").strip(),
+            summary=str(
+                payload.get("lastUserInput") or payload.get("last_assistant_message") or ""
+            ).strip(),
+            reason=str(payload.get("terminationReason") or "").strip(),
+            is_continuation=(
+                payload.get("continuationActive") is True
+                or payload.get("stop_hook_active") is True
+            ),
+            vault_candidates=_extract_candidates(payload),
+        )
+
+
+def build_antigravity_hooks_config(
+    *,
+    python_cmd: str | None = None,
+    timeout: int = 10,
+) -> dict[str, Any]:
+    """Build the Metis entry for `.agents/hooks.json`."""
+    py = format_python_command_for_shell(python_cmd)
+    return {
+        ANTIGRAVITY_HOOK_KEY: {
+            "SessionStart": [
+                {
+                    "type": "command",
+                    "command": f"{py} -m metis hook session-start --adapter antigravity",
+                    "timeout": timeout,
+                }
+            ],
+            "PreInvocation": [
+                {
+                    "type": "command",
+                    "command": f"{py} -m metis hook pre-invocation --adapter antigravity",
+                    "timeout": timeout,
+                }
+            ],
+            "Stop": [
+                {
+                    "type": "command",
+                    "command": f"{py} -m metis hook stop --adapter antigravity",
+                    "timeout": timeout,
+                }
+            ],
+        }
+    }
+
+
+def _is_metis_antigravity_entry(entry: Any) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    return HOOK_COMMAND_MARKER in str(entry.get("command", ""))
+
+
+def merge_antigravity_hooks_config(
+    existing: dict[str, Any] | None,
+    *,
+    python_cmd: str | None = None,
+    timeout: int = 10,
+) -> dict[str, Any]:
+    """Idempotently merge Metis hooks into an existing `.agents/hooks.json` dict."""
+    merged = dict(existing) if isinstance(existing, dict) else {}
+    desired_group = build_antigravity_hooks_config(python_cmd=python_cmd, timeout=timeout)[
+        ANTIGRAVITY_HOOK_KEY
+    ]
+    existing_group = (
+        dict(merged.get(ANTIGRAVITY_HOOK_KEY))
+        if isinstance(merged.get(ANTIGRAVITY_HOOK_KEY), dict)
+        else {}
+    )
+
+    for event_name, desired_entries in desired_group.items():
+        current_list = existing_group.get(event_name)
+        preserved = [
+            item
+            for item in (current_list if isinstance(current_list, list) else [])
+            if not _is_metis_antigravity_entry(item)
+        ]
+        existing_group[event_name] = [*preserved, *desired_entries]
+
+    merged[ANTIGRAVITY_HOOK_KEY] = existing_group
+    return merged

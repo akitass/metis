@@ -1,16 +1,12 @@
-"""Cross-platform lifecycle hooks and agent adapter configs (Python 3 stdlib).
+"""Harness-agnostic lifecycle hook core for Metis (Python 3 stdlib).
 
-Supports:
-- Antigravity (`.agents/hooks.json`)
-- Claude Code (`.claude/settings.json`)
-- Plain text/JSON mode for scripting or custom harnesses
-
-Design invariants:
-- Pure Python 3 standard library; works identically on Windows, macOS, and Linux.
-- Strictly enforces `PrivacyGuard` (private notes never enter context injection).
-- `Stop` hook is deterministic, non-blocking, and writes append-only per-device
-  daily files (`stream/YYYY-MM-DD-<device>.md`) to avoid multi-device Git conflicts.
-- Hooks fail open: unexpected errors never block or trap the active agent session.
+Client-specific payload parsing, output formatting, and hook config schemas live
+under `metis/adapters/` (`antigravity.py`, `claude.py`, `plain.py`). This module
+owns only the core vault logic operating on normalized events:
+- `SessionStart`: privacy-safe hot-context assembly
+- `PreInvocation`: token-budgeted SQLite FTS5 context injection
+- `Stop`: deterministic, append-only per-device `stream/` tracing
+- `install_hooks` & `setup_vault_hooks`: non-destructive harness installation
 """
 
 from __future__ import annotations
@@ -18,29 +14,43 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
+import shutil
 import socket
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from metis.adapters import (
+    NormalizedStopEvent,
+    default_python_command,
+    format_python_command_for_shell,
+    get_adapter,
+)
+from metis.adapters.antigravity import (
+    ANTIGRAVITY_HOOK_KEY,
+    build_antigravity_hooks_config,
+    merge_antigravity_hooks_config,
+)
+from metis.adapters.claude import (
+    CLAUDE_HOOK_MARKER,
+    build_claude_hooks_config,
+    merge_claude_settings_config,
+)
 from metis.config import VaultConfig, find_vault_root
 from metis.frontmatter import parse_frontmatter
 from metis.lint import _count_pending_proposals
 from metis.privacy import PrivacyGuard
-from metis.search import estimate_tokens, truncate_to_tokens
+from metis.search import estimate_tokens, index_vault, search_vault, truncate_to_tokens
 
 DEVICE_ID_ENV_VAR = "METIS_DEVICE_ID"
-ANTIGRAVITY_HOOK_KEY = "metis-memory"
-CLAUDE_HOOK_MARKER = "metis hook"
+PRE_INVOCATION_HEADER = "# Metis Relevant Context"
+DEFAULT_PRE_INVOCATION_LIMIT = 5
 
 _DEVICE_SLUG_RE = re.compile(r"[^a-zA-Z0-9_-]+")
 _WHITESPACE_RE = re.compile(r"\s+")
-
-
-def default_python_command() -> str:
-    """Return the conventional Python launcher name for the current OS."""
-    return "python" if sys.platform == "win32" else "python3"
 
 
 def get_device_slug() -> str:
@@ -50,36 +60,40 @@ def get_device_slug() -> str:
     return slug[:32] or "local"
 
 
-def resolve_vault_from_hook_payload(
-    payload: dict[str, Any],
+def resolve_vault_root_from_candidates(
+    candidates: tuple[str, ...],
     *,
     explicit_vault: str | Path | None = None,
 ) -> Path | None:
-    """Locate the vault root from explicit arg, hook payload metadata, or cwd."""
+    """Locate the vault root from explicit path, normalized candidates, or cwd."""
     if explicit_vault is not None:
         return Path(explicit_vault).expanduser().resolve()
 
-    candidates: list[Path] = []
-    cwd_val = payload.get("cwd")
-    if isinstance(cwd_val, str) and cwd_val.strip():
-        candidates.append(Path(cwd_val))
+    search_paths: list[Path] = [Path(c) for c in candidates if c.strip()]
+    search_paths.append(Path.cwd())
 
-    ws_paths = payload.get("workspacePaths")
-    if isinstance(ws_paths, list):
-        for item in ws_paths:
-            if isinstance(item, str) and item.strip():
-                candidates.append(Path(item))
-
-    candidates.append(Path.cwd())
-
-    for candidate in candidates:
+    for candidate in search_paths:
         try:
             found = find_vault_root(candidate)
-        except OSError:
+        except (OSError, ValueError):
             continue
         if found is not None:
             return found
     return None
+
+
+def resolve_vault_from_hook_payload(
+    payload: dict[str, Any],
+    *,
+    explicit_vault: str | Path | None = None,
+    adapter: str = "plain",
+) -> Path | None:
+    """Locate the vault root from a raw hook payload via its harness adapter."""
+    event = get_adapter(adapter).parse_session_start(payload)
+    return resolve_vault_root_from_candidates(
+        event.vault_candidates,
+        explicit_vault=explicit_vault,
+    )
 
 
 def _read_mind_body(guard: PrivacyGuard, path: Path) -> str:
@@ -177,29 +191,111 @@ def build_session_context(
 
 def format_session_start_output(context: str, *, adapter: str) -> dict[str, Any]:
     """Wrap hot context into the adapter-specific JSON stdout contract."""
-    if not context.strip():
-        return {}
+    return get_adapter(adapter).format_session_start(context)
 
-    if adapter == "antigravity":
-        return {
-            "injectSteps": [
-                {
-                    "systemMessage": {
-                        "systemMessage": context,
-                    }
-                }
-            ]
-        }
 
-    if adapter == "claude":
-        return {
-            "hookSpecificOutput": {
-                "hookEventName": "SessionStart",
-                "additionalContext": context,
-            }
-        }
+def _format_hit_within_budget(
+    existing_lines: list[str],
+    path: str,
+    title: str,
+    snippet: str,
+    budget: int,
+) -> str | None:
+    """Format a single hit bullet while keeping total rendered tokens <= `budget`."""
+    clean_title = _WHITESPACE_RE.sub(" ", title).strip() or Path(path).stem
+    clean_snippet = _WHITESPACE_RE.sub(" ", snippet).strip()
+    prefix = f"- [{path}] {clean_title}"
 
-    return {"context": context}
+    if not clean_snippet:
+        rendered = "\n".join([*existing_lines, prefix])
+        return prefix if estimate_tokens(rendered) <= budget else None
+
+    full_line = f"{prefix}: {clean_snippet}"
+    if estimate_tokens("\n".join([*existing_lines, full_line])) <= budget:
+        return full_line
+
+    base_rendered = "\n".join([*existing_lines, f"{prefix}: "])
+    avail = budget - estimate_tokens(base_rendered)
+    if avail > 0:
+        trimmed_snippet, _ = truncate_to_tokens(clean_snippet, avail)
+        while trimmed_snippet:
+            candidate_line = f"{prefix}: {trimmed_snippet}"
+            if estimate_tokens("\n".join([*existing_lines, candidate_line])) <= budget:
+                return candidate_line
+            avail -= 1
+            if avail <= 0:
+                break
+            trimmed_snippet, _ = truncate_to_tokens(clean_snippet, avail)
+
+    if len(existing_lines) <= 1:
+        bare_rendered = "\n".join([*existing_lines, prefix])
+        if estimate_tokens(bare_rendered) <= budget:
+            return prefix
+    return None
+
+
+def build_pre_invocation_context(
+    config: VaultConfig,
+    query: str,
+    *,
+    max_tokens: int | None = None,
+    limit: int = DEFAULT_PRE_INVOCATION_LIMIT,
+    auto_sync: bool = True,
+) -> str:
+    """Build compact, privacy-safe FTS5 context for per-turn prompt injection."""
+    if max_tokens is None:
+        budget = min(
+            config.retrieval.pre_invocation_max_tokens,
+            config.retrieval.max_tokens,
+        )
+    else:
+        budget = max_tokens
+
+    if budget <= 0 or limit <= 0 or not isinstance(query, str) or not query.strip():
+        return ""
+
+    header_cost = estimate_tokens(PRE_INVOCATION_HEADER)
+    remaining = budget - header_cost
+    if remaining <= 0:
+        return ""
+
+    response = search_vault(
+        config,
+        query,
+        max_tokens=remaining,
+        limit=limit,
+        auto_sync=auto_sync,
+    )
+    if not response.hits:
+        return ""
+
+    guard = PrivacyGuard(config)
+    lines = [PRE_INVOCATION_HEADER]
+    for hit in response.hits:
+        # Defense-in-depth: verify every hit against PrivacyGuard before formatting.
+        if guard.is_private_file(config.vault_root / hit.path):
+            continue
+        bullet = _format_hit_within_budget(
+            lines,
+            hit.path,
+            hit.title,
+            hit.snippet,
+            budget,
+        )
+        if bullet is None:
+            if len(lines) > 1:
+                break
+            continue
+        lines.append(bullet)
+
+    if len(lines) <= 1:
+        return ""
+    return "\n".join(lines)
+
+
+def format_pre_invocation_output(context: str, *, adapter: str) -> dict[str, Any]:
+    """Wrap FTS5 turn context into the adapter-specific JSON stdout contract."""
+    return get_adapter(adapter).format_pre_invocation(context)
 
 
 def _clean_single_line(text: str, *, max_chars: int = 240) -> str:
@@ -209,39 +305,22 @@ def _clean_single_line(text: str, *, max_chars: int = 240) -> str:
     return collapsed[: max_chars - 3].rstrip() + "..."
 
 
-def record_stop_trace(
+def record_stop_event(
     config: VaultConfig,
-    payload: dict[str, Any],
+    event: NormalizedStopEvent,
     *,
-    adapter: str = "generic",
+    adapter_label: str = "generic",
     now: datetime | None = None,
     device_slug: str | None = None,
 ) -> Path | None:
-    """Append a lightweight, non-blocking session trace entry into `stream/`.
-
-    Writes to `stream/YYYY-MM-DD-<device>.md` to avoid merge conflicts across
-    devices. Skips continuation loops (`continuationActive` / `stop_hook_active`)
-    and empty payloads without metadata.
-    """
-    if payload.get("continuationActive") is True or payload.get("stop_hook_active") is True:
+    """Append a lightweight, non-blocking normalized stop trace into `stream/`."""
+    if event.is_continuation:
         return None
 
-    conv_id = str(
-        payload.get("conversationId")
-        or payload.get("session_id")
-        or ""
-    ).strip()
-    short_id = conv_id[:8] if conv_id else "session"
-
-    reason = str(payload.get("terminationReason") or "").strip()
-    user_input = str(payload.get("lastUserInput") or "").strip()
-    assistant_msg = str(payload.get("last_assistant_message") or "").strip()
-    summary_raw = user_input or assistant_msg
-
-    # Skip writing blank noise if the payload carries neither session info nor message text.
-    if not summary_raw and not conv_id and not reason:
+    if not event.summary and not event.session_id and not event.reason:
         return None
 
+    short_id = event.session_id[:8] if event.session_id else "session"
     ts = now if now is not None else datetime.now(timezone.utc).astimezone()
     day_str = ts.strftime("%Y-%m-%d")
     time_str = ts.strftime("%H:%M:%S")
@@ -256,13 +335,13 @@ def record_stop_trace(
 
     stream_dir.mkdir(parents=True, exist_ok=True)
 
-    meta_parts = [time_str, adapter, short_id]
-    if reason:
-        meta_parts.append(reason)
+    meta_parts = [time_str, adapter_label, short_id]
+    if event.reason:
+        meta_parts.append(event.reason)
     meta_label = " | ".join(meta_parts)
 
-    if summary_raw:
-        entry = f"- `[{meta_label}]` {_clean_single_line(summary_raw)}\n"
+    if event.summary:
+        entry = f"- `[{meta_label}]` {_clean_single_line(event.summary)}\n"
     else:
         entry = f"- `[{meta_label}]` session checkpoint\n"
 
@@ -275,6 +354,25 @@ def record_stop_trace(
     return target_file
 
 
+def record_stop_trace(
+    config: VaultConfig,
+    payload: dict[str, Any],
+    *,
+    adapter: str = "generic",
+    now: datetime | None = None,
+    device_slug: str | None = None,
+) -> Path | None:
+    """Translate a raw stop payload via its adapter and record an append-only trace."""
+    event = get_adapter(adapter).parse_stop(payload)
+    return record_stop_event(
+        config,
+        event,
+        adapter_label=adapter,
+        now=now,
+        device_slug=device_slug,
+    )
+
+
 def handle_session_start(
     payload: dict[str, Any],
     *,
@@ -285,12 +383,52 @@ def handle_session_start(
     """End-to-end `SessionStart` hook handler (fails open to `{}`)."""
     from metis.config import load_config
 
-    vault_root = resolve_vault_from_hook_payload(payload, explicit_vault=explicit_vault)
+    harness = get_adapter(adapter)
+    event = harness.parse_session_start(payload)
+    vault_root = resolve_vault_root_from_candidates(
+        event.vault_candidates,
+        explicit_vault=explicit_vault,
+    )
     if vault_root is None:
         return {}
     cfg = load_config(vault_root)
     context = build_session_context(cfg, max_tokens=max_tokens)
-    return format_session_start_output(context, adapter=adapter)
+    return harness.format_session_start(context)
+
+
+def handle_pre_invocation(
+    payload: dict[str, Any],
+    *,
+    adapter: str,
+    explicit_vault: str | Path | None = None,
+    max_tokens: int | None = None,
+    limit: int = DEFAULT_PRE_INVOCATION_LIMIT,
+    auto_sync: bool = True,
+) -> dict[str, Any]:
+    """End-to-end per-turn FTS5 injection hook handler (fails open to `{}`)."""
+    from metis.config import load_config
+
+    harness = get_adapter(adapter)
+    event = harness.parse_pre_invocation(payload)
+    if not event.is_first_turn or not event.query:
+        return {}
+
+    vault_root = resolve_vault_root_from_candidates(
+        event.vault_candidates,
+        explicit_vault=explicit_vault,
+    )
+    if vault_root is None:
+        return {}
+
+    cfg = load_config(vault_root)
+    context = build_pre_invocation_context(
+        cfg,
+        event.query,
+        max_tokens=max_tokens,
+        limit=limit,
+        auto_sync=auto_sync,
+    )
+    return harness.format_pre_invocation(context)
 
 
 def handle_stop(
@@ -304,123 +442,22 @@ def handle_stop(
     """End-to-end `Stop` hook handler (always returns `{}` to allow clean stop)."""
     from metis.config import load_config
 
-    vault_root = resolve_vault_from_hook_payload(payload, explicit_vault=explicit_vault)
+    harness = get_adapter(adapter)
+    event = harness.parse_stop(payload)
+    vault_root = resolve_vault_root_from_candidates(
+        event.vault_candidates,
+        explicit_vault=explicit_vault,
+    )
     if vault_root is not None:
         cfg = load_config(vault_root)
-        record_stop_trace(
+        record_stop_event(
             cfg,
-            payload,
-            adapter=adapter,
+            event,
+            adapter_label=adapter,
             now=now,
             device_slug=device_slug,
         )
     return {}
-
-
-def build_antigravity_hooks_config(
-    *,
-    python_cmd: str | None = None,
-    timeout: int = 10,
-) -> dict[str, Any]:
-    """Build the Metis entry for `.agents/hooks.json`."""
-    py = python_cmd or default_python_command()
-    return {
-        ANTIGRAVITY_HOOK_KEY: {
-            "SessionStart": [
-                {
-                    "type": "command",
-                    "command": f"{py} -m metis hook session-start --adapter antigravity",
-                    "timeout": timeout,
-                }
-            ],
-            "Stop": [
-                {
-                    "type": "command",
-                    "command": f"{py} -m metis hook stop --adapter antigravity",
-                    "timeout": timeout,
-                }
-            ],
-        }
-    }
-
-
-def merge_antigravity_hooks_config(
-    existing: dict[str, Any] | None,
-    *,
-    python_cmd: str | None = None,
-    timeout: int = 10,
-) -> dict[str, Any]:
-    """Idempotently merge Metis hooks into an existing `.agents/hooks.json` dict."""
-    merged = dict(existing) if isinstance(existing, dict) else {}
-    merged.update(build_antigravity_hooks_config(python_cmd=python_cmd, timeout=timeout))
-    return merged
-
-
-def build_claude_hooks_config(
-    *,
-    python_cmd: str | None = None,
-) -> dict[str, Any]:
-    """Build the Metis `hooks` entries for `.claude/settings.json`."""
-    py = python_cmd or default_python_command()
-    return {
-        "SessionStart": [
-            {
-                "matcher": "",
-                "hooks": [
-                    {
-                        "type": "command",
-                        "command": f"{py} -m metis hook session-start --adapter claude",
-                    }
-                ],
-            }
-        ],
-        "Stop": [
-            {
-                "matcher": "",
-                "hooks": [
-                    {
-                        "type": "command",
-                        "command": f"{py} -m metis hook stop --adapter claude",
-                    }
-                ],
-            }
-        ],
-    }
-
-
-def _is_metis_claude_entry(entry: Any) -> bool:
-    if not isinstance(entry, dict):
-        return False
-    hooks = entry.get("hooks")
-    if not isinstance(hooks, list):
-        return False
-    return any(
-        isinstance(h, dict) and CLAUDE_HOOK_MARKER in str(h.get("command", ""))
-        for h in hooks
-    )
-
-
-def merge_claude_settings_config(
-    existing: dict[str, Any] | None,
-    *,
-    python_cmd: str | None = None,
-) -> dict[str, Any]:
-    """Idempotently merge Metis hooks into an existing `.claude/settings.json` dict."""
-    merged = dict(existing) if isinstance(existing, dict) else {}
-    hooks_section = dict(merged.get("hooks")) if isinstance(merged.get("hooks"), dict) else {}
-    new_hooks = build_claude_hooks_config(python_cmd=python_cmd)
-
-    for event_name, desired_entries in new_hooks.items():
-        current_list = hooks_section.get(event_name)
-        preserved = [
-            item
-            for item in (current_list if isinstance(current_list, list) else [])
-            if not _is_metis_claude_entry(item)
-        ]
-        hooks_section[event_name] = [*preserved, *desired_entries]
-
-    merged["hooks"] = hooks_section
-    return merged
 
 
 def _read_json_file(path: Path) -> dict[str, Any]:
@@ -472,3 +509,111 @@ def install_hooks(
             raise ValueError(f"Unsupported hook adapter: {adapter!r}")
 
     return written
+
+
+def _probe_python_imports_metis(python_cmd: str, *, cwd: Path) -> str | None:
+    """Verify `python_cmd` can import `metis`; return a non-fatal warning string if not."""
+    repo_root = Path(__file__).resolve().parent.parent
+    install_hint = f"pip install -e {repo_root}"
+    cleaned = python_cmd.strip()
+    if not cleaned:
+        return (
+            f"Configured Python command {python_cmd!r} is empty. "
+            f"Install Metis with: {install_hint}"
+        )
+
+    if Path(cleaned).is_file() or shutil.which(cleaned):
+        argv = [cleaned]
+    else:
+        try:
+            raw_parts = shlex.split(cleaned, posix=(sys.platform != "win32"))
+        except ValueError as exc:
+            return (
+                f"Configured Python command {python_cmd!r} could not be parsed ({exc}). "
+                f"Install Metis with: {install_hint}"
+            )
+        argv = [part.strip("\"'") for part in raw_parts if part.strip("\"'")]
+        if not argv:
+            return (
+                f"Configured Python command {python_cmd!r} is empty. "
+                f"Install Metis with: {install_hint}"
+            )
+
+    try:
+        proc = subprocess.run(
+            [*argv, "-c", "import metis"],
+            cwd=str(cwd) if cwd.is_dir() else None,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return (
+            f"Python command {python_cmd!r} could not run 'import metis' ({exc}). "
+            f"Install Metis for that interpreter with: {install_hint}"
+        )
+
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
+        return (
+            f"Python command {python_cmd!r} cannot import 'metis' ({detail}). "
+            f"Install Metis for that interpreter with: {install_hint}"
+        )
+    return None
+
+
+def setup_vault_hooks(
+    vault_root: str | Path,
+    *,
+    adapters: tuple[str, ...] = ("antigravity", "claude"),
+    python_cmd: str | None = None,
+    sync_index: bool = True,
+    require_config: bool = False,
+) -> dict[str, Any]:
+    """Configure harness hooks, warm the FTS5 index, and verify Python integration."""
+    from metis.config import load_config
+
+    cfg = load_config(vault_root, require_file=require_config)
+    adapters_tuple = tuple(dict.fromkeys(adapters))
+    resolved_py = (
+        python_cmd.strip()
+        if isinstance(python_cmd, str) and python_cmd.strip()
+        else default_python_command()
+    )
+
+    written = install_hooks(
+        cfg.vault_root,
+        adapters=adapters_tuple,
+        python_cmd=resolved_py,
+    )
+
+    events_by_adapter: dict[str, list[str]] = {}
+    for adapter in adapters_tuple:
+        if adapter == "antigravity":
+            events_by_adapter[adapter] = ["SessionStart", "PreInvocation", "Stop"]
+        elif adapter == "claude":
+            events_by_adapter[adapter] = ["SessionStart", "UserPromptSubmit", "Stop"]
+
+    index_stats = index_vault(cfg) if sync_index else None
+
+    warnings: list[str] = []
+    if not cfg.config_path.is_file():
+        warnings.append(
+            f"No config.toml found in {cfg.vault_root}. "
+            f"Run 'metis init --vault {cfg.vault_root}' so hooks can auto-discover this vault."
+        )
+    probe_warning = _probe_python_imports_metis(resolved_py, cwd=cfg.vault_root)
+    if probe_warning:
+        warnings.append(probe_warning)
+
+    return {
+        "vault_root": str(cfg.vault_root),
+        "config_path": str(cfg.config_path),
+        "config_exists": cfg.config_path.is_file(),
+        "python_cmd": format_python_command_for_shell(resolved_py),
+        "installed": [str(p) for p in written],
+        "events": events_by_adapter,
+        "index_stats": index_stats.to_dict() if index_stats is not None else None,
+        "warnings": warnings,
+    }

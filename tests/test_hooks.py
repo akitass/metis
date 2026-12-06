@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -11,17 +13,27 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
-from metis.__main__ import main as cli_main
-from metis.config import CONFIG_FILENAME, load_config
+from metis.__main__ import _configure_hook_stdio, main as cli_main
+from metis.adapters import (
+    AntigravityAdapter,
+    ClaudeAdapter,
+    PlainAdapter,
+    format_python_command_for_shell,
+)
+from metis.config import CONFIG_FILENAME, STATE_DIR_ENV_VAR, load_config
 from metis.hooks import (
     ANTIGRAVITY_HOOK_KEY,
+    build_pre_invocation_context,
     build_session_context,
+    format_pre_invocation_output,
+    handle_pre_invocation,
     handle_session_start,
     handle_stop,
     install_hooks,
     record_stop_trace,
+    setup_vault_hooks,
 )
-from metis.search import estimate_tokens
+from metis.search import estimate_tokens, index_vault
 
 
 def _write(path: Path, content: str) -> Path:
@@ -161,10 +173,26 @@ class TestHooks(unittest.TestCase):
             vault = Path(tmp) / "vault"
             vault.mkdir()
 
-            # Pre-existing user configs must be preserved.
+            # Pre-existing user configs must be preserved (including on PreInvocation / UserPromptSubmit).
             _write(
                 vault / ".agents" / "hooks.json",
-                json.dumps({"my-custom-hook": {"Stop": [{"command": "echo hi"}]}}),
+                json.dumps(
+                    {
+                        "my-custom-hook": {"Stop": [{"command": "echo hi"}]},
+                        ANTIGRAVITY_HOOK_KEY: {
+                            "PreInvocation": [
+                                {"type": "command", "command": "echo user-pre", "timeout": 5}
+                            ],
+                            "SessionStart": [
+                                {
+                                    "type": "command",
+                                    "command": "python -m metis hook session-start --adapter antigravity",
+                                    "timeout": 10,
+                                }
+                            ],
+                        },
+                    }
+                ),
             )
             _write(
                 vault / ".claude" / "settings.json",
@@ -172,12 +200,18 @@ class TestHooks(unittest.TestCase):
                     {
                         "permissions": {"allow": ["Read"]},
                         "hooks": {
+                            "UserPromptSubmit": [
+                                {
+                                    "matcher": "",
+                                    "hooks": [{"type": "command", "command": "echo user-prompt"}],
+                                }
+                            ],
                             "Stop": [
                                 {
                                     "matcher": "",
                                     "hooks": [{"type": "command", "command": "echo user-stop"}],
                                 }
-                            ]
+                            ],
                         },
                     }
                 ),
@@ -190,14 +224,49 @@ class TestHooks(unittest.TestCase):
             agy = json.loads((vault / ".agents" / "hooks.json").read_text(encoding="utf-8"))
             self.assertIn("my-custom-hook", agy)
             self.assertIn(ANTIGRAVITY_HOOK_KEY, agy)
-            self.assertEqual(len(agy[ANTIGRAVITY_HOOK_KEY]["SessionStart"]), 1)
-            self.assertIn("python3 -m metis hook session-start", agy[ANTIGRAVITY_HOOK_KEY]["SessionStart"][0]["command"])
+            agy_group = agy[ANTIGRAVITY_HOOK_KEY]
+            self.assertEqual(len(agy_group["SessionStart"]), 1)
+            self.assertIn("python3 -m metis hook session-start --adapter antigravity", agy_group["SessionStart"][0]["command"])
+            self.assertEqual(agy_group["SessionStart"][0]["timeout"], 10)
+            # 1 preserved user PreInvocation hook + 1 Metis PreInvocation hook (no duplicates!).
+            self.assertEqual(len(agy_group["PreInvocation"]), 2)
+            self.assertEqual(agy_group["PreInvocation"][0]["command"], "echo user-pre")
+            self.assertEqual(
+                agy_group["PreInvocation"][1],
+                {
+                    "type": "command",
+                    "command": "python3 -m metis hook pre-invocation --adapter antigravity",
+                    "timeout": 10,
+                },
+            )
+            self.assertEqual(len(agy_group["Stop"]), 1)
+            self.assertEqual(
+                agy_group["Stop"][0]["command"],
+                "python3 -m metis hook stop --adapter antigravity",
+            )
 
             claude = json.loads((vault / ".claude" / "settings.json").read_text(encoding="utf-8"))
             self.assertEqual(claude["permissions"], {"allow": ["Read"]})
-            # 1 preserved user Stop hook + exactly 1 Metis Stop hook (no duplicates!).
-            self.assertEqual(len(claude["hooks"]["Stop"]), 2)
+            # Preserved user hooks + exactly 1 Metis hook per event (no duplicates!).
             self.assertEqual(len(claude["hooks"]["SessionStart"]), 1)
+            self.assertEqual(len(claude["hooks"]["UserPromptSubmit"]), 2)
+            self.assertEqual(
+                claude["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"],
+                "echo user-prompt",
+            )
+            self.assertEqual(
+                claude["hooks"]["UserPromptSubmit"][1],
+                {
+                    "matcher": "",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": "python3 -m metis hook pre-invocation --adapter claude",
+                        }
+                    ],
+                },
+            )
+            self.assertEqual(len(claude["hooks"]["Stop"]), 2)
 
     def test_cli_hook_commands_and_fail_open_resilience(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -229,6 +298,541 @@ class TestHooks(unittest.TestCase):
             self.assertEqual(rc2, 0)
             self.assertEqual(json.loads(out2.getvalue()), {})
             self.assertIn("warning", err2.getvalue().lower())
+
+    def test_pre_invocation_injects_fts5_context_for_adapters(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            state_dir = Path(tmp) / "state"
+            _write(vault / CONFIG_FILENAME, "[vault]\nname = 'PreInvVault'\n")
+            _write(
+                vault / "wiki" / "architecture.md",
+                "# Retrieval Architecture\nMetis stores SQLite FTS5 outside the vault.\n",
+            )
+            _write(
+                vault / "02-projects" / "roadmap.md",
+                "# Roadmap\nAutomatic context injection happens before every turn.\n",
+            )
+
+            with mock.patch.dict(os.environ, {STATE_DIR_ENV_VAR: str(state_dir)}):
+                # Antigravity contract (`lastUserInput` -> `injectSteps` + `terminationBehavior: ""`).
+                agy_out = handle_pre_invocation(
+                    {
+                        "cwd": str(vault),
+                        "lastUserInput": "  SQLite FTS5 retrieval  ",
+                        "invocationNum": 1,
+                    },
+                    adapter="antigravity",
+                )
+                self.assertEqual(agy_out.get("terminationBehavior"), "")
+                steps = agy_out["injectSteps"]
+                self.assertEqual(len(steps), 1)
+                msg = steps[0]["systemMessage"]["systemMessage"]
+                self.assertIn("# Metis Relevant Context", msg)
+                self.assertIn("wiki/architecture.md", msg)
+                self.assertIn("Retrieval Architecture", msg)
+
+                # Claude Code contract (`prompt` -> `hookSpecificOutput.hookEventName == UserPromptSubmit`).
+                claude_out = handle_pre_invocation(
+                    {
+                        "cwd": str(vault),
+                        "prompt": "Automatic context injection",
+                    },
+                    adapter="claude",
+                )
+                specific = claude_out["hookSpecificOutput"]
+                self.assertEqual(specific["hookEventName"], "UserPromptSubmit")
+                self.assertIn("02-projects/roadmap.md", specific["additionalContext"])
+
+                # Generic/plain contract (`query`).
+                plain_out = handle_pre_invocation(
+                    {"cwd": str(vault), "query": "SQLite"},
+                    adapter="plain",
+                )
+                self.assertIn("wiki/architecture.md", plain_out["context"])
+
+                # Empty/short/non-string queries return {} cleanly.
+                for bad_payload in (
+                    {"cwd": str(vault), "lastUserInput": ""},
+                    {"cwd": str(vault), "lastUserInput": "a"},
+                    {"cwd": str(vault), "lastUserInput": " x "},
+                    {"cwd": str(vault), "lastUserInput": 12345},
+                    {"cwd": str(vault), "prompt": ["not", "a", "string"]},
+                ):
+                    self.assertEqual(
+                        handle_pre_invocation(bad_payload, adapter="antigravity"),
+                        {},
+                    )
+
+    def test_pre_invocation_privacy_hard_boundary_and_custom_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            state_dir = Path(tmp) / "state"
+            _write(
+                vault / CONFIG_FILENAME,
+                "[paths]\nwiki = 'kb'\nprivate = 'vault-secret'\n"
+                "[privacy]\nexclude_paths = ['restricted']\n",
+            )
+            _write(
+                vault / "vault-secret" / "secret.md",
+                "# Vault Secret\nTopSecretPreInvToken999\n",
+            )
+            _write(
+                vault / "restricted" / "extra.md",
+                "# Restricted\nExcludedFolderToken777\n",
+            )
+            _write(
+                vault / "kb" / "hidden.md",
+                "---\nvisibility: private\n---\n# Hidden\nFrontmatterSecretToken888\n",
+            )
+            mutable = _write(
+                vault / "kb" / "public-note.md",
+                "# Public Knowledge\nPublicLaunchKeyword111 and SharedTopic555\n",
+            )
+
+            with mock.patch.dict(os.environ, {STATE_DIR_ENV_VAR: str(state_dir)}):
+                cfg = load_config(vault, require_file=True)
+                index_vault(cfg)
+
+                # Private dir, excluded path, and visibility: private frontmatter never inject.
+                for secret_query in (
+                    "TopSecretPreInvToken999",
+                    "ExcludedFolderToken777",
+                    "FrontmatterSecretToken888",
+                ):
+                    self.assertEqual(
+                        handle_pre_invocation(
+                            {"cwd": str(vault), "lastUserInput": secret_query},
+                            adapter="antigravity",
+                        ),
+                        {},
+                    )
+
+                # Custom config paths work with zero hardcoding for public notes.
+                ok_out = handle_pre_invocation(
+                    {"cwd": str(vault), "prompt": "PublicLaunchKeyword111"},
+                    adapter="claude",
+                )
+                self.assertIn("kb/public-note.md", ok_out["hookSpecificOutput"]["additionalContext"])
+
+                # Flip previously public note to visibility: private.
+                _write(
+                    mutable,
+                    "---\nvisibility: private\n---\n# Public Knowledge\nPublicLaunchKeyword111\n",
+                )
+
+                # Both auto_sync=False (stale DB) and auto_sync=True must emit {} with zero leak.
+                self.assertEqual(
+                    handle_pre_invocation(
+                        {"cwd": str(vault), "lastUserInput": "PublicLaunchKeyword111"},
+                        adapter="antigravity",
+                        auto_sync=False,
+                    ),
+                    {},
+                )
+                self.assertEqual(
+                    handle_pre_invocation(
+                        {"cwd": str(vault), "lastUserInput": "PublicLaunchKeyword111"},
+                        adapter="antigravity",
+                        auto_sync=True,
+                    ),
+                    {},
+                )
+
+    def test_pre_invocation_strict_token_budget_and_config_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            state_dir = Path(tmp) / "state"
+            _write(
+                vault / CONFIG_FILENAME,
+                "[retrieval]\nmax_tokens = 2000\npre_invocation_max_tokens = 95\n",
+            )
+            for idx in range(5):
+                _write(
+                    vault / "wiki" / f"doc-{idx}.md",
+                    f"# Document {idx}\n" + ("architecture retrieval knowledge graph " * 35),
+                )
+
+            with mock.patch.dict(os.environ, {STATE_DIR_ENV_VAR: str(state_dir)}):
+                cfg = load_config(vault, require_file=True)
+
+                # Config `[retrieval].pre_invocation_max_tokens` is respected.
+                ctx_cfg = build_pre_invocation_context(cfg, "architecture retrieval")
+                self.assertTrue(ctx_cfg)
+                self.assertLessEqual(estimate_tokens(ctx_cfg), 95)
+
+                # Default budget uses min(pre_invocation_max_tokens, max_tokens).
+                _write(
+                    vault / CONFIG_FILENAME,
+                    "[retrieval]\nmax_tokens = 60\npre_invocation_max_tokens = 800\n",
+                )
+                cfg_capped = load_config(vault, require_file=True)
+                ctx_capped = build_pre_invocation_context(cfg_capped, "architecture retrieval")
+                self.assertTrue(ctx_capped)
+                self.assertLessEqual(estimate_tokens(ctx_capped), 60)
+
+                # Tight explicit budgets strictly satisfy estimate_tokens(rendered) <= budget.
+                for tight_budget in (40, 80):
+                    ctx_tight = build_pre_invocation_context(
+                        cfg,
+                        "architecture retrieval",
+                        max_tokens=tight_budget,
+                    )
+                    self.assertTrue(ctx_tight)
+                    self.assertLessEqual(estimate_tokens(ctx_tight), tight_budget)
+
+                # Non-positive or header-only budgets return empty string cleanly.
+                self.assertEqual(build_pre_invocation_context(cfg, "architecture", max_tokens=0), "")
+                self.assertEqual(build_pre_invocation_context(cfg, "architecture", max_tokens=5), "")
+
+                # CLI --max-tokens 40 strictly bounds output too.
+                out = io.StringIO()
+                payload = json.dumps({"cwd": str(vault), "lastUserInput": "architecture retrieval"})
+                with mock.patch("sys.stdin", io.StringIO(payload)), redirect_stdout(out):
+                    rc = cli_main(
+                        [
+                            "hook",
+                            "pre-invocation",
+                            "--adapter",
+                            "antigravity",
+                            "--max-tokens",
+                            "40",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                cli_data = json.loads(out.getvalue())
+                injected = cli_data["injectSteps"][0]["systemMessage"]["systemMessage"]
+                self.assertLessEqual(estimate_tokens(injected), 40)
+
+    def test_pre_invocation_invocation_num_guard_and_bool_edge_case(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            state_dir = Path(tmp) / "state"
+            _write(vault / CONFIG_FILENAME, "[vault]\nname = 'LoopGuard'\n")
+            _write(vault / "wiki" / "topic.md", "# Topic\nUniqueGuardKeyword42\n")
+
+            with mock.patch.dict(os.environ, {STATE_DIR_ENV_VAR: str(state_dir)}):
+                # invocationNum: 1 injects normally.
+                out1 = handle_pre_invocation(
+                    {
+                        "cwd": str(vault),
+                        "lastUserInput": "UniqueGuardKeyword42",
+                        "invocationNum": 1,
+                    },
+                    adapter="antigravity",
+                )
+                self.assertIn("injectSteps", out1)
+
+                # invocationNum: 2 and 3 return {} immediately (anti-spam across tool loops).
+                for num in (2, 3):
+                    self.assertEqual(
+                        handle_pre_invocation(
+                            {
+                                "cwd": str(vault),
+                                "lastUserInput": "UniqueGuardKeyword42",
+                                "invocationNum": num,
+                            },
+                            adapter="antigravity",
+                        ),
+                        {},
+                    )
+
+                # invocationNum: True (bool subclass of int) must not crash and handles cleanly.
+                out_bool = handle_pre_invocation(
+                    {
+                        "cwd": str(vault),
+                        "lastUserInput": "UniqueGuardKeyword42",
+                        "invocationNum": True,
+                    },
+                    adapter="antigravity",
+                )
+                self.assertIn("injectSteps", out_bool)
+
+    def test_pre_invocation_no_match_silence_and_cli_fail_open(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            state_dir = Path(tmp) / "state"
+            _write(vault / CONFIG_FILENAME, "[vault]\nname = 'SilenceVault'\n")
+            _write(vault / "wiki" / "notes.md", "# Notes\nPython stdlib only.\n")
+
+            with mock.patch.dict(os.environ, {STATE_DIR_ENV_VAR: str(state_dir)}):
+                # Unmatched query returns {} with zero empty boilerplate.
+                out_empty = handle_pre_invocation(
+                    {"cwd": str(vault), "lastUserInput": "unmatched_xylophone_999"},
+                    adapter="antigravity",
+                )
+                self.assertEqual(out_empty, {})
+                self.assertEqual(format_pre_invocation_output("   ", adapter="claude"), {})
+
+                # Invalid stdin JSON -> CLI exits 0 and emits {}.
+                out_bad_json = io.StringIO()
+                with mock.patch("sys.stdin", io.StringIO("{not valid json")), redirect_stdout(out_bad_json):
+                    rc_bad = cli_main(["hook", "pre-invocation", "--adapter", "claude", "--vault", str(vault)])
+                self.assertEqual(rc_bad, 0)
+                self.assertEqual(json.loads(out_bad_json.getvalue()), {})
+
+                # Broken config.toml -> CLI fails open with exit 0, {} on stdout, warning on stderr.
+                _write(vault / CONFIG_FILENAME, "[broken toml")
+                out_broken = io.StringIO()
+                err_broken = io.StringIO()
+                stdin_ok = json.dumps({"cwd": str(vault), "lastUserInput": "Python stdlib"})
+                with (
+                    mock.patch("sys.stdin", io.StringIO(stdin_ok)),
+                    redirect_stdout(out_broken),
+                    redirect_stderr(err_broken),
+                ):
+                    rc_broken = cli_main(["hook", "pre-invocation", "--adapter", "antigravity", "--vault", str(vault)])
+                self.assertEqual(rc_broken, 0)
+                self.assertEqual(json.loads(out_broken.getvalue()), {})
+                self.assertIn("warning", err_broken.getvalue().lower())
+
+    def test_cli_setup_warms_fts5_outside_vault_and_probes_python(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            state_dir = Path(tmp) / "state"
+            _write(vault / CONFIG_FILENAME, "[vault]\nname = 'SetupVault'\n")
+            _write(vault / "wiki" / "guide.md", "# Setup Guide\nMetis hooks and search.\n")
+            _write(vault / "private" / "diary.md", "# Diary\nPrivateDiarySecret321\n")
+
+            with mock.patch.dict(os.environ, {STATE_DIR_ENV_VAR: str(state_dir)}):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    rc = cli_main(
+                        [
+                            "setup",
+                            "--vault",
+                            str(vault),
+                            "--adapter",
+                            "all",
+                            "--python",
+                            sys.executable,
+                            "--json",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                data = json.loads(out.getvalue())
+                self.assertEqual(data["vault_root"], str(vault.resolve()))
+                self.assertEqual(len(data["installed"]), 2)
+                self.assertEqual(
+                    data["events"]["antigravity"],
+                    ["SessionStart", "PreInvocation", "Stop"],
+                )
+                self.assertEqual(
+                    data["events"]["claude"],
+                    ["SessionStart", "UserPromptSubmit", "Stop"],
+                )
+                self.assertEqual(data["index_stats"]["total_indexed"], 1)
+                self.assertEqual(data["warnings"], [])
+
+                # Search DB lives outside the vault; zero sqlite files inside vault.
+                db_path = Path(data["index_stats"]["db_path"])
+                self.assertTrue(db_path.is_file())
+                with self.assertRaises(ValueError):
+                    db_path.resolve().relative_to(vault.resolve())
+                self.assertEqual(list(vault.rglob("*.sqlite*")), [])
+
+                # Installed hook files include all 3 events.
+                agy = json.loads((vault / ".agents" / "hooks.json").read_text(encoding="utf-8"))
+                self.assertIn("PreInvocation", agy[ANTIGRAVITY_HOOK_KEY])
+                claude = json.loads((vault / ".claude" / "settings.json").read_text(encoding="utf-8"))
+                self.assertIn("UserPromptSubmit", claude["hooks"])
+
+                # Non-importable / nonexistent Python emits warning without failing setup.
+                warn_res = setup_vault_hooks(
+                    vault,
+                    adapters=("antigravity",),
+                    python_cmd="nonexistent-python-interpreter-xyz",
+                    sync_index=False,
+                    require_config=True,
+                )
+                self.assertIsNone(warn_res["index_stats"])
+                self.assertEqual(len(warn_res["warnings"]), 1)
+                self.assertIn("pip install -e", warn_res["warnings"][0])
+
+                # Text mode `--no-index` prints summary + warning to stderr and exits 0.
+                txt_out = io.StringIO()
+                txt_err = io.StringIO()
+                with redirect_stdout(txt_out), redirect_stderr(txt_err):
+                    rc_txt = cli_main(
+                        [
+                            "setup",
+                            "--vault",
+                            str(vault),
+                            "--adapter",
+                            "claude",
+                            "--python",
+                            "nonexistent-python-interpreter-xyz",
+                            "--no-index",
+                        ]
+                    )
+                self.assertEqual(rc_txt, 0)
+                self.assertIn("Enabled events:", txt_out.getvalue())
+                self.assertIn("UserPromptSubmit", txt_out.getvalue())
+                self.assertIn("Index sync skipped.", txt_out.getvalue())
+                self.assertIn("pip install -e", txt_err.getvalue())
+
+                # `--strict` fails with exit code 2 when config.toml is missing.
+                empty_vault = Path(tmp) / "no-config-vault"
+                empty_vault.mkdir()
+                strict_err = io.StringIO()
+                with redirect_stderr(strict_err):
+                    rc_strict = cli_main(["setup", "--vault", str(empty_vault), "--strict"])
+                self.assertEqual(rc_strict, 2)
+                self.assertIn("error:", strict_err.getvalue())
+
+    def test_python_cmd_quoting_whitespace_and_unbalanced_quotes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            _write(vault / CONFIG_FILENAME, "[vault]\nname = 'QuoteVault'\n")
+
+            # Spaces in executable path must be double-quoted in generated hook commands.
+            spaced = r"C:\Program Files\Python313\python.exe"
+            install_hooks(vault, adapters=("antigravity", "claude"), python_cmd=spaced)
+            agy = json.loads((vault / ".agents" / "hooks.json").read_text(encoding="utf-8"))
+            claude = json.loads((vault / ".claude" / "settings.json").read_text(encoding="utf-8"))
+            self.assertTrue(
+                agy[ANTIGRAVITY_HOOK_KEY]["PreInvocation"][0]["command"].startswith(f'"{spaced}" -m metis')
+            )
+            self.assertTrue(
+                claude["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"].startswith(f'"{spaced}" -m metis')
+            )
+
+            # Multi-token launcher like "py -3" stays unquoted; whitespace-only falls back to default.
+            install_hooks(vault, adapters=("antigravity",), python_cmd="py -3")
+            agy_py = json.loads((vault / ".agents" / "hooks.json").read_text(encoding="utf-8"))
+            self.assertTrue(
+                agy_py[ANTIGRAVITY_HOOK_KEY]["PreInvocation"][0]["command"].startswith("py -3 -m metis")
+            )
+
+            install_hooks(vault, adapters=("antigravity",), python_cmd="   ")
+            agy_ws = json.loads((vault / ".agents" / "hooks.json").read_text(encoding="utf-8"))
+            self.assertFalse(
+                agy_ws[ANTIGRAVITY_HOOK_KEY]["PreInvocation"][0]["command"].startswith(" ")
+            )
+
+            # Unbalanced quotes in python_cmd must produce a warning, never an uncaught ValueError.
+            res = setup_vault_hooks(
+                vault,
+                adapters=("antigravity",),
+                python_cmd='python "unclosed',
+                sync_index=False,
+                require_config=True,
+            )
+            self.assertTrue(any("could not be parsed" in w for w in res["warnings"]))
+
+    def test_fail_open_encoding_agents_cwd_and_missing_config_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            state_dir = Path(tmp) / "state"
+            agents_dir = vault / ".agents"
+            agents_dir.mkdir(parents=True)
+            _write(vault / CONFIG_FILENAME, "[vault]\nname = 'Türkçe — Kasa'\n")
+            _write(
+                vault / "wiki" / "ozet.md",
+                "# Öğrenme — Şifre Politikası\nTürkçe karakterler ğşüöçı güvenli şekilde aktarılır.\n",
+            )
+
+            with mock.patch.dict(os.environ, {STATE_DIR_ENV_VAR: str(state_dir)}):
+                # 1) Hook discovery works when Antigravity runs with cwd=<vault>/.agents (no workspacePaths).
+                out_agy = handle_pre_invocation(
+                    {"cwd": str(agents_dir), "lastUserInput": "şifre öğrenme", "invocationNum": 0},
+                    adapter="antigravity",
+                )
+                self.assertIn("injectSteps", out_agy)
+
+                # Float / string invocationNum > 1 skipped; NUL byte cwd fails open cleanly.
+                self.assertEqual(
+                    handle_pre_invocation(
+                        {"cwd": str(agents_dir), "lastUserInput": "şifre", "invocationNum": "2"},
+                        adapter="antigravity",
+                    ),
+                    {},
+                )
+                self.assertEqual(
+                    handle_pre_invocation(
+                        {"cwd": str(agents_dir), "lastUserInput": "şifre", "invocationNum": 2.0},
+                        adapter="antigravity",
+                    ),
+                    {},
+                )
+                self.assertEqual(
+                    handle_pre_invocation(
+                        {"cwd": "bad\x00path", "lastUserInput": "şifre"},
+                        adapter="antigravity",
+                    ),
+                    {},
+                )
+
+                # 2) Pure-ASCII JSON stdout prevents UnicodeEncodeError on cp1252/ASCII pipes.
+                buf = io.StringIO()
+                payload_str = json.dumps({"cwd": str(agents_dir), "lastUserInput": "şifre öğrenme"})
+                with mock.patch("sys.stdin", io.StringIO(payload_str)), redirect_stdout(buf):
+                    rc = cli_main(["hook", "pre-invocation", "--adapter", "antigravity"])
+                self.assertEqual(rc, 0)
+                raw_stdout = buf.getvalue()
+                raw_stdout.encode("ascii")  # Must be 100% ASCII-safe.
+                parsed = json.loads(raw_stdout)
+                self.assertIn("Şifre", parsed["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+                # 3) Non-UTF-8 stdin fails open cleanly with exit 0 and `{}`.
+                class _BadStdin:
+                    def isatty(self) -> bool:
+                        return False
+
+                    def read(self) -> str:
+                        raise UnicodeDecodeError("utf-8", b"\xff\xfe", 0, 1, "invalid byte")
+
+                buf_bad = io.StringIO()
+                with mock.patch("sys.stdin", _BadStdin()), redirect_stdout(buf_bad):
+                    rc_bad = cli_main(["hook", "pre-invocation", "--adapter", "claude", "--vault", str(vault)])
+                self.assertEqual(rc_bad, 0)
+                self.assertEqual(json.loads(buf_bad.getvalue()), {})
+
+                # 4) setup_vault_hooks warns when config.toml is missing.
+                bare_vault = Path(tmp) / "bare"
+                bare_vault.mkdir()
+                res_bare = setup_vault_hooks(
+                    bare_vault,
+                    adapters=("antigravity",),
+                    python_cmd=sys.executable,
+                    sync_index=False,
+                )
+                self.assertTrue(any("No config.toml found" in w for w in res_bare["warnings"]))
+
+    def test_adapters_normalize_turn_signals_and_double_quote_windows_paths(self) -> None:
+        # Antigravity translates `invocationNum` into harness-agnostic `is_first_turn`.
+        agy = AntigravityAdapter()
+        ev1 = agy.parse_pre_invocation({"lastUserInput": "hello", "invocationNum": 1})
+        ev2 = agy.parse_pre_invocation({"lastUserInput": "hello", "invocationNum": 2})
+        self.assertTrue(ev1.is_first_turn)
+        self.assertFalse(ev2.is_first_turn)
+        self.assertEqual(ev1.query, "hello")
+
+        # Claude Code UserPromptSubmit always yields is_first_turn=True; PlainAdapter reads is_first_turn directly.
+        claude = ClaudeAdapter()
+        ev_c = claude.parse_pre_invocation({"prompt": "find notes"})
+        self.assertTrue(ev_c.is_first_turn)
+        self.assertEqual(ev_c.query, "find notes")
+
+        plain = PlainAdapter()
+        ev_p = plain.parse_pre_invocation({"query": "find notes", "is_first_turn": False})
+        self.assertFalse(ev_p.is_first_turn)
+
+        # Single-quoted spaced Windows path is normalized to double quotes (never shlex single quotes).
+        single_quoted = r"'C:\Program Files\Python313\python.exe'"
+        formatted = format_python_command_for_shell(single_quoted)
+        self.assertEqual(formatted, r'"C:\Program Files\Python313\python.exe"')
+        self.assertFalse(formatted.startswith("'"))
+
+        # _configure_hook_stdio calls reconfigure(encoding='utf-8', errors='replace') when present.
+        calls: list[tuple[str | None, str | None]] = []
+
+        class _FakeStream:
+            def reconfigure(self, *, encoding: str | None = None, errors: str | None = None) -> None:
+                calls.append((encoding, errors))
+
+        with mock.patch("sys.stdout", _FakeStream()), mock.patch("sys.stderr", _FakeStream()):
+            _configure_hook_stdio()
+        self.assertEqual(calls, [("utf-8", "replace"), ("utf-8", "replace")])
 
 
 if __name__ == "__main__":

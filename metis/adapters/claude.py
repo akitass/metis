@@ -1,0 +1,160 @@
+"""Claude Code harness adapter (`.claude/settings.json` and event payload translation)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from metis.adapters import (
+    NormalizedPreInvocationEvent,
+    NormalizedSessionStartEvent,
+    NormalizedStopEvent,
+    clean_prompt_query,
+    format_python_command_for_shell,
+)
+
+CLAUDE_HOOK_MARKER = "metis hook"
+
+
+def _extract_candidates(payload: dict[str, Any]) -> tuple[str, ...]:
+    if not isinstance(payload, dict):
+        return ()
+    cwd_val = payload.get("cwd")
+    if isinstance(cwd_val, str) and cwd_val.strip():
+        return (cwd_val,)
+    return ()
+
+
+class ClaudeAdapter:
+    """Translates Claude Code lifecycle hooks (`SessionStart`, `UserPromptSubmit`, `Stop`)."""
+
+    name = "claude"
+
+    def parse_session_start(self, payload: dict[str, Any]) -> NormalizedSessionStartEvent:
+        return NormalizedSessionStartEvent(vault_candidates=_extract_candidates(payload))
+
+    def format_session_start(self, context: str) -> dict[str, Any]:
+        if not context.strip():
+            return {}
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "SessionStart",
+                "additionalContext": context,
+            }
+        }
+
+    def parse_pre_invocation(self, payload: dict[str, Any]) -> NormalizedPreInvocationEvent:
+        if not isinstance(payload, dict):
+            return NormalizedPreInvocationEvent()
+        query = clean_prompt_query(
+            payload.get("prompt") or payload.get("lastUserInput") or payload.get("query")
+        )
+        # Claude Code's `UserPromptSubmit` fires strictly once per user prompt submission.
+        return NormalizedPreInvocationEvent(
+            query=query,
+            is_first_turn=True,
+            vault_candidates=_extract_candidates(payload),
+        )
+
+    def format_pre_invocation(self, context: str) -> dict[str, Any]:
+        if not context.strip():
+            return {}
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "UserPromptSubmit",
+                "additionalContext": context,
+            }
+        }
+
+    def parse_stop(self, payload: dict[str, Any]) -> NormalizedStopEvent:
+        if not isinstance(payload, dict):
+            return NormalizedStopEvent()
+        return NormalizedStopEvent(
+            session_id=str(payload.get("session_id") or payload.get("conversationId") or "").strip(),
+            summary=str(
+                payload.get("last_assistant_message") or payload.get("lastUserInput") or ""
+            ).strip(),
+            reason=str(payload.get("terminationReason") or "").strip(),
+            is_continuation=(
+                payload.get("stop_hook_active") is True
+                or payload.get("continuationActive") is True
+            ),
+            vault_candidates=_extract_candidates(payload),
+        )
+
+
+def build_claude_hooks_config(
+    *,
+    python_cmd: str | None = None,
+) -> dict[str, Any]:
+    """Build the Metis `hooks` entries for `.claude/settings.json`."""
+    py = format_python_command_for_shell(python_cmd)
+    return {
+        "SessionStart": [
+            {
+                "matcher": "",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": f"{py} -m metis hook session-start --adapter claude",
+                    }
+                ],
+            }
+        ],
+        "UserPromptSubmit": [
+            {
+                "matcher": "",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": f"{py} -m metis hook pre-invocation --adapter claude",
+                    }
+                ],
+            }
+        ],
+        "Stop": [
+            {
+                "matcher": "",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": f"{py} -m metis hook stop --adapter claude",
+                    }
+                ],
+            }
+        ],
+    }
+
+
+def _is_metis_claude_entry(entry: Any) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    hooks = entry.get("hooks")
+    if not isinstance(hooks, list):
+        return False
+    return any(
+        isinstance(h, dict) and CLAUDE_HOOK_MARKER in str(h.get("command", ""))
+        for h in hooks
+    )
+
+
+def merge_claude_settings_config(
+    existing: dict[str, Any] | None,
+    *,
+    python_cmd: str | None = None,
+) -> dict[str, Any]:
+    """Idempotently merge Metis hooks into an existing `.claude/settings.json` dict."""
+    merged = dict(existing) if isinstance(existing, dict) else {}
+    hooks_section = dict(merged.get("hooks")) if isinstance(merged.get("hooks"), dict) else {}
+    new_hooks = build_claude_hooks_config(python_cmd=python_cmd)
+
+    for event_name, desired_entries in new_hooks.items():
+        current_list = hooks_section.get(event_name)
+        preserved = [
+            item
+            for item in (current_list if isinstance(current_list, list) else [])
+            if not _is_metis_claude_entry(item)
+        ]
+        hooks_section[event_name] = [*preserved, *desired_entries]
+
+    merged["hooks"] = hooks_section
+    return merged

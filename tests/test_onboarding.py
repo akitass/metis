@@ -10,8 +10,8 @@ from contextlib import redirect_stdout
 from pathlib import Path
 
 from metis.__main__ import main as cli_main
-from metis.config import VaultPaths, load_config
-from metis.hooks import build_session_context
+from metis.config import DEFAULT_PRE_INVOCATION_MAX_TOKENS, VaultPaths, load_config
+from metis.hooks import ANTIGRAVITY_HOOK_KEY, build_session_context
 from metis.lint import run_lint
 from metis.onboarding import (
     VAULT_AGENTS_TEMPLATE_PATH,
@@ -50,6 +50,18 @@ class TestOnboarding(unittest.TestCase):
             self.assertFalse((vault / ".git").exists())
             self.assertEqual(len(res.installed_hooks), 2)
 
+            # Both Antigravity (3 events) and Claude Code (3 events) hook files are installed.
+            agy = json.loads((vault / ".agents" / "hooks.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                set(agy[ANTIGRAVITY_HOOK_KEY].keys()),
+                {"SessionStart", "PreInvocation", "Stop"},
+            )
+            claude = json.loads((vault / ".claude" / "settings.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                set(claude["hooks"].keys()),
+                {"SessionStart", "UserPromptSubmit", "Stop"},
+            )
+
             # AGENTS.md has the full 5-section rules; CLAUDE.md points to @AGENTS.md.
             agents_text = (vault / "AGENTS.md").read_text(encoding="utf-8")
             claude_text = (vault / "CLAUDE.md").read_text(encoding="utf-8")
@@ -62,6 +74,10 @@ class TestOnboarding(unittest.TestCase):
 
             # Fresh vault passes 0-token lint with zero issues and zero pending items.
             cfg = load_config(vault, require_file=True)
+            self.assertEqual(
+                cfg.retrieval.pre_invocation_max_tokens,
+                DEFAULT_PRE_INVOCATION_MAX_TOKENS,
+            )
             report = run_lint(cfg)
             self.assertFalse(report.has_issues)
             self.assertFalse(report.has_pending)
@@ -204,6 +220,54 @@ class TestOnboarding(unittest.TestCase):
             self.assertEqual(data["installed_hooks"], [])
             self.assertFalse(data["git_initialized"])
             self.assertTrue((vault / "config.toml").is_file())
+
+    def test_cli_init_installs_three_event_hooks_for_all_adapters(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "cli-hooks-vault"
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = cli_main(
+                    [
+                        "init",
+                        "--vault",
+                        str(vault),
+                        "--non-interactive",
+                        "--name",
+                        "HookBrain",
+                        "--adapter",
+                        "all",
+                        "--python",
+                        "python3",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            data = json.loads(out.getvalue())
+            self.assertEqual(
+                data["installed_hooks"],
+                [".agents/hooks.json", ".claude/settings.json"],
+            )
+
+            agy = json.loads((vault / ".agents" / "hooks.json").read_text(encoding="utf-8"))
+            agy_group = agy[ANTIGRAVITY_HOOK_KEY]
+            self.assertEqual(
+                set(agy_group.keys()),
+                {"SessionStart", "PreInvocation", "Stop"},
+            )
+            self.assertEqual(
+                agy_group["PreInvocation"][0]["command"],
+                "python3 -m metis hook pre-invocation --adapter antigravity",
+            )
+
+            claude = json.loads((vault / ".claude" / "settings.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                set(claude["hooks"].keys()),
+                {"SessionStart", "UserPromptSubmit", "Stop"},
+            )
+            self.assertEqual(
+                claude["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"],
+                "python3 -m metis hook pre-invocation --adapter claude",
+            )
 
 
 if __name__ == "__main__":

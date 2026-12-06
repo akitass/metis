@@ -11,6 +11,8 @@ from unittest import mock
 
 from metis.config import (
     CONFIG_FILENAME,
+    DEFAULT_MAX_TOKENS,
+    DEFAULT_PRE_INVOCATION_MAX_TOKENS,
     STATE_DIR_ENV_VAR,
     ConfigError,
     VaultPaths,
@@ -41,6 +43,11 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(cfg.proposals_file, (vault / "mind" / "proposals.md").resolve())
             self.assertEqual(cfg.wiki_index_file, (vault / "wiki" / "index.md").resolve())
             self.assertIn("private", cfg.privacy.private_visibility_values)
+            self.assertEqual(cfg.retrieval.max_tokens, DEFAULT_MAX_TOKENS)
+            self.assertEqual(
+                cfg.retrieval.pre_invocation_max_tokens,
+                DEFAULT_PRE_INVOCATION_MAX_TOKENS,
+            )
 
     def test_require_file_raises_when_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -71,6 +78,7 @@ class TestConfig(unittest.TestCase):
                         "",
                         "[retrieval]",
                         "max_tokens = 1500",
+                        "pre_invocation_max_tokens = 450",
                     ]
                 ),
                 encoding="utf-8",
@@ -90,6 +98,19 @@ class TestConfig(unittest.TestCase):
             self.assertIn("confidential", cfg.privacy.private_visibility_values)
             self.assertEqual(len(cfg.private_paths), 3)
             self.assertEqual(cfg.retrieval.max_tokens, 1500)
+            self.assertEqual(cfg.retrieval.pre_invocation_max_tokens, 450)
+
+    def test_invalid_pre_invocation_max_tokens_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            vault.mkdir()
+            for bad_val in ("0", "-10", "true"):
+                (vault / CONFIG_FILENAME).write_text(
+                    f"[retrieval]\npre_invocation_max_tokens = {bad_val}\n",
+                    encoding="utf-8",
+                )
+                with self.assertRaises(ConfigError):
+                    load_config(vault)
 
     def test_path_traversal_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -171,6 +192,11 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(parsed["vault"]["language"], "tr")
         self.assertEqual(parsed["assistant"]["name"], "Atlas")
         self.assertEqual(parsed["paths"]["inbox"], "00-inbox")
+        self.assertEqual(parsed["retrieval"]["max_tokens"], DEFAULT_MAX_TOKENS)
+        self.assertEqual(
+            parsed["retrieval"]["pre_invocation_max_tokens"],
+            DEFAULT_PRE_INVOCATION_MAX_TOKENS,
+        )
 
 
 if __name__ == "__main__":

@@ -15,10 +15,12 @@ from unittest import mock
 from metis.__main__ import main as cli_main
 from metis.config import CONFIG_FILENAME, STATE_DIR_ENV_VAR, load_config
 from metis.search import (
+    estimate_tokens,
     format_search_response,
     index_vault,
     retrieve,
     search_vault,
+    truncate_to_tokens,
 )
 
 
@@ -148,6 +150,11 @@ class TestSearch(unittest.TestCase):
                 self.assertGreaterEqual(len(res.hits), 1)
                 self.assertLess(len(res.hits), 6)
                 self.assertIn("truncated", format_search_response(res))
+
+                # Edge case: max_tokens=1 never overshoots budget.
+                tiny, was_cut = truncate_to_tokens("a b c d e", 1)
+                self.assertTrue(was_cut)
+                self.assertLessEqual(estimate_tokens(tiny), 1)
 
     def test_small_vault_wiki_index_mode_creates_no_db(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

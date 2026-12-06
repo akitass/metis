@@ -24,6 +24,7 @@ DEFAULT_VAULT_NAME = "MyBrain"
 DEFAULT_LANGUAGE = "en"
 DEFAULT_ASSISTANT_NAME = ""
 DEFAULT_MAX_TOKENS = 2000
+DEFAULT_PRE_INVOCATION_MAX_TOKENS = 800
 
 
 class ConfigError(ValueError):
@@ -75,6 +76,7 @@ class RetrievalConfig:
     """Local search and token budget configuration."""
 
     max_tokens: int = DEFAULT_MAX_TOKENS
+    pre_invocation_max_tokens: int = DEFAULT_PRE_INVOCATION_MAX_TOKENS
 
 
 @dataclass(frozen=True)
@@ -408,6 +410,12 @@ def load_config(
         max_tokens=_get_positive_int(
             retrieval_tbl, "max_tokens", DEFAULT_MAX_TOKENS, section="retrieval"
         ),
+        pre_invocation_max_tokens=_get_positive_int(
+            retrieval_tbl,
+            "pre_invocation_max_tokens",
+            DEFAULT_PRE_INVOCATION_MAX_TOKENS,
+            section="retrieval",
+        ),
     )
 
     config = VaultConfig(
@@ -504,6 +512,7 @@ def render_default_config_toml(
             "",
             "[retrieval]",
             f"max_tokens = {DEFAULT_MAX_TOKENS}",
+            f"pre_invocation_max_tokens = {DEFAULT_PRE_INVOCATION_MAX_TOKENS}",
             "",
         ]
     )

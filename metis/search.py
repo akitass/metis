@@ -136,7 +136,11 @@ def truncate_to_tokens(text: str, max_tokens: int) -> tuple[str, bool]:
             candidate = candidate[:-4]
 
     if not candidate:
-        return text[: max(1, max_tokens * 3)], True
+        words = text.split()
+        fallback = (words[0] if words else text)[: max(1, max_tokens * 4)]
+        while fallback and estimate_tokens(fallback) > max_tokens:
+            fallback = fallback[:-1]
+        return fallback, True
     return candidate.rstrip() + " ...", True
 
 
@@ -393,17 +397,23 @@ def _fit_hits_to_budget(
                 # Always try to fit the top-ranked hit by trimming its snippet to budget.
                 trimmed, _ = truncate_to_tokens(snippet_text, remaining - header_cost)
                 trimmed_cost = header_cost + estimate_tokens(trimmed)
-                hits.append(
-                    SearchHit(
-                        path=row["path"],
-                        title=row["title"],
-                        snippet=trimmed,
-                        score=round(float(row["rank"]), 4),
-                        estimated_tokens=trimmed_cost,
+                if trimmed_cost <= remaining:
+                    hits.append(
+                        SearchHit(
+                            path=row["path"],
+                            title=row["title"],
+                            snippet=trimmed,
+                            score=round(float(row["rank"]), 4),
+                            estimated_tokens=trimmed_cost,
+                        )
                     )
-                )
-                tokens_used += trimmed_cost
+                    tokens_used += trimmed_cost
+                    truncated = True
+                    break
             truncated = True
+            # Skip oversized entries (e.g. unusually long title) so a shorter hit may still fit.
+            if remaining <= header_cost:
+                continue
             break
 
         hits.append(

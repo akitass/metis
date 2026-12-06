@@ -16,7 +16,14 @@ from metis.distill import (
     mark_distilled,
     render_distill_prompt,
 )
-from metis.hooks import handle_session_start, handle_stop, install_hooks
+from metis.hooks import (
+    DEFAULT_PRE_INVOCATION_LIMIT,
+    handle_pre_invocation,
+    handle_session_start,
+    handle_stop,
+    install_hooks,
+    setup_vault_hooks,
+)
 from metis.lint import format_lint_report, run_lint
 from metis.onboarding import (
     OnboardingAnswers,
@@ -118,20 +125,45 @@ def _read_stdin_json() -> dict[str, object]:
         return {}
     try:
         raw = sys.stdin.read().strip()
-    except OSError:
+    except (OSError, UnicodeDecodeError, ValueError):
         return {}
     if not raw:
         return {}
     try:
         parsed = json.loads(raw)
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, ValueError, RecursionError):
         return {}
     return parsed if isinstance(parsed, dict) else {}
 
 
-def _cmd_hook_session_start(args: argparse.Namespace) -> int:
-    payload = _read_stdin_json()
+def _configure_hook_stdio() -> None:
+    """Reconfigure stdout/stderr to UTF-8 with replace fallback when supported."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+def _emit_hook_warning(exc: Exception) -> None:
     try:
+        print(f"metis hook warning: {exc}", file=sys.stderr)
+    except Exception:
+        pass
+
+
+def _emit_hook_json(output: dict[str, object]) -> None:
+    # Pure-ASCII JSON prevents UnicodeEncodeError on cp1252/cp1254/LC_ALL=C stdout;
+    # harness JSON parsers decode \uXXXX escapes back to full UTF-8 natively.
+    print(json.dumps(output, ensure_ascii=True))
+
+
+def _cmd_hook_session_start(args: argparse.Namespace) -> int:
+    _configure_hook_stdio()
+    try:
+        payload = _read_stdin_json()
         output = handle_session_start(
             payload,
             adapter=args.adapter,
@@ -139,24 +171,44 @@ def _cmd_hook_session_start(args: argparse.Namespace) -> int:
             max_tokens=args.max_tokens,
         )
     except Exception as exc:  # Fail open so hooks never block agent startup.
-        print(f"metis hook warning: {exc}", file=sys.stderr)
+        _emit_hook_warning(exc)
         output = {}
-    print(json.dumps(output, ensure_ascii=False))
+    _emit_hook_json(output)
+    return 0
+
+
+def _cmd_hook_pre_invocation(args: argparse.Namespace) -> int:
+    _configure_hook_stdio()
+    try:
+        payload = _read_stdin_json()
+        output = handle_pre_invocation(
+            payload,
+            adapter=args.adapter,
+            explicit_vault=args.vault,
+            max_tokens=args.max_tokens,
+            limit=args.limit,
+            auto_sync=not args.no_sync,
+        )
+    except Exception as exc:  # Fail open so hooks never block agent execution.
+        _emit_hook_warning(exc)
+        output = {}
+    _emit_hook_json(output)
     return 0
 
 
 def _cmd_hook_stop(args: argparse.Namespace) -> int:
-    payload = _read_stdin_json()
+    _configure_hook_stdio()
     try:
+        payload = _read_stdin_json()
         output = handle_stop(
             payload,
             adapter=args.adapter,
             explicit_vault=args.vault,
         )
     except Exception as exc:  # Fail open so hooks never trap or block agent stop.
-        print(f"metis hook warning: {exc}", file=sys.stderr)
+        _emit_hook_warning(exc)
         output = {}
-    print(json.dumps(output, ensure_ascii=False))
+    _emit_hook_json(output)
     return 0
 
 
@@ -173,6 +225,48 @@ def _cmd_hook_install(args: argparse.Namespace) -> int:
     else:
         for path in written:
             print(f"Installed hook config: {path}")
+    return 0
+
+
+def _cmd_setup(args: argparse.Namespace) -> int:
+    vault_root = _resolve_vault_arg(args.vault)
+    adapters = (
+        ("antigravity", "claude")
+        if "all" in args.adapters
+        else tuple(dict.fromkeys(args.adapters))
+    )
+    result = setup_vault_hooks(
+        vault_root,
+        adapters=adapters,
+        python_cmd=args.python,
+        sync_index=not args.no_index,
+        require_config=args.strict,
+    )
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        print(f"Configured Metis hooks for vault: {result['vault_root']}")
+        for path in result["installed"]:
+            print(f"Installed hook config: {path}")
+        events_map = result.get("events", {})
+        if events_map:
+            events_summary = ", ".join(
+                f"{adapter} ({', '.join(evts)})"
+                for adapter, evts in events_map.items()
+            )
+            print(f"Enabled events: {events_summary}")
+        idx = result.get("index_stats")
+        if isinstance(idx, dict):
+            print(
+                f"Indexed {idx['total_indexed']} notes "
+                f"(+{idx['added']} added, ~{idx['updated']} updated, "
+                f"-{idx['removed']} removed, ={idx['unchanged']} unchanged)\n"
+                f"DB: {idx['db_path']}"
+            )
+        else:
+            print("Index sync skipped.")
+        for warn in result.get("warnings", []):
+            print(f"warning: {warn}", file=sys.stderr)
     return 0
 
 
@@ -436,6 +530,31 @@ def build_parser() -> argparse.ArgumentParser:
     ss_parser.add_argument("--max-tokens", type=int, default=None, help="Context token budget.")
     ss_parser.set_defaults(func=_cmd_hook_session_start)
 
+    pi_parser = hook_sub.add_parser(
+        "pre-invocation",
+        help="Emit automatic FTS5 context JSON for PreInvocation / UserPromptSubmit hook.",
+    )
+    pi_parser.add_argument(
+        "--adapter",
+        choices=("antigravity", "claude", "plain"),
+        default="antigravity",
+        help="Target agent hook output contract.",
+    )
+    pi_parser.add_argument("--vault", help="Explicit path to vault root.")
+    pi_parser.add_argument("--max-tokens", type=int, default=None, help="Context token budget.")
+    pi_parser.add_argument(
+        "--limit",
+        type=int,
+        default=DEFAULT_PRE_INVOCATION_LIMIT,
+        help="Maximum candidate search hits.",
+    )
+    pi_parser.add_argument(
+        "--no-sync",
+        action="store_true",
+        help="Query existing FTS5 index without rescanning the vault first.",
+    )
+    pi_parser.set_defaults(func=_cmd_hook_pre_invocation)
+
     stop_parser = hook_sub.add_parser(
         "stop",
         help="Record lightweight append-only session trace for Stop hook.",
@@ -550,6 +669,44 @@ def build_parser() -> argparse.ArgumentParser:
     )
     init_parser.add_argument("--json", action="store_true", help="Output init summary as JSON.")
     init_parser.set_defaults(func=_cmd_init)
+
+    setup_parser = subparsers.add_parser(
+        "setup",
+        help="Install harness hooks, warm the FTS5 index, and check Python integration.",
+    )
+    setup_parser.add_argument(
+        "--vault",
+        help="Path to the vault root (defaults to auto-discovery/cwd).",
+    )
+    setup_parser.add_argument(
+        "--adapter",
+        dest="adapters",
+        nargs="+",
+        choices=("antigravity", "claude", "all"),
+        default=["all"],
+        help="Adapters to configure (default: all).",
+    )
+    setup_parser.add_argument(
+        "--python",
+        default=None,
+        help="Python command to embed in hook configs (defaults to OS convention).",
+    )
+    setup_parser.add_argument(
+        "--no-index",
+        action="store_true",
+        help="Skip building/syncing the out-of-vault FTS5 index during setup.",
+    )
+    setup_parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Fail if config.toml does not exist in the vault root.",
+    )
+    setup_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output setup summary as JSON.",
+    )
+    setup_parser.set_defaults(func=_cmd_setup)
 
     return parser
 
