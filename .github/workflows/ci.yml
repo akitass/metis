@@ -1,0 +1,144 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.11", "3.12", "3.13"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run unit test suite
+        run: python -m unittest discover -s tests -v
+
+      - name: Clean venv install and CLI smoke test
+        shell: python
+        run: |
+          import json
+          import os
+          import subprocess
+          import sys
+          import tempfile
+          import tomllib
+          import venv
+          from pathlib import Path
+
+          if hasattr(sys.stdout, "reconfigure"):
+              sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+          repo_root = Path.cwd().resolve()
+          expected_version = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          with tempfile.TemporaryDirectory() as tmp:
+              tmp_path = Path(tmp)
+              venv_dir = tmp_path / "venv"
+              vault_dir = tmp_path / "smoke-vault"
+              state_dir = tmp_path / "smoke-state"
+              work_dir = tmp_path / "outside-repo"
+              work_dir.mkdir()
+
+              venv.create(venv_dir, with_pip=True)
+              bin_dir = venv_dir / ("Scripts" if sys.platform == "win32" else "bin")
+              venv_py = bin_dir / ("python.exe" if sys.platform == "win32" else "python")
+              metis_bin = bin_dir / ("metis.exe" if sys.platform == "win32" else "metis")
+
+              env = os.environ.copy()
+              env["METIS_STATE_DIR"] = str(state_dir)
+
+              def run(cmd, *, cwd=work_dir):
+                  proc = subprocess.run(
+                      cmd,
+                      cwd=str(cwd),
+                      env=env,
+                      capture_output=True,
+                      text=True,
+                      encoding="utf-8",
+                      errors="replace",
+                      check=False,
+                  )
+                  if proc.returncode != 0:
+                      print(f"COMMAND FAILED ({proc.returncode}): {cmd}")
+                      print("STDOUT:", proc.stdout)
+                      print("STDERR:", proc.stderr)
+                      sys.exit(proc.returncode)
+                  return proc
+
+              # Install wheel cleanly from repository root.
+              run([str(venv_py), "-m", "pip", "install", str(repo_root)])
+
+              # Verify bundled templates are included in the installed wheel (imported outside repo).
+              tpl_check = run(
+                  [
+                      str(venv_py),
+                      "-c",
+                      (
+                          "import metis; from pathlib import Path; "
+                          f"repo = Path({str(repo_root)!r}).resolve(); "
+                          "pkg = Path(metis.__file__).resolve().parent; "
+                          "assert pkg != repo and repo not in pkg.parents, f'Imported from repo: {pkg}'; "
+                          "assert (pkg / 'templates' / 'vault_agents.md').is_file(); "
+                          "assert (pkg / 'templates' / 'vault_claude.md').is_file(); "
+                          "print(metis.__version__, pkg)"
+                      ),
+                  ]
+              )
+              print("Installed wheel check:", tpl_check.stdout.strip())
+
+              # Console script --help and --version smoke checks.
+              run([str(metis_bin), "--help"])
+              ver = run([str(metis_bin), "--version"])
+              print("CLI version:", ver.stdout.strip())
+              assert expected_version in ver.stdout
+
+              # End-to-end vault smoke test: init --adapter all -> doctor --strict -> maintain --json.
+              run(
+                  [
+                      str(metis_bin),
+                      "init",
+                      "--vault",
+                      str(vault_dir),
+                      "--non-interactive",
+                      "--name",
+                      "SmokeBrain",
+                      "--adapter",
+                      "all",
+                      "--python",
+                      str(venv_py),
+                  ]
+              )
+              doc = run([str(metis_bin), "doctor", "--vault", str(vault_dir), "--strict"])
+              print(doc.stdout)
+
+              maint = run(
+                  [
+                      str(metis_bin),
+                      "maintain",
+                      "--vault",
+                      str(vault_dir),
+                      "--strict",
+                      "--json",
+                  ]
+              )
+              payload = json.loads(maint.stdout)
+              assert payload["ok"] is True, payload
+              assert payload["doctor"]["ok"] is True, payload
+              print("Maintain JSON ok:", payload["ok"])

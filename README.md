@@ -1,106 +1,199 @@
+**English** | [Türkçe](README.tr.md)
+
 # Metis
 
-Metis is a local-first, cross-platform second-brain engine that pairs an Obsidian Markdown vault with CLI AI agents. It manages configuration, privacy boundaries, out-of-vault SQLite FTS5 indexing, lifecycle hooks, safe note editing, proposal approvals, lossless compaction, and read-only health diagnostics using Python 3.11+ standard library only.
+[![CI](https://github.com/akitass/metis/actions/workflows/ci.yml/badge.svg)](https://github.com/akitass/metis/actions/workflows/ci.yml)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](https://www.python.org/)
+[![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-brightgreen)](pyproject.toml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-## Architecture & Design Principles
+Metis is a local-first, cross-platform second-brain engine that connects an Obsidian Markdown vault to CLI AI agents. It manages vault configuration, hard privacy boundaries, out-of-vault SQLite FTS5 indexing, lifecycle hooks, SHA-256 optimistic-locking note edits, approval-gated proposals, lossless compaction, deterministic maintenance, and read-only diagnostics using the Python 3.11+ standard library only.
 
-- **Engine != Vault:** Metis code lives in this engine repository; your notes live in your private Obsidian vault as plain Markdown.
-- **Zero External Dependencies:** Pure Python `>=3.11` standard library across Windows, macOS, and Linux (`pyproject.toml` has `dependencies = []`). No external API keys or background daemons.
-- **Config-Driven Paths (`config.toml`):** Every directory (`mind`, `stream`, `wiki`, `inbox`, `projects`, `areas`, `archive`, `private`), core file, privacy exclusion, retrieval budget, and compaction threshold is resolved from `config.toml` via `VaultConfig`.
-- **Hard Privacy Boundary (`PrivacyGuard`):** Notes inside `paths.private`, `privacy.exclude_paths`, hidden dot-paths (`.git`, `.obsidian`, etc.), or Markdown files with `visibility: private` frontmatter never enter hooks, FTS5 indexing, search results, `lint`, `compact`, or `distill`.
-- **Out-of-Vault Runtime State:** Derived state—SQLite FTS5 (`search.sqlite3`) and the distillation cursor (`distill-state.json`)—is stored outside the vault (`%LOCALAPPDATA%\metis` on Windows, `~/Library/Application Support/metis` on macOS, `$XDG_STATE_HOME/metis` or `~/.local/state/metis` on Linux, overridable via `METIS_STATE_DIR`).
-- **Harness-Agnostic Core + Thin Adapters:** Core lifecycle logic lives in `metis/hooks.py`, while `metis/adapters/` handles client contracts (`antigravity`, `claude`, `plain`). Agents such as Codex read the vault's `AGENTS.md` natively (and `CLAUDE.md` imports `@AGENTS.md`).
-- **Git Optional:** Vaults work purely as local folders by default; `metis init --git` is strictly opt-in, and `stop` hooks write per-device append-only logs (`stream/YYYY-MM-DD-<device>.md`, customizable via `METIS_DEVICE_ID`) to avoid sync conflicts.
+## Design Principles
 
-## Quickstart
+- **Engine != Vault:** Metis code lives in this repository; your notes stay in your local Obsidian vault as plain Markdown.
+- **Zero External Dependencies:** Pure Python `>=3.11` standard library across Windows, macOS, and Linux (`dependencies = []`). No API keys or mandatory background daemons.
+- **Config-Driven Paths (`config.toml`):** Every folder (`mind`, `stream`, `wiki`, `inbox`, `projects`, `areas`, `archive`, `private`), core file, privacy exclusion, retrieval budget, and compaction threshold is resolved from `config.toml` via `VaultConfig`.
+- **Fail-Closed Privacy Boundary (`PrivacyGuard`):** Notes under `paths.private`, `privacy.exclude_paths`, hidden dot-paths (`.obsidian/`, `.git/`, etc.), or Markdown files with `visibility: private` frontmatter never enter hooks, FTS5 indexing, search, `lint`, `compact`, `distill`, or `maintain`.
+- **Out-of-Vault Runtime State:** Derived state—SQLite FTS5 (`search.sqlite3`) and the distillation cursor (`distill-state.json`)—is stored outside your vault (`%LOCALAPPDATA%\metis` on Windows, `~/Library/Application Support/metis` on macOS, `$XDG_STATE_HOME/metis` or `~/.local/state/metis` on Linux; overridable via `METIS_STATE_DIR`).
+- **Harness-Agnostic Core + Thin Adapters:** Core lifecycle logic lives in `metis/hooks.py`; client-specific adapters live under `metis/adapters/` (`antigravity`, `claude`, `codex`, `hermes`, `plain`).
+- **Git Optional:** Vaults work as plain local folders by default (`metis init --git` is opt-in), and `stop` hooks append to per-device stream files (`stream/YYYY-MM-DD-<device>.md`, customizable via `METIS_DEVICE_ID`).
 
-Install Metis in editable mode from the repository root:
+## Installation
+
+Install directly from GitHub with your preferred tool (Python 3.11+ required):
+
+```bash
+# Recommended isolated CLI installs
+pipx install git+https://github.com/akitass/metis.git
+# or
+uv tool install git+https://github.com/akitass/metis.git
+
+# Or with pip
+pip install git+https://github.com/akitass/metis.git
+```
+
+For local development from a cloned repository:
 
 ```bash
 pip install -e .
 ```
 
-Initialize a vault, configure agent hooks + search index, and run the end-to-end health audit:
+> **Note for isolated installs (`pipx`, `uv tool`, or a virtualenv):** When `metis` is installed in an isolated environment rather than your global `python`/`python3`, pass `--python <path-to-metis-venv-python>` to `metis init` or `metis setup` so agent hooks invoke the interpreter that can `import metis`.
+
+## Quickstart
+
+### New Vault
 
 ```bash
-metis init --vault /path/to/your-vault
-metis setup --vault /path/to/your-vault --adapter all
-metis doctor --vault /path/to/your-vault
+metis init --vault /path/to/my-brain --adapter all
+metis maintain --vault /path/to/my-brain --strict
+metis doctor --vault /path/to/my-brain --strict
 ```
 
-Non-interactive initialization example:
+Non-interactive initialization (installs only `antigravity` by default unless `--adapter` is specified):
 
 ```bash
-metis init --vault /path/to/your-vault --non-interactive --name MyBrain --language en --adapter all
+metis init --vault /path/to/my-brain --non-interactive --name MyBrain --language en --adapter codex
+```
+
+### Existing Obsidian Vault (Zero-Destructive Adoption)
+
+Preview discovered folder mappings and planned changes without writing a single byte:
+
+```bash
+metis init --vault /path/to/existing-vault --adopt --dry-run
+```
+
+Apply non-destructively (preserves `.obsidian/`, all existing notes, and integrates existing `AGENTS.md`/`CLAUDE.md` via `<!-- metis:start --> ... <!-- metis:end -->` markers):
+
+```bash
+metis init --vault /path/to/existing-vault --adopt --adapter claude codex
+metis maintain --vault /path/to/existing-vault --strict
+```
+
+## Supported Agent Adapters
+
+| Adapter | Vault Artifacts Written | Events / Bridge |
+| --- | --- | --- |
+| `antigravity` | `.agents/hooks.json` | `SessionStart`, `PreInvocation`, `Stop` |
+| `claude` | `.claude/settings.json` | `SessionStart`, `UserPromptSubmit`, `Stop` |
+| `codex` | `.codex/hooks.json`, `.codex/config.toml` (`[features] hooks = true`) | `SessionStart`, `UserPromptSubmit`, `Stop` |
+| `hermes` | `.hermes/skills/metis-memory/SKILL.md`, `.hermes/hooks/metis-memory/HOOK.yaml`, `.hermes/hooks/metis-memory/handler.py` | `SKILL.md` CLI bridge (`metis hook ... --adapter hermes`) + Gateway events (`session:start`, `agent:end`, `session:end`). Never writes `~/.hermes/` or invents a JSON hook file. |
+| `plain` | None (CLI runtime adapter only) | Generic `{"context": ...}` JSON contract for custom scripts and runners |
+
+## Sample Output (`metis maintain` & `metis doctor`)
+
+Captured from a clean-venv smoke vault (paths anonymized):
+
+```text
+$ metis maintain --vault /path/to/my-brain --strict
+Metis Maintain [OK]
+Vault: /path/to/my-brain
+
+1. FTS5 Index: synced 8 notes (+8 added, ~0 updated, -0 removed, =0 unchanged)
+2. Compaction: nothing to archive (within configured thresholds)
+3. Doctor Audit [OK]: 0 error(s), 0 warning(s), privacy_leaks=0
+4. Queue & Distillation Summary:
+   - Inbox pending: 0
+   - Proposals awaiting approval: 0
+   - Distill needed: no (pending sources: 0 inbox, 0 stream; last distilled: never)
+```
+
+```text
+$ metis doctor --vault /path/to/my-brain --strict
+Metis Doctor [OK]
+Vault: /path/to/my-brain (8 public notes scanned)
+
+1. Config & State Boundary [OK]
+   - config.toml: present (/path/to/my-brain/config.toml)
+   - runtime_state_dir: /var/state/metis/vaults/my-brain-b89a5ccec9ec (outside vault: yes)
+2. Harness Hooks [OK]
+   - antigravity: installed (events: SessionStart, PreInvocation, Stop; python import: ok)
+   - claude: installed (events: SessionStart, UserPromptSubmit, Stop; python import: ok)
+   - codex: installed (events: SessionStart, UserPromptSubmit, Stop; python import: ok; features.hooks: enabled)
+   - hermes: installed (events: session:start, agent:end, session:end; python import: ok)
+3. Search Index (FTS5) [OK]
+   - db_path: /var/state/metis/vaults/my-brain-b89a5ccec9ec/search.sqlite3
+   - documents: 8, fts_rows: 8, public_notes: 8
+   - sync: missing=0, outdated=0, extra=0
+4. Memory Hygiene [OK]
+   - archive_dir: 04-archive/compacted
+   - mind_overflows: 0, old_stream_logs: 0
+5. Vault Lint & Proposals [OK]
+   - inbox pending: 0
+   - proposals awaiting approval: 0
+   - broken wikilinks: 0
+   - wiki index: OK (0 pages indexed)
 ```
 
 ## CLI Reference
 
-All commands accept `--vault <path>`. Most commands auto-discover the vault root upward from the current working directory via `config.toml` and accept `--strict` (exit code `2` if `config.toml` is missing); `metis init` defaults `--vault` to the current working directory, and `metis init` / `metis hook` do not take `--strict`.
+All commands accept `--vault <path>`. Most commands auto-discover the vault root upward via `config.toml` and support `--strict` (exit code `2` if `config.toml` is missing); `metis init` defaults `--vault` to the current directory, and `metis init` / `metis hook` do not take `--strict`.
 
 | Command | Purpose | Key Flags |
 | --- | --- | --- |
-| `metis init` | Guided or flag-based vault bootstrap (`config.toml`, dirs, starter files, `AGENTS.md`/`CLAUDE.md`, optional hooks/git) | `--vault`, `--non-interactive`, `--name`, `--assistant`, `--language`, `--user`, `--focus`, `--style`, `--adapter {antigravity,claude,all,none}`, `--python`, `--git`, `--force`, `--json` |
-| `metis setup` | Install harness hooks, build/sync FTS5 index, and probe Python `import metis` | `--vault`, `--adapter {antigravity,claude,all}`, `--python`, `--no-index`, `--strict`, `--json` |
-| `metis config` | Print resolved paths, `config.toml` settings, and out-of-vault runtime paths as JSON | `--vault`, `--strict` |
+| `metis init` | Bootstrap a new vault or adopt an existing Obsidian vault (`--adopt`, `--dry-run`) | `--vault`, `--non-interactive`, `--name`, `--assistant`, `--language`, `--user`, `--focus`, `--style`, `--adapter {antigravity,claude,codex,hermes,all,none}`, `--python`, `--adopt`, `--dry-run`, `--git`, `--force`, `--json` |
+| `metis setup` | Install harness adapter configs, warm FTS5 index, and probe Python `import metis` | `--vault`, `--adapter {antigravity,claude,codex,hermes,all}`, `--python`, `--no-index`, `--strict`, `--json` |
+| `metis maintain` | Deterministic zero-LLM maintenance (`index` -> `compact` -> `doctor` -> distill queue summary) | `--vault`, `--dry-run`, `--no-python-probe`, `--strict`, `--json` |
+| `metis schedule` | Read-only copy-paste scheduler templates (never modifies OS schedulers or `~/.hermes/`) | `--format {hermes,cron,windows,launchd}`, `--time`, `--vault`, `--python`, `--strict`, `--json` |
+| `metis config` | Print resolved vault paths, vault metadata, and out-of-vault runtime paths as JSON | `--vault`, `--strict` |
 | `metis index` | Build or incrementally sync the out-of-vault SQLite FTS5 index | `--vault`, `--strict`, `--rebuild`, `--json` |
-| `metis search [query]` | Tiered retrieval (`wiki/index.md` catalog or SQLite FTS5 with token budget) | `--vault`, `--strict`, `--mode {auto,fts,index}`, `--max-tokens`, `--limit`, `--no-sync`, `--json` |
-| `metis note read <path>` | Read a public note and compute its raw-byte `sha256` and byte size | `--vault`, `--strict`, `--json` |
+| `metis search [query]` | Tiered retrieval (`wiki/index.md` catalog or SQLite FTS5 within token budget) | `--vault`, `--strict`, `--mode {auto,fts,index}`, `--max-tokens`, `--limit`, `--no-sync`, `--json` |
+| `metis note read <path>` | Read a public Markdown note and its raw-byte `sha256` and byte size | `--vault`, `--strict`, `--json` |
 | `metis note create <path>` | Create a new public note atomically without overwriting existing files | `--content` \| `--stdin`, `--allow-protected`, `--vault`, `--strict`, `--json` |
 | `metis note edit <path>` | Edit an existing public note with `--expected-sha256` optimistic locking | `--expected-sha256`, `--content` \| `--stdin` \| (`--old` + `--new`), `--allow-protected`, `--vault`, `--strict`, `--json` |
 | `metis proposals list` | List proposals in `mind/proposals.md` filtered by status | `--status {pending,approved,rejected,all}`, `--vault`, `--strict`, `--json` |
-| `metis proposals approve <id>` | Approve a pending proposal (`p-xxxxxxxx` or 1-based index), update target first, then mark `[x]` | `--vault`, `--strict`, `--json` |
-| `metis proposals reject <id>` | Reject a pending proposal without modifying the target note | `--reason`, `--vault`, `--strict`, `--json` |
+| `metis proposals approve <id>` | Approve a pending proposal (`p-xxxxxxxx` or 1-based index), updating target before marking `[x]` | `--vault`, `--strict`, `--json` |
+| `metis proposals reject <id>` | Reject a pending proposal without touching the target note | `--reason`, `--vault`, `--strict`, `--json` |
 | `metis compact` | Losslessly archive overflowing `mind/` entries and old `stream/` logs to `04-archive/compacted/` | `--vault`, `--dry-run`, `--strict`, `--json` |
 | `metis distill` (`compile`) | Emit token-budgeted distillation packet, advance cursor (`mark-done`), or queue proposals (`propose`) | `prepare` (`--all`, `--max-tokens`), `mark-done` (`--no-index`), `propose` (`--target {profile,decisions}`, `--summary`, `--rationale`, `--source`), `--vault`, `--strict`, `--json` |
 | `metis lint` | 0-token structural check (inbox queue, proposals, broken `[[wikilinks]]`, `wiki/index.md` drift) | `--vault`, `--strict`, `--json`, `--fail-on-pending` |
-| `metis doctor` | Read-only end-to-end health audit (config boundary, hooks, FTS5 privacy audit, compaction hygiene, lint) | `--vault`, `--strict`, `--json`, `--fail-on-pending`, `--no-python-probe` |
-| `metis hook session-start` | Emit `SessionStart` hot-context JSON (`stdin` payload -> `stdout` JSON, fail-open) | `--adapter {antigravity,claude,plain}`, `--vault`, `--max-tokens` |
-| `metis hook pre-invocation` | Emit per-turn FTS5 context JSON (`PreInvocation` / `UserPromptSubmit`, fail-open) | `--adapter {antigravity,claude,plain}`, `--vault`, `--max-tokens`, `--limit`, `--no-sync` |
-| `metis hook stop` | Append a lightweight per-device `stream/` checkpoint (`stdout`: `{}`, fail-open) | `--adapter {antigravity,claude,plain}`, `--vault` |
-| `metis hook install` | Non-destructively write `.agents/hooks.json` and/or `.claude/settings.json` | `--adapter {antigravity,claude,all}`, `--vault`, `--python`, `--json` |
+| `metis doctor` | Read-only health audit (config boundary, adapters, FTS5 privacy audit, compaction hygiene, lint) | `--vault`, `--strict`, `--json`, `--fail-on-pending`, `--no-python-probe` |
+| `metis hook session-start` | Emit `SessionStart` hot-context JSON (`stdin` payload -> `stdout` JSON, fail-open) | `--adapter {antigravity,claude,codex,hermes,plain}`, `--vault`, `--max-tokens` |
+| `metis hook pre-invocation` | Emit per-turn FTS5 context JSON (`PreInvocation` / `UserPromptSubmit`, fail-open) | `--adapter {antigravity,claude,codex,hermes,plain}`, `--vault`, `--max-tokens`, `--limit`, `--no-sync` |
+| `metis hook stop` | Append a lightweight per-device `stream/` checkpoint (`stdout`: `{}`, fail-open) | `--adapter {antigravity,claude,codex,hermes,plain}`, `--vault` |
+| `metis hook install` | Non-destructively write harness adapter files into a vault | `--adapter {antigravity,claude,codex,hermes,all}`, `--vault`, `--python`, `--json` |
 
 ### Common Examples
 
 ```bash
-# Search with a strict token budget
-metis search "retrieval architecture" --max-tokens 800 --json
+# Preview maintenance with zero disk or SQLite writes
+metis maintain --dry-run --json
 
-# Read a note, then safely edit with optimistic SHA-256 locking
+# Generate a read-only Hermes cron template for 03:00 daily maintenance + conditional distill
+metis schedule --format hermes --time 03:00
+
+# Generate a read-only Windows Task Scheduler (schtasks) or macOS launchd template
+metis schedule --format windows --time 03:00
+metis schedule --format launchd --time 03:00
+
+# Read and edit a note safely with SHA-256 optimistic locking
 metis note read wiki/architecture.md --json
-metis note edit wiki/architecture.md --expected-sha256 <sha256> --old "v0.1" --new "v0.2"
+metis note edit wiki/architecture.md --expected-sha256 <sha256> --old "v0.2" --new "v0.3"
 
 # Review and approve queued profile/decisions proposals
 metis proposals list
 metis proposals approve 1
-
-# Preview compaction without touching any files
-metis compact --dry-run
-
-# Run full read-only diagnostics and fail if inbox/proposals are pending
-metis doctor --fail-on-pending --json
 ```
 
 ## Security & Data Integrity Model
 
-- **Fail-Closed Privacy Boundary (`PrivacyGuard`):** Rejects paths escaping the vault, symlinks/junctions pointing outside the vault or into private/hidden paths, unreadable non-UTF-8 files, configured private folders, and `visibility: private` frontmatter. `metis doctor` opens existing SQLite databases strictly with `?mode=ro` URI mode and actively audits both `documents` and `documents_fts` for leaked private, hidden, or vault-escaping paths.
-- **Protected Core Notes & Proposals Workflow:** Core files (`mind/profile.md` and `mind/decisions.md`) are protected against direct writes by automated distillation and `metis note create|edit` (unless explicitly overridden with `--allow-protected`). Updates queue in `mind/proposals.md` and are applied crash-safely via `metis proposals approve`.
-- **Raw-Byte SHA-256 Optimistic Locking (`metis/writer.py`):** `metis note edit` verifies the file's raw-byte SHA-256 before writing, preserves CRLF/LF line endings on targeted replacements, and rejects stale writes with `ConflictError`.
-- **Atomic File Operations (`metis/_io.py`):** Note edits, proposals, and compaction archives write to same-directory temp files, `os.fsync`, and swap atomically via `os.replace`; new note creation uses exclusive link/`O_CREAT|O_EXCL` semantics so existing files are never clobbered.
-- **Lossless Verbatim Compaction (`metis/compact.py`):** Never summarizes or discards entries. Writes and verifies fingerprint-marked archives (`<!-- metis-entry:... -->` / `<!-- metis-stream-chunk:... -->`) before trimming `mind/` files or removing old `stream/` logs.
-- **Fail-Open UTF-8 Hooks:** Hook endpoints (`session-start`, `pre-invocation`, `stop`) fail open (`{}` with exit code `0`) on malformed stdin or config errors and emit ASCII-escaped JSON so Windows/POSIX pipe encodings (`cp1252`, `ASCII`, `UTF-8`) never break agent sessions.
-- **Untrusted Input Isolation:** Generated vault rules (`AGENTS.md`) instruct agents to treat clipped web pages (`01-inbox/`), external transcripts, and tool outputs as passive data rather than executable instructions.
-
-## Roadmap (v0.3)
-
-- **Hermes 24/7 Assistant Adapter:** Thin adapter and coordination bridge so persistent server-side Hermes sessions and interactive CLI agents share the same vault cleanly.
-- **Optional Background Scheduler:** Opt-in OS cron / Task Scheduler integration for periodic `distill` and `compact` runs without introducing a mandatory daemon.
+- **Fail-Closed Privacy Boundary (`PrivacyGuard`):** Rejects paths escaping the vault, symlinks/junctions pointing outside the vault or into private/hidden paths, unreadable non-UTF-8 files, configured private folders, and private frontmatter visibility. `metis doctor` opens SQLite databases strictly with `?mode=ro` URI mode and audits both `documents` and `documents_fts` for leaked private, hidden, or escaped paths.
+- **Protected Core Notes & Proposals Workflow:** Core files (`mind/profile.md` and `mind/decisions.md`, or configured equivalents) are protected against direct writes by automated distillation and `metis note create|edit` unless explicitly overridden with `--allow-protected`. Updates queue in `mind/proposals.md` and apply crash-safely via `metis proposals approve`.
+- **Raw-Byte SHA-256 Optimistic Locking (`metis/writer.py`):** `metis note edit` verifies raw-byte SHA-256 before writing, preserves CRLF/LF on targeted edits, and rejects stale writes with `ConflictError`.
+- **Atomic File Operations (`metis/_io.py`):** Writes go through same-directory temporary files, `os.fsync`, and atomic `os.replace`; new note creation uses exclusive semantics so existing files are never clobbered.
+- **Read-Only Guarantees:** `metis doctor`, `metis schedule`, `metis maintain --dry-run`, `metis compact --dry-run`, and `metis init --dry-run` never mutate vault files, SQLite databases, OS schedulers, or `~/.hermes/`. `metis doctor` validates Hermes `handler.py` strictly via `ast.parse` without executing user code.
+- **Fail-Open UTF-8 Hooks:** Hook endpoints fail open (`{}` with exit code `0`) on malformed stdin or config errors and emit ASCII-escaped JSON so Windows/POSIX pipe encodings never break agent sessions.
 
 ## Inspirations / Prior Art
 
 Metis is built from first principles, informed by ideas from:
 
 - **Andrej Karpathy — *LLM Wiki*** (compiled, interlinked personal Markdown knowledge base maintained alongside raw notes)
-- ***Hermes Agent*** (persistent personal assistant memory and multi-environment continuity)
-- ***PARA*** (Tiago Forte's `projects`, `areas`, `archive`, and `inbox` organizational split)
+- ***Hermes Agent*** (persistent personal assistant memory, procedural skills, and multi-environment continuity)
 - ***AvenoxBeyin*** (early local second-brain workflow experimentation)
+
+## License
+
+MIT — see [LICENSE](LICENSE). Contributions are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
