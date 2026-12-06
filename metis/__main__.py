@@ -32,9 +32,11 @@ from metis.hooks import (
     setup_vault_hooks,
 )
 from metis.lint import format_lint_report, run_lint
+from metis.maintain import format_maintain_report, run_maintain
 from metis.onboarding import (
     OnboardingAnswers,
     collect_interactive_answers,
+    format_init_result,
     initialize_vault,
 )
 from metis.proposals import (
@@ -44,6 +46,12 @@ from metis.proposals import (
     format_proposals_list,
     list_proposals,
     reject_proposal,
+)
+from metis.schedule import (
+    DEFAULT_SCHEDULE_TIME,
+    VALID_SCHEDULE_FORMATS,
+    format_schedule_output,
+    generate_schedule_template,
 )
 from metis.search import format_search_response, index_vault, retrieve
 from metis.writer import create_note, edit_note, read_note
@@ -511,9 +519,40 @@ def _cmd_compact(args: argparse.Namespace) -> int:
     cfg = load_config(vault_root, require_file=args.strict)
     report = compact_vault(cfg, dry_run=args.dry_run)
     if args.json:
-        print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+        _print_json_safe(report.to_dict())
     else:
-        print(format_compact_report(report))
+        _print_text_safe(format_compact_report(report))
+    return 0
+
+
+def _cmd_maintain(args: argparse.Namespace) -> int:
+    vault_root = _resolve_vault_arg(args.vault)
+    cfg = load_config(vault_root, require_file=args.strict)
+    report = run_maintain(
+        cfg,
+        dry_run=bool(args.dry_run),
+        probe_python=not bool(args.no_python_probe),
+    )
+    if args.json:
+        _print_json_safe(report.to_dict())
+    else:
+        _print_text_safe(format_maintain_report(report))
+    return 1 if report.has_issues else 0
+
+
+def _cmd_schedule(args: argparse.Namespace) -> int:
+    vault_root = _resolve_vault_arg(args.vault)
+    cfg = load_config(vault_root, require_file=args.strict)
+    schedule = generate_schedule_template(
+        cfg,
+        fmt=args.format,
+        time_str=args.time,
+        python_cmd=args.python,
+    )
+    if args.json:
+        _print_json_safe(schedule.to_dict())
+    else:
+        _print_text_safe(format_schedule_output(schedule))
     return 0
 
 
@@ -525,7 +564,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
     )
 
     if args.non_interactive or not (sys.stdin is not None and sys.stdin.isatty()):
-        raw_adapters = args.adapters or ["antigravity"]
+        raw_adapters = args.adapters if args.adapters is not None else ["antigravity"]
         adapters = resolve_install_adapters(raw_adapters, allow_none=True)
 
         focus = tuple(
@@ -543,26 +582,46 @@ def _cmd_init(args: argparse.Namespace) -> int:
             adapters=adapters,
             init_git=args.git,
             python_cmd=args.python,
+            adopt=bool(args.adopt),
         )
     else:
-        answers = collect_interactive_answers(vault_root)
+        explicit_adapters = (
+            resolve_install_adapters(args.adapters, allow_none=True)
+            if args.adapters is not None
+            else None
+        )
+        answers = collect_interactive_answers(
+            vault_root,
+            explicit_adapters=explicit_adapters,
+            adopt=bool(args.adopt),
+            python_cmd=args.python,
+            init_git_default=bool(args.git),
+            default_vault_name=args.name,
+            default_assistant_name=args.assistant,
+            default_language=args.language,
+            default_user_name=args.user or "",
+            default_focus=args.focus or "",
+            default_style=args.style or "",
+        )
 
-    result = initialize_vault(vault_root, answers, force=args.force)
+    result = initialize_vault(
+        vault_root,
+        answers,
+        force=bool(args.force),
+        adopt=bool(args.adopt),
+        dry_run=bool(args.dry_run),
+    )
     if args.json:
-        print(json.dumps(result.to_dict(), indent=2, ensure_ascii=False))
+        _print_json_safe(result.to_dict())
     else:
-        print(f"Initialized Metis vault at {result.vault_root}")
-        print(
-            f"Created {len(result.created_dirs)} dir(s), "
-            f"{len(result.created_files)} file(s), "
-            f"skipped {len(result.skipped_files)} existing file(s)."
-        )
-        if result.installed_hooks:
-            print(f"Installed hooks: {', '.join(result.installed_hooks)}")
-        if result.git_initialized:
-            print("Initialized Git repository.")
+        _print_text_safe(format_init_result(result))
         for warn in result.warnings:
-            print(f"warning: {warn}", file=sys.stderr)
+            msg = f"warning: {warn}"
+            try:
+                print(msg, file=sys.stderr)
+            except UnicodeEncodeError:
+                enc = getattr(sys.stderr, "encoding", None) or "ascii"
+                print(msg.encode(enc, errors="replace").decode(enc), file=sys.stderr)
     return 0
 
 
@@ -932,10 +991,20 @@ def build_parser() -> argparse.ArgumentParser:
         dest="adapters",
         nargs="+",
         choices=(*INSTALLABLE_ADAPTERS, "all", "none"),
-        default=["antigravity"],
-        help="Agent hook adapters to install (default: antigravity).",
+        default=None,
+        help="Agent hook adapters to install (defaults to antigravity in non-interactive mode; prompted interactively when omitted).",
     )
     init_parser.add_argument("--python", default=None, help="Python command for generated hook configs.")
+    init_parser.add_argument(
+        "--adopt",
+        action="store_true",
+        help="Non-destructively adopt an existing Obsidian/Markdown vault (discover folder paths and preserve existing AGENTS.md/CLAUDE.md).",
+    )
+    init_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview planned init/adopt actions without writing a single byte to disk.",
+    )
     init_parser.add_argument(
         "--git",
         action="store_true",
@@ -948,6 +1017,72 @@ def build_parser() -> argparse.ArgumentParser:
     )
     init_parser.add_argument("--json", action="store_true", help="Output init summary as JSON.")
     init_parser.set_defaults(func=_cmd_init)
+
+    maintain_parser = subparsers.add_parser(
+        "maintain",
+        help="Run deterministic maintenance (index -> compact -> doctor -> distill queue summary).",
+    )
+    maintain_parser.add_argument(
+        "--vault",
+        help="Path to the vault root (defaults to auto-discovery from cwd).",
+    )
+    maintain_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Inspect maintenance plan without writing to vault files or SQLite DB.",
+    )
+    maintain_parser.add_argument(
+        "--no-python-probe",
+        action="store_true",
+        help="Skip subprocess check verifying installed hook Python commands can import metis.",
+    )
+    maintain_parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Fail if config.toml does not exist in the vault root.",
+    )
+    maintain_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output maintenance report as JSON.",
+    )
+    maintain_parser.set_defaults(func=_cmd_maintain)
+
+    schedule_parser = subparsers.add_parser(
+        "schedule",
+        help="Generate read-only scheduler templates/commands (Hermes, cron, Windows schtasks, macOS launchd).",
+    )
+    schedule_parser.add_argument(
+        "--format",
+        required=True,
+        choices=VALID_SCHEDULE_FORMATS,
+        help="Target scheduler template format (read-only; never auto-installs).",
+    )
+    schedule_parser.add_argument(
+        "--time",
+        default=DEFAULT_SCHEDULE_TIME,
+        help=f"Daily local run time in HH:MM 24-hour format (default: {DEFAULT_SCHEDULE_TIME}).",
+    )
+    schedule_parser.add_argument(
+        "--vault",
+        help="Path to the vault root (defaults to auto-discovery from cwd).",
+    )
+    schedule_parser.add_argument(
+        "--python",
+        default=None,
+        help="Python command to embed in generated templates (defaults to OS convention).",
+    )
+    schedule_parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Fail if config.toml does not exist in the vault root.",
+    )
+    schedule_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output schedule template metadata as JSON.",
+    )
+    schedule_parser.set_defaults(func=_cmd_schedule)
 
     setup_parser = subparsers.add_parser(
         "setup",
