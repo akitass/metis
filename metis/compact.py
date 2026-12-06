@@ -1,0 +1,571 @@
+"""Lossless verbatim vault compaction (`metis compact`).
+
+Design invariants:
+- Pure Python 3.11+ standard library only; cross-platform UTF-8 (`newline="\n"`).
+- Config-driven paths & thresholds via `[compact]` in `config.toml`.
+- Fail-closed privacy & hidden-path boundary: skips any private/hidden mind or
+  stream file and refuses to write if `compact_archive_dir` resolves private,
+  hidden, or outside the vault.
+- Lossless & crash-safe: never summarizes or drops archived entries; always writes
+  archive files atomically FIRST (`os.replace`), verifies, and ONLY THEN rewrites
+  trimmed mind files or unlinks moved stream logs.
+- Idempotent: tags archived mind entries with batch-safe fingerprints
+  `<!-- metis-entry:<12-hex> -->` (preserving duplicate identical entries while
+  staying idempotent on crash recovery) and archives stream collisions as verbatim
+  `<!-- metis-stream-chunk:<12-hex> -->` chunks.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from metis._io import (
+    atomic_write_bytes,
+    atomic_write_text,
+    fence_indent_mask,
+    rel_posix,
+    split_frontmatter_lines,
+)
+from metis.config import VaultConfig
+from metis.privacy import PrivacyGuard
+
+_H2_RE = re.compile(r"^##\s+")
+_TOP_BULLET_RE = re.compile(r"^(?:-|\*)\s+")
+_ENTRY_MARKER_RE = re.compile(r"<!--\s*metis-entry:([0-9a-f]{12}(?:#\d+)?)\s*-->")
+_STREAM_CHUNK_MARKER_RE = re.compile(r"<!--\s*metis-stream-chunk:([0-9a-f]{12})\s*-->")
+_STREAM_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})(?=$|[-_. ])")
+
+
+@dataclass(frozen=True)
+class MindCompactResult:
+    """Per-file compaction result for a core `mind/` file."""
+
+    file: str
+    archive_file: str
+    total_entries: int
+    archived_entries: int
+    kept_entries: int
+    already_archived: int
+    changed: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "file": self.file,
+            "archive_file": self.archive_file,
+            "total_entries": self.total_entries,
+            "archived_entries": self.archived_entries,
+            "kept_entries": self.kept_entries,
+            "already_archived": self.already_archived,
+            "changed": self.changed,
+        }
+
+
+@dataclass(frozen=True)
+class CompactReport:
+    """Structured result of running `compact_vault`."""
+
+    vault_root: str
+    dry_run: bool
+    archive_dir: str
+    mind_results: tuple[MindCompactResult, ...] = ()
+    moved_files: tuple[str, ...] = ()
+    kept_files: tuple[str, ...] = ()
+
+    @property
+    def total_archived_entries(self) -> int:
+        return sum(item.archived_entries for item in self.mind_results)
+
+    @property
+    def total_moved_streams(self) -> int:
+        return len(self.moved_files)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "vault_root": self.vault_root,
+            "dry_run": self.dry_run,
+            "archive_dir": self.archive_dir,
+            "mind_results": [item.to_dict() for item in self.mind_results],
+            "moved_files": list(self.moved_files),
+            "kept_files": list(self.kept_files),
+            "total_archived_entries": self.total_archived_entries,
+            "total_moved_streams": self.total_moved_streams,
+        }
+
+
+@dataclass(frozen=True)
+class _ParsedMindDoc:
+    fm_lines: list[str]
+    body_lines: list[str]
+    entries: list[str]
+    spans: list[tuple[int, int]]  # (start_idx, end_idx_exclusive) in body_lines
+    mode: str  # "h2" or "bullet"
+
+
+def _parse_mind_document(text: str) -> _ParsedMindDoc:
+    """Losslessly split a mind Markdown document into discrete entries and exact spans."""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = normalized.split("\n")
+    if lines and lines[-1] == "":
+        lines = lines[:-1]
+
+    fm_lines, body_lines, fm_closed = split_frontmatter_lines(lines)
+    if not fm_closed:
+        return _ParsedMindDoc(
+            fm_lines=lines,
+            body_lines=[],
+            entries=[],
+            spans=[],
+            mode="bullet",
+        )
+
+    fence_indents = fence_indent_mask(body_lines)
+    h2_indices = [
+        idx
+        for idx, line in enumerate(body_lines)
+        if fence_indents[idx] < 0 and _H2_RE.match(line)
+    ]
+
+    if h2_indices:
+        entries: list[str] = []
+        spans: list[tuple[int, int]] = []
+        for pos, start in enumerate(h2_indices):
+            end = h2_indices[pos + 1] if pos + 1 < len(h2_indices) else len(body_lines)
+            trimmed_end = end
+            while trimmed_end > start and not body_lines[trimmed_end - 1].strip():
+                trimmed_end -= 1
+            entries.append("\n".join(body_lines[start:trimmed_end]))
+            spans.append((start, end))
+        return _ParsedMindDoc(
+            fm_lines=fm_lines,
+            body_lines=body_lines,
+            entries=entries,
+            spans=spans,
+            mode="h2",
+        )
+
+    # Bullet mode: find each top-level bullet's exact line span without swallowing
+    # unindented headings (e.g. `### ...`), unindented prose, or unindented code fences.
+    entries = []
+    spans = []
+    idx = 0
+    n_lines = len(body_lines)
+
+    while idx < n_lines:
+        line = body_lines[idx]
+        if fence_indents[idx] < 0 and _TOP_BULLET_RE.match(line):
+            start = idx
+            idx += 1
+            while idx < n_lines:
+                nxt = body_lines[idx]
+                if fence_indents[idx] >= 0:
+                    # Only include fenced blocks opened with indentation belonging to this bullet.
+                    if fence_indents[idx] > 0:
+                        idx += 1
+                        continue
+                    break
+                if _TOP_BULLET_RE.match(nxt):
+                    break
+                if not nxt.strip():
+                    # Include blank lines inside bullet only if bridged to an indented continuation.
+                    look = idx + 1
+                    while look < n_lines and not body_lines[look].strip():
+                        look += 1
+                    if look < n_lines and (
+                        (fence_indents[look] > 0)
+                        or (
+                            fence_indents[look] < 0
+                            and bool(body_lines[look])
+                            and body_lines[look][0].isspace()
+                            and not _TOP_BULLET_RE.match(body_lines[look])
+                        )
+                    ):
+                        idx += 1
+                        continue
+                    break
+                if nxt[0].isspace():
+                    idx += 1
+                    continue
+                # Unindented heading, prose, or delimiter ends the bullet cleanly.
+                break
+
+            trimmed_end = idx
+            while trimmed_end > start and not body_lines[trimmed_end - 1].strip():
+                trimmed_end -= 1
+            entries.append("\n".join(body_lines[start:trimmed_end]))
+            spans.append((start, trimmed_end))
+        else:
+            idx += 1
+
+    return _ParsedMindDoc(
+        fm_lines=fm_lines,
+        body_lines=body_lines,
+        entries=entries,
+        spans=spans,
+        mode="bullet",
+    )
+
+
+def _render_mind_document(parsed: _ParsedMindDoc, overflow_count: int) -> str:
+    """Remove only the exact line spans of the oldest `overflow_count` entries."""
+    removed_indices: set[int] = set()
+    for start, end in parsed.spans[:overflow_count]:
+        for line_idx in range(start, end):
+            removed_indices.add(line_idx)
+
+    remaining_body: list[str] = []
+    for idx, line in enumerate(parsed.body_lines):
+        if idx in removed_indices:
+            continue
+        remaining_body.append(line)
+
+    # Collapse runs of 3+ consecutive blank lines left by removed spans into 1 blank line.
+    cleaned_body: list[str] = []
+    blank_run = 0
+    for line in remaining_body:
+        if not line.strip():
+            blank_run += 1
+            if blank_run <= 1:
+                cleaned_body.append("")
+        else:
+            blank_run = 0
+            cleaned_body.append(line)
+
+    while cleaned_body and not cleaned_body[-1].strip():
+        cleaned_body.pop()
+    if not parsed.fm_lines:
+        while cleaned_body and not cleaned_body[0].strip():
+            cleaned_body.pop(0)
+
+    all_lines = [*parsed.fm_lines, *cleaned_body]
+    rendered = "\n".join(all_lines)
+    if rendered and not rendered.endswith("\n"):
+        rendered += "\n"
+    return rendered
+
+
+def _entry_fingerprint(entry: str, occurrence: int = 1) -> str:
+    """Deterministic occurrence-aware content fingerprint.
+
+    Preserves duplicate identical entries within the same compaction batch
+    (`fp`, `fp#2`, `fp#3`, ...) while remaining idempotent on crash recovery.
+    """
+    base = hashlib.sha256(entry.encode("utf-8")).hexdigest()[:12]
+    return base if occurrence <= 1 else f"{base}#{occurrence}"
+
+
+def _compact_single_mind_file(
+    config: VaultConfig,
+    guard: PrivacyGuard,
+    source_file: Path,
+    max_entries: int,
+    *,
+    dry_run: bool,
+) -> MindCompactResult | None:
+    if guard.is_private_path(source_file) or guard.is_hidden_path(source_file):
+        return None
+    if not (source_file.exists() or source_file.is_symlink()):
+        return None
+    if source_file.is_dir() or guard.is_private_file(source_file):
+        return None
+
+    root = config.vault_root.resolve()
+    source_rel = rel_posix(source_file, root)
+    archive_file = config.compact_archive_dir / f"{source_file.stem}-archive.md"
+    archive_rel = rel_posix(archive_file, root)
+
+    if guard.is_private_path(archive_file) or guard.is_hidden_path(archive_file):
+        raise ValueError(
+            f"Compaction archive path resolves inside a private or hidden path: {archive_rel}"
+        )
+    if archive_file.exists() or archive_file.is_symlink():
+        if archive_file.is_dir() or guard.is_private_file(archive_file):
+            raise ValueError(f"Compaction archive file is private or invalid: {archive_rel}")
+
+    raw_text = source_file.read_text(encoding="utf-8")
+    parsed = _parse_mind_document(raw_text)
+    total = len(parsed.entries)
+
+    if total <= max_entries:
+        return MindCompactResult(
+            file=source_rel,
+            archive_file=archive_rel,
+            total_entries=total,
+            archived_entries=0,
+            kept_entries=total,
+            already_archived=0,
+            changed=False,
+        )
+
+    overflow_count = total - max_entries
+    overflow = parsed.entries[:overflow_count]
+    kept_count = max_entries
+
+    existing_archive_text = ""
+    if archive_file.exists():
+        existing_archive_text = (
+            archive_file.read_text(encoding="utf-8")
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
+        )
+
+    existing_markers = set(_ENTRY_MARKER_RE.findall(existing_archive_text))
+    new_blocks: list[str] = []
+    new_fingerprints: list[str] = []
+    already_archived = 0
+    batch_counts: dict[str, int] = {}
+
+    for entry in overflow:
+        occ = batch_counts.get(entry, 0) + 1
+        batch_counts[entry] = occ
+        fp = _entry_fingerprint(entry, occ)
+        if fp in existing_markers:
+            already_archived += 1
+            continue
+        existing_markers.add(fp)
+        new_fingerprints.append(fp)
+        new_blocks.append(f"<!-- metis-entry:{fp} -->\n{entry}")
+
+    if not dry_run:
+        # Step 1 (crash-safe): write and verify archive file FIRST.
+        if new_blocks:
+            if existing_archive_text.strip():
+                updated_archive = (
+                    existing_archive_text.rstrip("\n")
+                    + "\n\n"
+                    + "\n\n".join(new_blocks)
+                    + "\n"
+                )
+            else:
+                updated_archive = (
+                    f"# Archive — {source_rel}\n\n"
+                    + "\n\n".join(new_blocks)
+                    + "\n"
+                )
+            atomic_write_text(archive_file, updated_archive)
+            verified_text = archive_file.read_text(encoding="utf-8")
+            verified_markers = set(_ENTRY_MARKER_RE.findall(verified_text))
+            missing = [fp for fp in new_fingerprints if fp not in verified_markers]
+            if missing:
+                raise OSError(f"Failed to verify archived entries in {archive_file}: {missing}")
+
+        # Step 2: only after archive succeeds, rewrite trimmed main file atomically.
+        updated_main = _render_mind_document(parsed, overflow_count)
+        atomic_write_text(source_file, updated_main)
+
+    return MindCompactResult(
+        file=source_rel,
+        archive_file=archive_rel,
+        total_entries=total,
+        archived_entries=len(new_blocks),
+        kept_entries=kept_count,
+        already_archived=already_archived,
+        changed=True,
+    )
+
+
+def _extract_stream_file_date(filename: str) -> date | None:
+    match = _STREAM_DATE_RE.match(filename)
+    if not match:
+        return None
+    try:
+        return date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    except ValueError:
+        return None
+
+
+def _compact_stream_files(
+    config: VaultConfig,
+    guard: PrivacyGuard,
+    *,
+    dry_run: bool,
+    today: date,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    stream_dir = config.stream_dir
+    if (
+        not stream_dir.is_dir()
+        or guard.is_private_path(stream_dir)
+        or guard.is_hidden_path(stream_dir)
+    ):
+        return (), ()
+
+    root = config.vault_root.resolve()
+    stream_dir_resolved = stream_dir.resolve()
+    cutoff = today - timedelta(days=config.compact.stream_keep_days)
+    # Preserve full relative `paths.stream` path under compact_archive_dir (no flattening).
+    stream_rel_dir = Path(rel_posix(stream_dir_resolved, root))
+    dest_base = config.compact_archive_dir / stream_rel_dir
+
+    moved: list[str] = []
+    kept: list[str] = []
+
+    for stream_file in guard.iter_public_markdown(stream_dir):
+        rel_src = rel_posix(stream_file, root)
+        file_date = _extract_stream_file_date(stream_file.name)
+        if file_date is None or file_date >= cutoff:
+            kept.append(rel_src)
+            continue
+
+        # Safely skip symlinks pointing outside `stream_dir`.
+        try:
+            rel_to_stream = stream_file.resolve().relative_to(stream_dir_resolved)
+        except ValueError:
+            kept.append(rel_src)
+            continue
+
+        dest_file = dest_base / rel_to_stream
+
+        if (
+            guard.is_private_path(dest_file)
+            or guard.is_hidden_path(dest_file)
+            or not guard.is_within_vault(dest_file)
+        ):
+            raise ValueError(f"Stream archive destination violates vault safety: {dest_file}")
+        if dest_file.exists() or dest_file.is_symlink():
+            if dest_file.is_dir() or guard.is_private_file(dest_file):
+                raise ValueError(f"Stream archive destination is private or invalid: {dest_file}")
+
+        if not dry_run:
+            src_bytes = stream_file.read_bytes()
+            src_sha256 = hashlib.sha256(src_bytes).hexdigest()
+
+            if not dest_file.exists():
+                atomic_write_bytes(dest_file, src_bytes)
+                dest_sha256 = hashlib.sha256(dest_file.read_bytes()).hexdigest()
+                if dest_sha256 != src_sha256:
+                    raise OSError(f"SHA-256 verification failed for archived stream {dest_file}.")
+                stream_file.unlink()
+            else:
+                dest_bytes = dest_file.read_bytes()
+                dest_sha256 = hashlib.sha256(dest_bytes).hexdigest()
+                if dest_sha256 == src_sha256:
+                    stream_file.unlink()
+                else:
+                    dest_text = (
+                        dest_file.read_text(encoding="utf-8")
+                        .replace("\r\n", "\n")
+                        .replace("\r", "\n")
+                    )
+                    src_text = (
+                        stream_file.read_text(encoding="utf-8")
+                        .replace("\r\n", "\n")
+                        .replace("\r", "\n")
+                    )
+                    dest_stripped = dest_text.rstrip("\n")
+                    src_stripped = src_text.rstrip("\n")
+                    if dest_stripped and src_stripped.startswith(dest_stripped):
+                        # Append-only prefix continuation: preserve exact verbatim suffix.
+                        tail = src_stripped[len(dest_stripped) :]
+                        if tail.strip():
+                            merged = f"{dest_stripped}{tail}\n"
+                            atomic_write_text(dest_file, merged)
+                            if tail.strip() not in dest_file.read_text(encoding="utf-8"):
+                                raise OSError(
+                                    f"Failed to verify appended stream suffix in {dest_file}."
+                                )
+                    else:
+                        chunk_fp = hashlib.sha256(src_text.encode("utf-8")).hexdigest()[:12]
+                        existing_chunks = set(_STREAM_CHUNK_MARKER_RE.findall(dest_text))
+                        if chunk_fp not in existing_chunks and src_stripped not in dest_text:
+                            chunk_marker = f"<!-- metis-stream-chunk:{chunk_fp} -->"
+                            merged = (
+                                f"{dest_stripped}\n\n{chunk_marker}\n{src_stripped}\n"
+                                if dest_stripped
+                                else f"{chunk_marker}\n{src_stripped}\n"
+                            )
+                            atomic_write_text(dest_file, merged)
+                            if chunk_marker not in dest_file.read_text(encoding="utf-8"):
+                                raise OSError(
+                                    f"Failed to verify verbatim stream chunk in {dest_file}."
+                                )
+                    stream_file.unlink()
+
+        moved.append(rel_src)
+
+    return tuple(moved), tuple(kept)
+
+
+def compact_vault(
+    config: VaultConfig,
+    *,
+    dry_run: bool = False,
+    now: datetime | None = None,
+) -> CompactReport:
+    """Losslessly compact overflowing `mind/` files and archive old `stream/` logs."""
+    guard = PrivacyGuard(config)
+    archive_dir = config.compact_archive_dir
+    if (
+        guard.is_private_path(archive_dir)
+        or guard.is_hidden_path(archive_dir)
+        or not guard.is_within_vault(archive_dir)
+    ):
+        raise ValueError(
+            "Configured compact archive directory resolves private, hidden, or outside vault."
+        )
+
+    root = config.vault_root.resolve()
+    today = (now if now is not None else datetime.now(timezone.utc)).date()
+
+    mind_specs = (
+        (config.state_file, config.compact.state_max_entries),
+        (config.memory_file, config.compact.memory_max_entries),
+        (config.decisions_file, config.compact.decisions_max_entries),
+    )
+
+    mind_results: list[MindCompactResult] = []
+    for file_path, threshold in mind_specs:
+        res = _compact_single_mind_file(
+            config,
+            guard,
+            file_path,
+            threshold,
+            dry_run=dry_run,
+        )
+        if res is not None:
+            mind_results.append(res)
+
+    moved_files, kept_files = _compact_stream_files(
+        config,
+        guard,
+        dry_run=dry_run,
+        today=today,
+    )
+
+    return CompactReport(
+        vault_root=str(root),
+        dry_run=dry_run,
+        archive_dir=rel_posix(archive_dir, root),
+        mind_results=tuple(mind_results),
+        moved_files=moved_files,
+        kept_files=kept_files,
+    )
+
+
+def format_compact_report(report: CompactReport) -> str:
+    """Render a concise human-readable summary of a `CompactReport`."""
+    prefix = "Metis Compact [DRY-RUN]" if report.dry_run else "Metis Compact"
+    lines = [
+        prefix,
+        f"Vault: {report.vault_root}",
+        f"Archive dir: {report.archive_dir}",
+        "",
+        f"Mind entries archived: {report.total_archived_entries}",
+    ]
+    for item in report.mind_results:
+        state_label = "compact" if item.changed else "ok"
+        lines.append(
+            f"  - {item.file} [{state_label}]: "
+            f"total={item.total_entries}, archived={item.archived_entries}, "
+            f"already_archived={item.already_archived}, kept={item.kept_entries}"
+        )
+
+    lines.append(
+        f"Stream files moved: {report.total_moved_streams} (kept: {len(report.kept_files)})"
+    )
+    for rel_path in report.moved_files:
+        lines.append(f"  - moved: {rel_path}")
+    return "\n".join(lines)

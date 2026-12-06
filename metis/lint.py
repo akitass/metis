@@ -28,7 +28,6 @@ _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _WIKILINK_RE = re.compile(r"!?\[\[([^\[\]\n]+)\]\]")
 _MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\n]+)\)")
-_PENDING_TASK_RE = re.compile(r"^\s*[-*]\s+\[\s\]\s+(.+)$")
 
 _EXTERNAL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 
@@ -189,7 +188,9 @@ def _iter_public_assets(guard: PrivacyGuard) -> tuple[set[str], set[str]]:
 
 
 def _count_pending_proposals(guard: PrivacyGuard) -> tuple[str, ...]:
-    """Return unchecked Markdown task items (`- [ ] ...`) in the proposals file."""
+    """Return pending proposal items from the configured proposals file."""
+    from metis.proposals import _parse_proposals_text
+
     proposals_file = guard.config.proposals_file
     if not proposals_file.is_file():
         return ()
@@ -198,14 +199,12 @@ def _count_pending_proposals(guard: PrivacyGuard) -> tuple[str, ...]:
     if text is None:
         return ()
 
-    fm = parse_frontmatter(text)
-    cleaned = _strip_code_preserving_lines(fm.body)
-    items: list[str] = []
-    for line in cleaned.split("\n"):
-        match = _PENDING_TASK_RE.match(line)
-        if match:
-            items.append(match.group(1).strip())
-    return tuple(items)
+    pending = [
+        item.summary
+        for item in _parse_proposals_text(text)
+        if item.status == "pending"
+    ]
+    return tuple(pending)
 
 
 def _check_broken_links(

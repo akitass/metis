@@ -25,6 +25,11 @@ DEFAULT_LANGUAGE = "en"
 DEFAULT_ASSISTANT_NAME = ""
 DEFAULT_MAX_TOKENS = 2000
 DEFAULT_PRE_INVOCATION_MAX_TOKENS = 800
+DEFAULT_STATE_MAX_ENTRIES = 20
+DEFAULT_MEMORY_MAX_ENTRIES = 50
+DEFAULT_DECISIONS_MAX_ENTRIES = 50
+DEFAULT_STREAM_KEEP_DAYS = 14
+DEFAULT_COMPACT_ARCHIVE_SUBDIR = "compacted"
 
 
 class ConfigError(ValueError):
@@ -80,6 +85,17 @@ class RetrievalConfig:
 
 
 @dataclass(frozen=True)
+class CompactConfig:
+    """Lossless compaction thresholds and archive destination settings."""
+
+    state_max_entries: int = DEFAULT_STATE_MAX_ENTRIES
+    memory_max_entries: int = DEFAULT_MEMORY_MAX_ENTRIES
+    decisions_max_entries: int = DEFAULT_DECISIONS_MAX_ENTRIES
+    stream_keep_days: int = DEFAULT_STREAM_KEEP_DAYS
+    archive_subdir: str = DEFAULT_COMPACT_ARCHIVE_SUBDIR
+
+
+@dataclass(frozen=True)
 class VaultConfig:
     """Resolved, validated configuration for a Metis vault."""
 
@@ -93,6 +109,7 @@ class VaultConfig:
     wiki_files: WikiFiles = WikiFiles()
     privacy: PrivacyConfig = PrivacyConfig()
     retrieval: RetrievalConfig = RetrievalConfig()
+    compact: CompactConfig = CompactConfig()
 
     def resolve_vault_path(self, relative_path: str) -> Path:
         """Resolve a vault-relative path and enforce it remains inside `vault_root`."""
@@ -125,6 +142,30 @@ class VaultConfig:
     @property
     def archive_dir(self) -> Path:
         return self.resolve_vault_path(self.paths.archive)
+
+    @property
+    def compact_archive_dir(self) -> Path:
+        """Resolved archive subdirectory for lossless compaction outputs."""
+        subdir = _validate_relative_subdir(
+            self.compact.archive_subdir,
+            label="compact.archive_subdir",
+        )
+        # Validate it resolves strictly inside `archive_dir` and inside `vault_root`.
+        inside_archive = _resolve_within_root(
+            self.archive_dir,
+            subdir,
+            label="compact.archive_subdir",
+        )
+        resolved = _resolve_within_root(
+            self.vault_root,
+            f"{self.paths.archive}/{subdir}",
+            label="compact.archive_subdir",
+        )
+        if resolved != inside_archive:
+            raise ConfigError(
+                "Configuration field 'compact.archive_subdir' must resolve inside 'paths.archive'."
+            )
+        return resolved
 
     @property
     def private_dir(self) -> Path:
@@ -199,6 +240,29 @@ class VaultConfig:
         return self.runtime_state_dir / "search.sqlite3"
 
 
+def _validate_relative_subdir(rel_path: str, *, label: str) -> str:
+    """Validate that `rel_path` is a clean relative subdirectory without traversal."""
+    if not isinstance(rel_path, str) or not rel_path.strip():
+        raise ConfigError(f"Configuration field '{label}' must be a non-empty string.")
+
+    cleaned = rel_path.strip().replace("\\", "/")
+    candidate_rel = Path(cleaned)
+    if candidate_rel.is_absolute() or cleaned.startswith("/") or bool(candidate_rel.anchor):
+        raise ConfigError(
+            f"Configuration field '{label}' must be relative, got: {rel_path!r}"
+        )
+    if ".." in candidate_rel.parts:
+        raise ConfigError(
+            f"Configuration field '{label}' must not contain '..': {rel_path!r}"
+        )
+    stripped = cleaned.strip("/")
+    if not stripped or stripped == ".":
+        raise ConfigError(
+            f"Configuration field '{label}' must name a subdirectory, got: {rel_path!r}"
+        )
+    return stripped
+
+
 def _resolve_within_root(vault_root: Path, rel_path: str, *, label: str) -> Path:
     """Validate that `rel_path` is relative and resolves inside `vault_root`."""
     if not isinstance(rel_path, str) or not rel_path.strip():
@@ -206,7 +270,7 @@ def _resolve_within_root(vault_root: Path, rel_path: str, *, label: str) -> Path
 
     cleaned = rel_path.strip().replace("\\", "/")
     candidate_rel = Path(cleaned)
-    if candidate_rel.is_absolute():
+    if candidate_rel.is_absolute() or cleaned.startswith("/") or bool(candidate_rel.anchor):
         raise ConfigError(
             f"Configuration field '{label}' must be relative to the vault root, got: {rel_path!r}"
         )
@@ -357,6 +421,7 @@ def load_config(
     wiki_tbl = _get_table(raw, "wiki_files")
     privacy_tbl = _get_table(raw, "privacy")
     retrieval_tbl = _get_table(raw, "retrieval")
+    compact_tbl = _get_table(raw, "compact")
 
     vault_name = _get_str(vault_tbl, "name", DEFAULT_VAULT_NAME, section="vault")
     language = _get_str(vault_tbl, "language", DEFAULT_LANGUAGE, section="vault")
@@ -418,6 +483,33 @@ def load_config(
         ),
     )
 
+    compact = CompactConfig(
+        state_max_entries=_get_positive_int(
+            compact_tbl, "state_max_entries", DEFAULT_STATE_MAX_ENTRIES, section="compact"
+        ),
+        memory_max_entries=_get_positive_int(
+            compact_tbl, "memory_max_entries", DEFAULT_MEMORY_MAX_ENTRIES, section="compact"
+        ),
+        decisions_max_entries=_get_positive_int(
+            compact_tbl,
+            "decisions_max_entries",
+            DEFAULT_DECISIONS_MAX_ENTRIES,
+            section="compact",
+        ),
+        stream_keep_days=_get_positive_int(
+            compact_tbl, "stream_keep_days", DEFAULT_STREAM_KEEP_DAYS, section="compact"
+        ),
+        archive_subdir=_validate_relative_subdir(
+            _get_str(
+                compact_tbl,
+                "archive_subdir",
+                DEFAULT_COMPACT_ARCHIVE_SUBDIR,
+                section="compact",
+            ),
+            label="compact.archive_subdir",
+        ),
+    )
+
     config = VaultConfig(
         vault_root=root,
         config_path=config_path,
@@ -429,6 +521,7 @@ def load_config(
         wiki_files=wiki_files,
         privacy=privacy,
         retrieval=retrieval,
+        compact=compact,
     )
 
     # Eagerly validate every configured path stays inside vault_root.
@@ -446,6 +539,7 @@ def _validate_all_paths(config: VaultConfig) -> None:
         config.projects_dir,
         config.areas_dir,
         config.archive_dir,
+        config.compact_archive_dir,
         config.private_dir,
         config.profile_file,
         config.memory_file,
@@ -513,6 +607,13 @@ def render_default_config_toml(
             "[retrieval]",
             f"max_tokens = {DEFAULT_MAX_TOKENS}",
             f"pre_invocation_max_tokens = {DEFAULT_PRE_INVOCATION_MAX_TOKENS}",
+            "",
+            "[compact]",
+            f"state_max_entries = {DEFAULT_STATE_MAX_ENTRIES}",
+            f"memory_max_entries = {DEFAULT_MEMORY_MAX_ENTRIES}",
+            f"decisions_max_entries = {DEFAULT_DECISIONS_MAX_ENTRIES}",
+            f"stream_keep_days = {DEFAULT_STREAM_KEEP_DAYS}",
+            f"archive_subdir = {_toml_quote(DEFAULT_COMPACT_ARCHIVE_SUBDIR)}",
             "",
         ]
     )

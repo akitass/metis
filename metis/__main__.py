@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from metis import __version__
+from metis.compact import compact_vault, format_compact_report
 from metis.config import ConfigError, DEFAULT_ASSISTANT_NAME, find_vault_root, load_config
 from metis.distill import (
     ALLOWED_PROPOSAL_TARGETS,
@@ -29,6 +30,14 @@ from metis.onboarding import (
     OnboardingAnswers,
     collect_interactive_answers,
     initialize_vault,
+)
+from metis.proposals import (
+    VALID_PROPOSAL_STATUSES,
+    approve_proposal,
+    format_proposal_action,
+    format_proposals_list,
+    list_proposals,
+    reject_proposal,
 )
 from metis.search import format_search_response, index_vault, retrieve
 
@@ -326,6 +335,57 @@ def _cmd_distill_propose(args: argparse.Namespace) -> int:
         )
     else:
         print(f"Queued [{args.target}] proposal in {target_path}")
+    return 0
+
+
+def _cmd_proposals_list(args: argparse.Namespace) -> int:
+    vault_root = _resolve_vault_arg(getattr(args, "vault", None))
+    cfg = load_config(vault_root, require_file=getattr(args, "strict", False))
+    items = list_proposals(cfg, status=args.status)
+    if getattr(args, "json", False):
+        payload = {
+            "vault_root": str(cfg.vault_root),
+            "proposals_file": str(cfg.proposals_file),
+            "status": args.status,
+            "count": len(items),
+            "proposals": [item.to_dict() for item in items],
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        print(format_proposals_list(items, status=args.status))
+    return 0
+
+
+def _cmd_proposals_approve(args: argparse.Namespace) -> int:
+    vault_root = _resolve_vault_arg(getattr(args, "vault", None))
+    cfg = load_config(vault_root, require_file=getattr(args, "strict", False))
+    result = approve_proposal(cfg, args.identifier)
+    if getattr(args, "json", False):
+        print(json.dumps(result.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        print(format_proposal_action(result))
+    return 0
+
+
+def _cmd_proposals_reject(args: argparse.Namespace) -> int:
+    vault_root = _resolve_vault_arg(getattr(args, "vault", None))
+    cfg = load_config(vault_root, require_file=getattr(args, "strict", False))
+    result = reject_proposal(cfg, args.identifier, reason=args.reason)
+    if getattr(args, "json", False):
+        print(json.dumps(result.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        print(format_proposal_action(result))
+    return 0
+
+
+def _cmd_compact(args: argparse.Namespace) -> int:
+    vault_root = _resolve_vault_arg(args.vault)
+    cfg = load_config(vault_root, require_file=args.strict)
+    report = compact_vault(cfg, dry_run=args.dry_run)
+    if args.json:
+        print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        print(format_compact_report(report))
     return 0
 
 
@@ -628,6 +688,73 @@ def build_parser() -> argparse.ArgumentParser:
     dp_prop.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     dp_prop.set_defaults(func=_cmd_distill_propose)
 
+    proposals_parser = subparsers.add_parser(
+        "proposals",
+        help="List, approve, or reject queued proposals in mind/proposals.md.",
+    )
+    proposals_parser.add_argument("--vault", default=None, help="Path to vault root.")
+    proposals_parser.add_argument("--strict", action="store_true", default=False, help="Require config.toml.")
+    proposals_parser.add_argument("--json", action="store_true", default=False, help="Output JSON.")
+    proposals_sub = proposals_parser.add_subparsers(dest="proposals_command", required=True)
+
+    prop_list = proposals_sub.add_parser("list", help="List queued proposals.")
+    prop_list.add_argument("--vault", default=argparse.SUPPRESS)
+    prop_list.add_argument("--strict", action="store_true", default=argparse.SUPPRESS)
+    prop_list.add_argument(
+        "--status",
+        choices=VALID_PROPOSAL_STATUSES,
+        default="pending",
+        help="Filter proposals by status (default: pending).",
+    )
+    prop_list.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    prop_list.set_defaults(func=_cmd_proposals_list)
+
+    prop_approve = proposals_sub.add_parser(
+        "approve",
+        help="Approve a pending proposal by ID or 1-based pending index.",
+    )
+    prop_approve.add_argument("identifier", help="Proposal ID (p-xxxxxxxx) or 1-based pending index.")
+    prop_approve.add_argument("--vault", default=argparse.SUPPRESS)
+    prop_approve.add_argument("--strict", action="store_true", default=argparse.SUPPRESS)
+    prop_approve.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    prop_approve.set_defaults(func=_cmd_proposals_approve)
+
+    prop_reject = proposals_sub.add_parser(
+        "reject",
+        help="Reject a pending proposal by ID or 1-based pending index without touching target.",
+    )
+    prop_reject.add_argument("identifier", help="Proposal ID (p-xxxxxxxx) or 1-based pending index.")
+    prop_reject.add_argument("--reason", default="", help="Optional rejection reason.")
+    prop_reject.add_argument("--vault", default=argparse.SUPPRESS)
+    prop_reject.add_argument("--strict", action="store_true", default=argparse.SUPPRESS)
+    prop_reject.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    prop_reject.set_defaults(func=_cmd_proposals_reject)
+
+    compact_parser = subparsers.add_parser(
+        "compact",
+        help="Losslessly archive overflowing mind entries and old stream logs.",
+    )
+    compact_parser.add_argument(
+        "--vault",
+        help="Path to the vault root (defaults to auto-discovery from cwd).",
+    )
+    compact_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Report planned compaction actions without modifying files.",
+    )
+    compact_parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Fail if config.toml does not exist in the vault root.",
+    )
+    compact_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output compaction report as JSON.",
+    )
+    compact_parser.set_defaults(func=_cmd_compact)
+
     init_parser = subparsers.add_parser(
         "init",
         help="Initialize a new Metis vault via guided onboarding or CLI flags.",
@@ -712,6 +839,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _configure_hook_stdio()
     parser = build_parser()
     args = parser.parse_args(argv)
     try:

@@ -11,8 +11,13 @@ from unittest import mock
 
 from metis.config import (
     CONFIG_FILENAME,
+    DEFAULT_COMPACT_ARCHIVE_SUBDIR,
+    DEFAULT_DECISIONS_MAX_ENTRIES,
     DEFAULT_MAX_TOKENS,
+    DEFAULT_MEMORY_MAX_ENTRIES,
     DEFAULT_PRE_INVOCATION_MAX_TOKENS,
+    DEFAULT_STATE_MAX_ENTRIES,
+    DEFAULT_STREAM_KEEP_DAYS,
     STATE_DIR_ENV_VAR,
     ConfigError,
     VaultPaths,
@@ -47,6 +52,21 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(
                 cfg.retrieval.pre_invocation_max_tokens,
                 DEFAULT_PRE_INVOCATION_MAX_TOKENS,
+            )
+            self.assertEqual(cfg.compact.state_max_entries, DEFAULT_STATE_MAX_ENTRIES)
+            self.assertEqual(cfg.compact.memory_max_entries, DEFAULT_MEMORY_MAX_ENTRIES)
+            self.assertEqual(
+                cfg.compact.decisions_max_entries,
+                DEFAULT_DECISIONS_MAX_ENTRIES,
+            )
+            self.assertEqual(cfg.compact.stream_keep_days, DEFAULT_STREAM_KEEP_DAYS)
+            self.assertEqual(
+                cfg.compact.archive_subdir,
+                DEFAULT_COMPACT_ARCHIVE_SUBDIR,
+            )
+            self.assertEqual(
+                cfg.compact_archive_dir,
+                (vault / "04-archive" / "compacted").resolve(),
             )
 
     def test_require_file_raises_when_missing(self) -> None:
@@ -197,6 +217,70 @@ class TestConfig(unittest.TestCase):
             parsed["retrieval"]["pre_invocation_max_tokens"],
             DEFAULT_PRE_INVOCATION_MAX_TOKENS,
         )
+        self.assertEqual(parsed["compact"]["state_max_entries"], DEFAULT_STATE_MAX_ENTRIES)
+        self.assertEqual(parsed["compact"]["memory_max_entries"], DEFAULT_MEMORY_MAX_ENTRIES)
+        self.assertEqual(
+            parsed["compact"]["decisions_max_entries"],
+            DEFAULT_DECISIONS_MAX_ENTRIES,
+        )
+        self.assertEqual(parsed["compact"]["stream_keep_days"], DEFAULT_STREAM_KEEP_DAYS)
+        self.assertEqual(
+            parsed["compact"]["archive_subdir"],
+            DEFAULT_COMPACT_ARCHIVE_SUBDIR,
+        )
+
+    def test_compact_config_overrides_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            vault.mkdir()
+            (vault / CONFIG_FILENAME).write_text(
+                "\n".join(
+                    [
+                        "[paths]",
+                        'archive = "old-vault"',
+                        "[compact]",
+                        "state_max_entries = 10",
+                        "memory_max_entries = 25",
+                        "decisions_max_entries = 30",
+                        "stream_keep_days = 7",
+                        'archive_subdir = "history/compacted"',
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            cfg = load_config(vault, require_file=True)
+            self.assertEqual(cfg.compact.state_max_entries, 10)
+            self.assertEqual(cfg.compact.memory_max_entries, 25)
+            self.assertEqual(cfg.compact.decisions_max_entries, 30)
+            self.assertEqual(cfg.compact.stream_keep_days, 7)
+            self.assertEqual(cfg.compact.archive_subdir, "history/compacted")
+            self.assertEqual(
+                cfg.compact_archive_dir,
+                (vault / "old-vault" / "history" / "compacted").resolve(),
+            )
+
+            for key in (
+                "state_max_entries",
+                "memory_max_entries",
+                "decisions_max_entries",
+                "stream_keep_days",
+            ):
+                for bad_val in ("0", "-5", "true"):
+                    (vault / CONFIG_FILENAME).write_text(
+                        f"[compact]\n{key} = {bad_val}\n",
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(ConfigError):
+                        load_config(vault)
+
+            abs_subdir = (Path(tmp) / "outside").resolve().as_posix()
+            for bad_subdir in ("../escape", "sub/../escape", ".", "/root", abs_subdir, ""):
+                (vault / CONFIG_FILENAME).write_text(
+                    f'[compact]\narchive_subdir = "{bad_subdir}"\n',
+                    encoding="utf-8",
+                )
+                with self.assertRaises(ConfigError):
+                    load_config(vault)
 
 
 if __name__ == "__main__":
