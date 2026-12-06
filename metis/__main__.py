@@ -40,6 +40,7 @@ from metis.proposals import (
     reject_proposal,
 )
 from metis.search import format_search_response, index_vault, retrieve
+from metis.writer import create_note, edit_note, read_note
 
 
 def _resolve_vault_arg(vault_arg: str | None) -> Path:
@@ -375,6 +376,115 @@ def _cmd_proposals_reject(args: argparse.Namespace) -> int:
         print(json.dumps(result.to_dict(), indent=2, ensure_ascii=False))
     else:
         print(format_proposal_action(result))
+    return 0
+
+
+def _read_note_stdin() -> str:
+    if sys.stdin is None:
+        raise ValueError("Cannot read note content from stdin: stdin is unavailable.")
+    raw_buffer = getattr(sys.stdin, "buffer", None)
+    if raw_buffer is not None:
+        try:
+            raw_bytes = raw_buffer.read()
+        except OSError as exc:
+            raise ValueError(f"Failed to read note content from stdin: {exc}") from exc
+        try:
+            return raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"Stdin content is not valid UTF-8: {exc}") from exc
+    try:
+        return sys.stdin.read()
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"Stdin content is not valid UTF-8: {exc}") from exc
+
+
+def _print_json_safe(payload: object) -> None:
+    try:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    except UnicodeEncodeError:
+        print(json.dumps(payload, indent=2, ensure_ascii=True))
+
+
+def _print_text_safe(text: str, *, end: str = "\n") -> None:
+    try:
+        print(text, end=end)
+    except UnicodeEncodeError:
+        encoding = getattr(sys.stdout, "encoding", None) or "ascii"
+        safe = text.encode(encoding, errors="replace").decode(encoding)
+        print(safe, end=end)
+
+
+def _cmd_note_read(args: argparse.Namespace) -> int:
+    vault_root = _resolve_vault_arg(getattr(args, "vault", None))
+    cfg = load_config(vault_root, require_file=getattr(args, "strict", False))
+    result = read_note(cfg, args.path)
+    if getattr(args, "json", False):
+        _print_json_safe(result.to_dict())
+    else:
+        _print_text_safe(f"Path: {result.path}")
+        _print_text_safe(f"SHA-256: {result.sha256}")
+        _print_text_safe(f"Size: {result.size_bytes} bytes")
+        _print_text_safe("---")
+        display = result.content.replace("\r\n", "\n")
+        if display:
+            end = "" if display.endswith("\n") else "\n"
+            _print_text_safe(display, end=end)
+    return 0
+
+
+def _cmd_note_create(args: argparse.Namespace) -> int:
+    vault_root = _resolve_vault_arg(getattr(args, "vault", None))
+    cfg = load_config(vault_root, require_file=getattr(args, "strict", False))
+    content = _read_note_stdin() if args.stdin else args.content
+    result = create_note(
+        cfg,
+        args.path,
+        content,
+        allow_protected=bool(args.allow_protected),
+    )
+    if getattr(args, "json", False):
+        _print_json_safe(result.to_dict())
+    else:
+        _print_text_safe(
+            f"Created {result.path} (sha256: {result.sha256}, {result.size_bytes} bytes)"
+        )
+    return 0
+
+
+def _cmd_note_edit(args: argparse.Namespace) -> int:
+    has_content = args.content is not None
+    has_stdin = bool(args.stdin)
+    has_old = args.old_text is not None
+    has_new = args.new_text is not None
+
+    if has_content and has_stdin:
+        raise ValueError("Specify either --content or --stdin, not both.")
+    if (has_content or has_stdin) and (has_old or has_new):
+        raise ValueError("Cannot combine --content/--stdin with --old/--new.")
+    if has_old != has_new:
+        raise ValueError("Both --old and --new are required for targeted replacement.")
+    if not (has_content or has_stdin or (has_old and has_new)):
+        raise ValueError("Specify --content, --stdin, or both --old and --new.")
+
+    vault_root = _resolve_vault_arg(getattr(args, "vault", None))
+    cfg = load_config(vault_root, require_file=getattr(args, "strict", False))
+    new_content = _read_note_stdin() if has_stdin else args.content
+    result = edit_note(
+        cfg,
+        args.path,
+        expected_sha256=args.expected_sha256,
+        content=new_content,
+        old_text=args.old_text,
+        new_text=args.new_text,
+        allow_protected=bool(args.allow_protected),
+    )
+    if getattr(args, "json", False):
+        _print_json_safe(result.to_dict())
+    else:
+        _print_text_safe(
+            f"Updated {result.path} (sha256: {result.sha256}, "
+            f"previous: {result.previous_sha256}, {result.size_bytes} bytes)"
+        )
     return 0
 
 
@@ -835,6 +945,83 @@ def build_parser() -> argparse.ArgumentParser:
     )
     setup_parser.set_defaults(func=_cmd_setup)
 
+    note_parser = subparsers.add_parser(
+        "note",
+        help="Safely read, create, or edit public Markdown notes with SHA-256 locking.",
+    )
+    note_parser.add_argument(
+        "--vault",
+        default=None,
+        help="Path to the vault root (defaults to auto-discovery from cwd).",
+    )
+    note_parser.add_argument(
+        "--strict",
+        action="store_true",
+        default=False,
+        help="Fail if config.toml does not exist in the vault root.",
+    )
+    note_parser.add_argument(
+        "--json",
+        action="store_true",
+        default=False,
+        help="Output JSON.",
+    )
+    note_sub = note_parser.add_subparsers(dest="note_command", required=True)
+
+    note_read = note_sub.add_parser(
+        "read",
+        help="Read a public Markdown note and its raw-byte SHA-256.",
+    )
+    note_read.add_argument("path", help="Vault-relative path to the Markdown note.")
+    note_read.add_argument("--vault", default=argparse.SUPPRESS)
+    note_read.add_argument("--strict", action="store_true", default=argparse.SUPPRESS)
+    note_read.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    note_read.set_defaults(func=_cmd_note_read)
+
+    note_create = note_sub.add_parser(
+        "create",
+        help="Create a new public Markdown note atomically without overwriting.",
+    )
+    note_create.add_argument("path", help="Vault-relative path for the new Markdown note.")
+    create_src = note_create.add_mutually_exclusive_group(required=True)
+    create_src.add_argument("--content", default=None, help="UTF-8 Markdown content for the new note.")
+    create_src.add_argument("--stdin", action="store_true", default=False, help="Read UTF-8 content from stdin.")
+    note_create.add_argument(
+        "--allow-protected",
+        action="store_true",
+        default=False,
+        help="Allow creating protected core mind files (profile/decisions).",
+    )
+    note_create.add_argument("--vault", default=argparse.SUPPRESS)
+    note_create.add_argument("--strict", action="store_true", default=argparse.SUPPRESS)
+    note_create.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    note_create.set_defaults(func=_cmd_note_create)
+
+    note_edit = note_sub.add_parser(
+        "edit",
+        help="Edit an existing public Markdown note with optimistic SHA-256 locking.",
+    )
+    note_edit.add_argument("path", help="Vault-relative path to the existing Markdown note.")
+    note_edit.add_argument(
+        "--expected-sha256",
+        required=True,
+        help="Expected current SHA-256 hex digest of the note.",
+    )
+    note_edit.add_argument("--content", default=None, help="Full replacement UTF-8 Markdown content.")
+    note_edit.add_argument("--stdin", action="store_true", default=False, help="Read full replacement content from stdin.")
+    note_edit.add_argument("--old", dest="old_text", default=None, help="Unique text snippet to replace.")
+    note_edit.add_argument("--new", dest="new_text", default=None, help="Replacement text for --old.")
+    note_edit.add_argument(
+        "--allow-protected",
+        action="store_true",
+        default=False,
+        help="Allow editing protected core mind files (profile/decisions).",
+    )
+    note_edit.add_argument("--vault", default=argparse.SUPPRESS)
+    note_edit.add_argument("--strict", action="store_true", default=argparse.SUPPRESS)
+    note_edit.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    note_edit.set_defaults(func=_cmd_note_edit)
+
     return parser
 
 
@@ -844,8 +1031,13 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except (ConfigError, ValueError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
+    except (ConfigError, ValueError, FileExistsError, FileNotFoundError) as exc:
+        msg = f"error: {exc}"
+        try:
+            print(msg, file=sys.stderr)
+        except UnicodeEncodeError:
+            encoding = getattr(sys.stderr, "encoding", None) or "ascii"
+            print(msg.encode(encoding, errors="replace").decode(encoding), file=sys.stderr)
         return 2
 
 
