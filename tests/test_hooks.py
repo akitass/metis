@@ -18,6 +18,7 @@ from metis.adapters import (
     AntigravityAdapter,
     ClaudeAdapter,
     PlainAdapter,
+    default_python_command,
     format_python_command_for_shell,
 )
 from metis.config import CONFIG_FILENAME, STATE_DIR_ENV_VAR, load_config
@@ -841,6 +842,38 @@ class TestHooks(unittest.TestCase):
         with mock.patch("sys.stdout", _FakeStream()), mock.patch("sys.stderr", _FakeStream()):
             _configure_hook_stdio()
         self.assertEqual(calls, [("utf-8", "replace"), ("utf-8", "replace")])
+
+    def test_default_python_prefers_sys_executable_for_isolated_pipx_uv_installs(self) -> None:
+        # Active interpreter (`sys.executable`) is used by default so isolated pipx/uv/venv installs work.
+        self.assertEqual(default_python_command(), sys.executable)
+
+        # Spaced isolated venv path (e.g. Windows pipx venv under a spaced username) is safely double-quoted.
+        fake_pipx_py = r"C:\Users\Jane Doe\.local\pipx\venvs\metis\Scripts\python.exe"
+        with mock.patch("metis.adapters.sys.executable", fake_pipx_py):
+            self.assertEqual(default_python_command(), fake_pipx_py)
+            self.assertEqual(format_python_command_for_shell(None), f'"{fake_pipx_py}"')
+
+            with tempfile.TemporaryDirectory() as tmp:
+                vault = Path(tmp) / "pipx-vault"
+                _write(vault / CONFIG_FILENAME, "[vault]\nname = 'PipxVault'\n")
+                install_hooks(vault, adapters=("antigravity", "claude", "codex", "hermes"))
+
+                agy = json.loads((vault / ".agents" / "hooks.json").read_text(encoding="utf-8"))
+                claude = json.loads((vault / ".claude" / "settings.json").read_text(encoding="utf-8"))
+                codex = json.loads((vault / ".codex" / "hooks.json").read_text(encoding="utf-8"))
+                hermes_skill = (vault / ".hermes" / "skills" / "metis-memory" / "SKILL.md").read_text(encoding="utf-8")
+
+                expected_prefix = f'"{fake_pipx_py}" -m metis hook '
+                self.assertTrue(agy[ANTIGRAVITY_HOOK_KEY]["SessionStart"][0]["command"].startswith(expected_prefix))
+                self.assertTrue(claude["hooks"]["SessionStart"][0]["hooks"][0]["command"].startswith(expected_prefix))
+                self.assertTrue(codex["hooks"]["SessionStart"][0]["hooks"][0]["command"].startswith(expected_prefix))
+                self.assertIn(expected_prefix, hermes_skill)
+
+        # Empty sys.executable falls back to OS launcher cleanly.
+        with mock.patch("metis.adapters.sys.executable", ""):
+            expected_fallback = "python" if sys.platform == "win32" else "python3"
+            self.assertEqual(default_python_command(), expected_fallback)
+            self.assertEqual(format_python_command_for_shell(None), expected_fallback)
 
 
 if __name__ == "__main__":

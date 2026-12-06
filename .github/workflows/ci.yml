@@ -112,7 +112,8 @@ jobs:
               print("CLI version:", ver.stdout.strip())
               assert expected_version in ver.stdout
 
-              # End-to-end vault smoke test: init --adapter all -> doctor --strict -> maintain --json.
+              # End-to-end vault smoke test WITHOUT --python to verify isolated venv sys.executable auto-detection:
+              # init --adapter all -> doctor --strict -> maintain --strict --json.
               run(
                   [
                       str(metis_bin),
@@ -124,8 +125,6 @@ jobs:
                       "SmokeBrain",
                       "--adapter",
                       "all",
-                      "--python",
-                      str(venv_py),
                   ]
               )
               doc = run([str(metis_bin), "doctor", "--vault", str(vault_dir), "--strict"])

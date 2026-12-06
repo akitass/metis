@@ -61,7 +61,14 @@ class HookAdapter(Protocol):
 
 
 def default_python_command() -> str:
-    """Return the conventional Python launcher name for the current OS."""
+    """Return the active Python executable path (`sys.executable`) or OS fallback.
+
+    Using `sys.executable` ensures isolated installs (`pipx`, `uv tool`, `venv`)
+    embed an interpreter that can reliably `import metis` without requiring `--python`.
+    """
+    exe = (sys.executable or "").strip()
+    if exe:
+        return exe
     return "python" if sys.platform == "win32" else "python3"
 
 
@@ -75,7 +82,9 @@ def format_python_command_for_shell(python_cmd: str | None) -> str:
     """
     cleaned = python_cmd.strip() if isinstance(python_cmd, str) else ""
     if not cleaned:
-        return default_python_command()
+        cleaned = default_python_command().strip()
+        if not cleaned:
+            return "python" if sys.platform == "win32" else "python3"
 
     # Preserve commands that already start with a balanced double-quoted token
     # (either `"C:\Path With Spaces\python.exe"` or `"C:\Path With Spaces\python.exe" -u`).

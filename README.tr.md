@@ -39,7 +39,23 @@ Yerel geliştirme için klonlanan repo kökünden:
 pip install -e .
 ```
 
-> **İzole kurulum notu (`pipx`, `uv tool` veya sanal ortam):** `metis` genel `python`/`python3` yerine izole bir ortamda kuruluysa, ajan hook'larının `import metis` yapabilen yorumlayıcıyı çağırması için `metis init` veya `metis setup` komutuna `--python <izole-ortam-python-yolu>` bayrağını geçin.
+> **İzole kurulumlar (`pipx`, `uv tool` veya sanal ortam):** `metis init` ve `metis setup` varsayılan olarak aktif `sys.executable` yolunu hook komutlarına yazar; bu sayede izole kurulumlar `--python` vermeden doğrudan çalışır. Yalnızca farklı bir yorumlayıcı seçmek isterseniz `--python <yol>` kullanın.
+
+## Ajanınla Kur
+
+Claude Code, Antigravity, Codex veya Hermes sohbetine aşağıdaki tek cümlelik prompt'u yapıştırmanız yeterlidir:
+
+```text
+https://github.com/akitass/metis adresindeki Metis motorunu README'deki ajan kurulum kurallarına uyarak <kasa-yolu> konumundaki Obsidian kasama kur ve yapılandır.
+```
+
+### Ajanın Doğrudan Uygulayacağı Kurallar
+
+1. **Metis reposunu asla kullanıcının Obsidian kasasının içine klonlama.** Metis'i CLI paketi olarak kur: `pipx install git+https://github.com/akitass/metis.git` (veya `uv tool install git+https://github.com/akitass/metis.git` / `pip install git+https://github.com/akitass/metis.git`).
+2. **Terminalde `input()` bekleyip takılmamak için her zaman `--non-interactive` kullan.** Mevcut bir Obsidian kasasıysa önce diske dokunmadan önizleme göster:
+   `metis init --vault <path> --adopt --dry-run --non-interactive --adapter <client>`
+3. **Kullanıcı onayından sonra** komutu `--dry-run` olmadan çalıştır (yeni kasa oluşturuyorsan `--adopt` kullanma).
+4. **Sağlık doğrulaması yap:** `metis doctor --vault <path> --strict --json` ile `"ok": true` olduğunu doğrula. İlk sohbette `mind/profile.md` (veya yapılandırılmış profil dosyası) boşsa kullanıcıyla 3–4 kısa soruyla tanışıp tercihlerini kaydet.
 
 ## Hızlı Başlangıç
 

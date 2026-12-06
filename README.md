@@ -39,7 +39,23 @@ For local development from a cloned repository:
 pip install -e .
 ```
 
-> **Note for isolated installs (`pipx`, `uv tool`, or a virtualenv):** When `metis` is installed in an isolated environment rather than your global `python`/`python3`, pass `--python <path-to-metis-venv-python>` to `metis init` or `metis setup` so agent hooks invoke the interpreter that can `import metis`.
+> **Isolated installs (`pipx`, `uv tool`, or a virtualenv):** By default, `metis init` and `metis setup` embed the active `sys.executable` into generated hooks so isolated installs work out of the box without `--python`. Pass `--python <path>` only if you want to override the interpreter.
+
+## Install with an AI Agent
+
+Paste this single-sentence prompt into Claude Code, Antigravity, Codex, or Hermes:
+
+```text
+Install and configure Metis (https://github.com/akitass/metis) for my Obsidian vault at <path-to-vault> following the agent installation rules in its README.
+```
+
+### Rules for the AI Agent
+
+1. **Never clone the Metis repository inside the user's Obsidian vault.** Install Metis as a CLI package via `pipx install git+https://github.com/akitass/metis.git` (or `uv tool install git+https://github.com/akitass/metis.git` / `pip install git+https://github.com/akitass/metis.git`).
+2. **Always pass `--non-interactive`** so the terminal never hangs waiting on `input()`. For an existing Obsidian vault, preview first without modifying any files:
+   `metis init --vault <path> --adopt --dry-run --non-interactive --adapter <client>`
+3. **Wait for user approval**, then run the command without `--dry-run` (omit `--adopt` for a brand-new vault).
+4. **Verify health** with `metis doctor --vault <path> --strict --json` and confirm `"ok": true`. On the first conversation, if `mind/profile.md` (or the configured profile file) is empty, run a brief 3–4 question onboarding chat to populate user preferences.
 
 ## Quickstart
 
