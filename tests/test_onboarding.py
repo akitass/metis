@@ -190,7 +190,7 @@ class TestOnboarding(unittest.TestCase):
             self.assertEqual(answers.user_name, "Ada")
             self.assertEqual(answers.focus_areas, ("engineering", "design"))
             self.assertEqual(answers.communication_style, "direct and concise")
-            self.assertEqual(answers.adapters, ("antigravity", "claude"))
+            self.assertEqual(answers.adapters, ("antigravity", "claude", "codex", "hermes"))
             self.assertTrue(answers.init_git)
 
     def test_cli_init_non_interactive_json(self) -> None:
@@ -245,7 +245,15 @@ class TestOnboarding(unittest.TestCase):
             data = json.loads(out.getvalue())
             self.assertEqual(
                 data["installed_hooks"],
-                [".agents/hooks.json", ".claude/settings.json"],
+                [
+                    ".agents/hooks.json",
+                    ".claude/settings.json",
+                    ".codex/hooks.json",
+                    ".codex/config.toml",
+                    ".hermes/skills/metis-memory/SKILL.md",
+                    ".hermes/hooks/metis-memory/HOOK.yaml",
+                    ".hermes/hooks/metis-memory/handler.py",
+                ],
             )
 
             agy = json.loads((vault / ".agents" / "hooks.json").read_text(encoding="utf-8"))
@@ -268,6 +276,110 @@ class TestOnboarding(unittest.TestCase):
                 claude["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"],
                 "python3 -m metis hook pre-invocation --adapter claude",
             )
+
+            codex = json.loads((vault / ".codex" / "hooks.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                set(codex["hooks"].keys()),
+                {"SessionStart", "UserPromptSubmit", "Stop"},
+            )
+            self.assertEqual(
+                codex["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"],
+                "python3 -m metis hook pre-invocation --adapter codex",
+            )
+            self.assertIn("hooks = true", (vault / ".codex" / "config.toml").read_text(encoding="utf-8"))
+            self.assertTrue((vault / ".hermes" / "skills" / "metis-memory" / "SKILL.md").is_file())
+            self.assertTrue((vault / ".hermes" / "hooks" / "metis-memory" / "HOOK.yaml").is_file())
+            self.assertTrue((vault / ".hermes" / "hooks" / "metis-memory" / "handler.py").is_file())
+            # Hermes must never invent a fake hooks.json file.
+            self.assertFalse((vault / ".hermes" / "hooks.json").exists())
+
+    def test_cli_init_default_adapter_avoids_unused_client_directories(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # Default `metis init` (without --adapter) installs ONLY antigravity (no unused .claude/.codex/.hermes).
+            default_vault = Path(tmp) / "default-vault"
+            out_default = io.StringIO()
+            with redirect_stdout(out_default):
+                rc = cli_main(
+                    [
+                        "init",
+                        "--vault",
+                        str(default_vault),
+                        "--non-interactive",
+                        "--name",
+                        "DefaultBrain",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            data_default = json.loads(out_default.getvalue())
+            self.assertEqual(data_default["installed_hooks"], [".agents/hooks.json"])
+            self.assertTrue((default_vault / ".agents" / "hooks.json").is_file())
+            self.assertFalse((default_vault / ".claude").exists())
+            self.assertFalse((default_vault / ".codex").exists())
+            self.assertFalse((default_vault / ".hermes").exists())
+
+            # Selecting `--adapter codex` creates ONLY `.codex/` and zero other client directories.
+            codex_vault = Path(tmp) / "codex-only-vault"
+            out_codex = io.StringIO()
+            with redirect_stdout(out_codex):
+                rc_codex = cli_main(
+                    [
+                        "init",
+                        "--vault",
+                        str(codex_vault),
+                        "--non-interactive",
+                        "--adapter",
+                        "codex",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc_codex, 0)
+            data_codex = json.loads(out_codex.getvalue())
+            self.assertEqual(
+                data_codex["installed_hooks"],
+                [".codex/hooks.json", ".codex/config.toml"],
+            )
+            self.assertFalse((codex_vault / ".agents").exists())
+            self.assertFalse((codex_vault / ".claude").exists())
+            self.assertFalse((codex_vault / ".hermes").exists())
+
+            # Selecting `--adapter hermes` creates ONLY `.hermes/` and zero other client directories.
+            hermes_vault = Path(tmp) / "hermes-only-vault"
+            out_hermes = io.StringIO()
+            with redirect_stdout(out_hermes):
+                rc_hermes = cli_main(
+                    [
+                        "init",
+                        "--vault",
+                        str(hermes_vault),
+                        "--non-interactive",
+                        "--adapter",
+                        "hermes",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc_hermes, 0)
+            data_hermes = json.loads(out_hermes.getvalue())
+            self.assertEqual(
+                data_hermes["installed_hooks"],
+                [
+                    ".hermes/skills/metis-memory/SKILL.md",
+                    ".hermes/hooks/metis-memory/HOOK.yaml",
+                    ".hermes/hooks/metis-memory/handler.py",
+                ],
+            )
+            self.assertFalse((hermes_vault / ".agents").exists())
+            self.assertFalse((hermes_vault / ".claude").exists())
+            self.assertFalse((hermes_vault / ".codex").exists())
+
+            # Interactive interview supports selecting `codex, hermes` cleanly.
+            replies = iter(["CustomOS", "Atlas", "en", "", "", "", "codex, hermes", "n"])
+            answers = collect_interactive_answers(
+                Path(tmp) / "interactive-vault",
+                input_fn=lambda _prompt: next(replies),
+                print_fn=lambda _msg: None,
+            )
+            self.assertEqual(answers.adapters, ("codex", "hermes"))
 
 
 if __name__ == "__main__":

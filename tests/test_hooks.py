@@ -611,7 +611,7 @@ class TestHooks(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 data = json.loads(out.getvalue())
                 self.assertEqual(data["vault_root"], str(vault.resolve()))
-                self.assertEqual(len(data["installed"]), 2)
+                self.assertEqual(len(data["installed"]), 7)
                 self.assertEqual(
                     data["events"]["antigravity"],
                     ["SessionStart", "PreInvocation", "Stop"],
@@ -619,6 +619,14 @@ class TestHooks(unittest.TestCase):
                 self.assertEqual(
                     data["events"]["claude"],
                     ["SessionStart", "UserPromptSubmit", "Stop"],
+                )
+                self.assertEqual(
+                    data["events"]["codex"],
+                    ["SessionStart", "UserPromptSubmit", "Stop"],
+                )
+                self.assertEqual(
+                    data["events"]["hermes"],
+                    ["session:start", "agent:end", "session:end"],
                 )
                 self.assertEqual(data["index_stats"]["total_indexed"], 1)
                 self.assertEqual(data["warnings"], [])

@@ -11,7 +11,6 @@ owns only the core vault logic operating on normalized events:
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import shlex
@@ -24,10 +23,13 @@ from pathlib import Path
 from typing import Any
 
 from metis.adapters import (
+    INSTALLABLE_ADAPTERS,
     NormalizedStopEvent,
     default_python_command,
     format_python_command_for_shell,
     get_adapter,
+    get_adapter_events,
+    install_adapter_config,
 )
 from metis.adapters.antigravity import (
     ANTIGRAVITY_HOOK_KEY,
@@ -460,20 +462,10 @@ def handle_stop(
     return {}
 
 
-def _read_json_file(path: Path) -> dict[str, Any]:
-    if not path.is_file():
-        return {}
-    try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
-
-
 def install_hooks(
     vault_root: str | Path,
     *,
-    adapters: tuple[str, ...] = ("antigravity", "claude"),
+    adapters: tuple[str, ...] = INSTALLABLE_ADAPTERS,
     python_cmd: str | None = None,
 ) -> list[Path]:
     """Non-destructively install Metis hook configs into a vault directory."""
@@ -481,32 +473,13 @@ def install_hooks(
     written: list[Path] = []
 
     for adapter in adapters:
-        if adapter == "antigravity":
-            target = root / ".agents" / "hooks.json"
-            target.parent.mkdir(parents=True, exist_ok=True)
-            merged = merge_antigravity_hooks_config(
-                _read_json_file(target),
+        written.extend(
+            install_adapter_config(
+                adapter,
+                root,
                 python_cmd=python_cmd,
             )
-            target.write_text(
-                json.dumps(merged, indent=2, ensure_ascii=False) + "\n",
-                encoding="utf-8",
-            )
-            written.append(target)
-        elif adapter == "claude":
-            target = root / ".claude" / "settings.json"
-            target.parent.mkdir(parents=True, exist_ok=True)
-            merged = merge_claude_settings_config(
-                _read_json_file(target),
-                python_cmd=python_cmd,
-            )
-            target.write_text(
-                json.dumps(merged, indent=2, ensure_ascii=False) + "\n",
-                encoding="utf-8",
-            )
-            written.append(target)
-        else:
-            raise ValueError(f"Unsupported hook adapter: {adapter!r}")
+        )
 
     return written
 
@@ -577,7 +550,7 @@ def _probe_python_imports_metis(python_cmd: str, *, cwd: Path) -> str | None:
 def setup_vault_hooks(
     vault_root: str | Path,
     *,
-    adapters: tuple[str, ...] = ("antigravity", "claude"),
+    adapters: tuple[str, ...] = INSTALLABLE_ADAPTERS,
     python_cmd: str | None = None,
     sync_index: bool = True,
     require_config: bool = False,
@@ -599,12 +572,9 @@ def setup_vault_hooks(
         python_cmd=resolved_py,
     )
 
-    events_by_adapter: dict[str, list[str]] = {}
-    for adapter in adapters_tuple:
-        if adapter == "antigravity":
-            events_by_adapter[adapter] = ["SessionStart", "PreInvocation", "Stop"]
-        elif adapter == "claude":
-            events_by_adapter[adapter] = ["SessionStart", "UserPromptSubmit", "Stop"]
+    events_by_adapter: dict[str, list[str]] = {
+        adapter: get_adapter_events(adapter) for adapter in adapters_tuple
+    }
 
     index_stats = index_vault(cfg) if sync_index else None
 

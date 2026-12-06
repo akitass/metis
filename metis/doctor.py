@@ -23,16 +23,27 @@ from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from metis._io import rel_posix
-from metis.adapters.antigravity import ANTIGRAVITY_HOOK_KEY, _is_metis_antigravity_entry
-from metis.adapters.claude import _is_metis_claude_entry
+from metis.adapters.antigravity import (
+    ANTIGRAVITY_EXPECTED_EVENTS,
+    ANTIGRAVITY_HOOK_KEY,
+    _is_metis_antigravity_entry,
+)
+from metis.adapters.claude import CLAUDE_EXPECTED_EVENTS, _is_metis_claude_entry
+from metis.adapters.codex import (
+    CODEX_ALLOWED_ROOT_KEYS,
+    CODEX_EXPECTED_EVENTS,
+    inspect_codex_config_toml_readonly,
+    is_metis_codex_entry,
+)
+from metis.adapters.hermes import (
+    HERMES_EXPECTED_EVENTS,
+    inspect_hermes_artifacts_readonly,
+)
 from metis.compact import compact_vault
 from metis.config import ConfigError, VaultConfig
 from metis.hooks import _probe_python_imports_metis
 from metis.lint import LintReport, run_lint
 from metis.privacy import PrivacyGuard
-
-ANTIGRAVITY_EXPECTED_EVENTS: tuple[str, ...] = ("SessionStart", "PreInvocation", "Stop")
-CLAUDE_EXPECTED_EVENTS: tuple[str, ...] = ("SessionStart", "UserPromptSubmit", "Stop")
 
 _METIS_MODULE_RE = re.compile(r"\s+-m\s+metis(?:\s|$)")
 _EMPTY_METIS_MODULE_RE = re.compile(r"^\s*-m\s+metis(?:\s|$)")
@@ -77,13 +88,14 @@ class HookAdapterAudit:
     python_commands: tuple[str, ...] = ()
     python_ok: bool | None = None
     issues: tuple[str, ...] = ()
+    details: dict[str, Any] = field(default_factory=dict)
 
     @property
     def has_issues(self) -> bool:
         return bool(self.issues)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "adapter": self.adapter,
             "config_path": self.config_path,
             "file_exists": self.file_exists,
@@ -96,6 +108,9 @@ class HookAdapterAudit:
             "python_ok": self.python_ok,
             "issues": list(self.issues),
         }
+        if self.details:
+            payload["details"] = dict(self.details)
+        return payload
 
 
 @dataclass(frozen=True)
@@ -710,6 +725,297 @@ def _audit_claude_hooks(
     )
 
 
+def _audit_codex_hooks(
+    config: VaultConfig,
+    *,
+    probe_python: bool,
+) -> tuple[HookAdapterAudit, list[str]]:
+    vault_root = config.vault_root.resolve()
+    path = vault_root / ".codex" / "hooks.json"
+    config_toml_path = vault_root / ".codex" / "config.toml"
+    expected = CODEX_EXPECTED_EVENTS
+    warnings: list[str] = []
+
+    if path.is_symlink() and not path.exists():
+        return (
+            HookAdapterAudit(
+                adapter="codex",
+                config_path=str(path),
+                file_exists=True,
+                valid_json=False,
+                installed=False,
+                expected_events=expected,
+                issues=(f"Codex hook path is a broken symlink: {path}",),
+            ),
+            warnings,
+        )
+
+    if not path.exists():
+        return (
+            HookAdapterAudit(
+                adapter="codex",
+                config_path=str(path),
+                file_exists=False,
+                valid_json=True,
+                installed=False,
+                expected_events=expected,
+            ),
+            warnings,
+        )
+
+    if path.is_dir():
+        return (
+            HookAdapterAudit(
+                adapter="codex",
+                config_path=str(path),
+                file_exists=True,
+                valid_json=False,
+                installed=False,
+                expected_events=expected,
+                issues=(f"Hook path is a directory, expected JSON file: {path}",),
+            ),
+            warnings,
+        )
+
+    parsed, json_err = _read_hook_json_readonly(path)
+    if json_err is not None or parsed is None:
+        return (
+            HookAdapterAudit(
+                adapter="codex",
+                config_path=str(path),
+                file_exists=True,
+                valid_json=False,
+                installed=False,
+                expected_events=expected,
+                issues=(json_err or f"Invalid JSON in {path}",),
+            ),
+            warnings,
+        )
+
+    def _contains_metis_hook_anywhere(obj: Any) -> bool:
+        if isinstance(obj, dict):
+            cmd = obj.get("command")
+            if isinstance(cmd, str) and "metis hook" in cmd:
+                return True
+            return any(_contains_metis_hook_anywhere(v) for v in obj.values())
+        if isinstance(obj, list):
+            return any(_contains_metis_hook_anywhere(v) for v in obj)
+        return False
+
+    if "hooks" not in parsed:
+        if _contains_metis_hook_anywhere(parsed):
+            return (
+                HookAdapterAudit(
+                    adapter="codex",
+                    config_path=str(path),
+                    file_exists=True,
+                    valid_json=True,
+                    installed=True,
+                    expected_events=expected,
+                    missing_events=expected,
+                    issues=(
+                        f"Codex hooks file ({path}) must wrap lifecycle events inside a top-level 'hooks' object.",
+                    ),
+                ),
+                warnings,
+            )
+        warnings.append(
+            f"Codex hooks file ({path.name}) contains unrelated entries only; Metis hooks not installed."
+        )
+        return (
+            HookAdapterAudit(
+                adapter="codex",
+                config_path=str(path),
+                file_exists=True,
+                valid_json=True,
+                installed=False,
+                expected_events=expected,
+            ),
+            warnings,
+        )
+
+    hooks_section = parsed["hooks"]
+    if not isinstance(hooks_section, dict):
+        return (
+            HookAdapterAudit(
+                adapter="codex",
+                config_path=str(path),
+                file_exists=True,
+                valid_json=True,
+                installed=False,
+                expected_events=expected,
+                issues=(f"Invalid 'hooks' section in {path}: expected a JSON object.",),
+            ),
+            warnings,
+        )
+
+    present_events: list[str] = []
+    commands: list[str] = []
+    issues: list[str] = []
+    any_metis_entry = False
+
+    for event_name, entries in hooks_section.items():
+        if not isinstance(entries, list):
+            if _contains_metis_hook_anywhere(entries):
+                any_metis_entry = True
+                issues.append(
+                    f"Codex event '{event_name}' in {path} must be a list of matcher/hooks groups."
+                )
+            continue
+        for item in entries:
+            if is_metis_codex_entry(item):
+                any_metis_entry = True
+                if event_name in expected and event_name not in present_events:
+                    present_events.append(event_name)
+                nested = item.get("hooks")
+                if not isinstance(nested, list):
+                    continue
+                for hook_obj in nested:
+                    if not isinstance(hook_obj, dict):
+                        continue
+                    cmd_str = str(hook_obj.get("command", ""))
+                    if "metis hook" not in cmd_str:
+                        continue
+                    cmd = _extract_python_command(cmd_str)
+                    if cmd is not None and cmd not in commands:
+                        commands.append(cmd)
+            elif isinstance(item, dict) and "metis hook" in str(item.get("command", "")):
+                any_metis_entry = True
+                issues.append(
+                    f"Codex event '{event_name}' in {path} uses a flat handler without a "
+                    "'hooks' wrapper; expected matcher + hooks array."
+                )
+
+    if not any_metis_entry and not issues:
+        warnings.append(
+            f"Codex hooks file ({path.name}) has unrelated hooks only; Metis hooks not installed."
+        )
+        return (
+            HookAdapterAudit(
+                adapter="codex",
+                config_path=str(path),
+                file_exists=True,
+                valid_json=True,
+                installed=False,
+                expected_events=expected,
+            ),
+            warnings,
+        )
+
+    unknown_root_keys = sorted(k for k in parsed.keys() if k not in CODEX_ALLOWED_ROOT_KEYS)
+    if unknown_root_keys:
+        issues.append(
+            f"Codex hooks file ({path}) contains unsupported top-level key(s) "
+            f"({', '.join(unknown_root_keys)}); Codex rejects unknown root keys."
+        )
+
+    missing = tuple(ev for ev in expected if ev not in present_events)
+    if any_metis_entry and missing:
+        issues.append(
+            f"Codex Metis hooks are incomplete in {path}; missing event(s): {', '.join(missing)}."
+        )
+
+    py_cmds = tuple(commands)
+    python_ok: bool | None = None
+    if any_metis_entry and (py_cmds or not issues):
+        python_ok, py_issues = _probe_hook_python_commands(
+            py_cmds,
+            vault_root=vault_root,
+            probe_python=probe_python,
+            adapter_label="Codex",
+        )
+        issues.extend(py_issues)
+
+    toml_info = inspect_codex_config_toml_readonly(config_toml_path)
+    issues.extend(toml_info["issues"])
+    details = {
+        "config_toml_path": toml_info["config_toml_path"],
+        "config_toml_exists": toml_info["config_toml_exists"],
+        "config_toml_valid": toml_info["config_toml_valid"],
+        "features_hooks_enabled": toml_info["features_hooks_enabled"],
+    }
+
+    return (
+        HookAdapterAudit(
+            adapter="codex",
+            config_path=str(path),
+            file_exists=True,
+            valid_json=True,
+            installed=True,
+            expected_events=expected,
+            present_events=tuple(ev for ev in expected if ev in present_events),
+            missing_events=missing,
+            python_commands=py_cmds,
+            python_ok=python_ok,
+            issues=tuple(issues),
+            details=details,
+        ),
+        warnings,
+    )
+
+
+def _audit_hermes_hooks(
+    config: VaultConfig,
+    *,
+    probe_python: bool,
+) -> tuple[HookAdapterAudit, list[str]]:
+    vault_root = config.vault_root.resolve()
+    info = inspect_hermes_artifacts_readonly(vault_root)
+    warnings: list[str] = list(info["warnings"])
+
+    if not info["any_present"]:
+        return (
+            HookAdapterAudit(
+                adapter="hermes",
+                config_path=info["report_path"],
+                file_exists=False,
+                valid_json=True,
+                installed=False,
+                expected_events=HERMES_EXPECTED_EVENTS,
+            ),
+            warnings,
+        )
+
+    issues: list[str] = list(info["issues"])
+    py_cmds = tuple(info["python_commands"])
+    python_ok: bool | None = None
+    if py_cmds:
+        python_ok, py_issues = _probe_hook_python_commands(
+            py_cmds,
+            vault_root=vault_root,
+            probe_python=probe_python,
+            adapter_label="Hermes",
+        )
+        issues.extend(py_issues)
+
+    details = {
+        "skill_path": info["skill_path"],
+        "manifest_path": info["manifest_path"],
+        "handler_path": info["handler_path"],
+        "skill_ok": info["skill_ok"],
+        "manifest_ok": info["manifest_ok"],
+        "handler_ok": info["handler_ok"],
+    }
+
+    return (
+        HookAdapterAudit(
+            adapter="hermes",
+            config_path=info["report_path"],
+            file_exists=True,
+            valid_json=bool(info["valid_config"]),
+            installed=True,
+            expected_events=HERMES_EXPECTED_EVENTS,
+            present_events=tuple(info["present_events"]),
+            missing_events=tuple(info["missing_events"]),
+            python_commands=py_cmds,
+            python_ok=python_ok,
+            issues=tuple(issues),
+            details=details,
+        ),
+        warnings,
+    )
+
+
 def _audit_hooks(
     config: VaultConfig,
     *,
@@ -717,17 +1023,26 @@ def _audit_hooks(
 ) -> tuple[dict[str, HookAdapterAudit], list[str]]:
     agy_audit, agy_warnings = _audit_antigravity_hooks(config, probe_python=probe_python)
     claude_audit, claude_warnings = _audit_claude_hooks(config, probe_python=probe_python)
+    codex_audit, codex_warnings = _audit_codex_hooks(config, probe_python=probe_python)
+    hermes_audit, hermes_warnings = _audit_hermes_hooks(config, probe_python=probe_python)
 
     hooks = {
         "antigravity": agy_audit,
         "claude": claude_audit,
+        "codex": codex_audit,
+        "hermes": hermes_audit,
     }
-    warnings: list[str] = [*agy_warnings, *claude_warnings]
+    warnings: list[str] = [
+        *agy_warnings,
+        *claude_warnings,
+        *codex_warnings,
+        *hermes_warnings,
+    ]
 
-    if not agy_audit.installed and not claude_audit.installed:
-        if not agy_audit.has_issues and not claude_audit.has_issues:
+    if not any(audit.installed for audit in hooks.values()):
+        if not any(audit.has_issues for audit in hooks.values()):
             warnings.append(
-                "No harness hooks installed; run 'metis setup' to configure Antigravity/Claude Code hooks."
+                "No harness hooks installed; run 'metis setup' to configure Antigravity/Claude Code/Codex/Hermes hooks."
             )
 
     return hooks, warnings
@@ -1129,7 +1444,8 @@ def format_doctor_report(report: DoctorReport) -> str:
         if not hook.file_exists:
             lines.append(f"   - {name}: not installed ({hook.config_path})")
         elif not hook.valid_json:
-            lines.append(f"   - {name}: INVALID JSON ({hook.config_path})")
+            invalid_label = "INVALID CONFIG" if name == "hermes" else "INVALID JSON"
+            lines.append(f"   - {name}: {invalid_label} ({hook.config_path})")
         elif not hook.installed:
             lines.append(f"   - {name}: Metis hooks not installed ({hook.config_path})")
         else:
@@ -1140,6 +1456,9 @@ def format_doctor_report(report: DoctorReport) -> str:
             )
             events_str = ", ".join(hook.present_events) or "none"
             extra = f"; missing: {', '.join(hook.missing_events)}" if hook.missing_events else ""
+            if name == "codex" and "features_hooks_enabled" in hook.details:
+                flag_state = "enabled" if hook.details["features_hooks_enabled"] else "MISSING"
+                extra += f"; features.hooks: {flag_state}"
             lines.append(
                 f"   - {name}: installed (events: {events_str}; python import: {py_state}{extra})"
             )

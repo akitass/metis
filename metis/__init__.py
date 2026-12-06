@@ -1,5 +1,17 @@
 """Metis — Cross-platform local second-brain engine."""
 
+from metis.adapters.codex import (
+    CodexAdapter,
+    build_codex_hooks_config,
+    ensure_codex_config_toml,
+    merge_codex_hooks_config,
+)
+from metis.adapters.hermes import (
+    HermesAdapter,
+    build_hermes_hook_handler,
+    build_hermes_hook_manifest,
+    build_hermes_skill_markdown,
+)
 from metis.compact import (
     CompactReport,
     MindCompactResult,
@@ -113,6 +125,7 @@ __all__ = [
     "ALLOWED_PROPOSAL_TARGETS",
     "BrokenLink",
     "CONFIG_FILENAME",
+    "CodexAdapter",
     "CompactConfig",
     "CompactReport",
     "ConfigAudit",
@@ -129,6 +142,7 @@ __all__ = [
     "DistillBundle",
     "DistillSourceItem",
     "DoctorReport",
+    "HermesAdapter",
     "HookAdapterAudit",
     "IndexStats",
     "InitResult",
@@ -159,6 +173,10 @@ __all__ = [
     "approve_proposal",
     "build_antigravity_hooks_config",
     "build_claude_hooks_config",
+    "build_codex_hooks_config",
+    "build_hermes_hook_handler",
+    "build_hermes_hook_manifest",
+    "build_hermes_skill_markdown",
     "build_pre_invocation_context",
     "build_session_context",
     "collect_distill_bundle",
@@ -166,6 +184,7 @@ __all__ = [
     "compact_vault",
     "create_note",
     "edit_note",
+    "ensure_codex_config_toml",
     "estimate_tokens",
     "find_vault_root",
     "format_compact_report",
@@ -189,6 +208,7 @@ __all__ = [
     "mark_distilled",
     "merge_antigravity_hooks_config",
     "merge_claude_settings_config",
+    "merge_codex_hooks_config",
     "read_note",
     "read_wiki_catalog",
     "record_stop_trace",

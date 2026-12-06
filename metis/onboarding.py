@@ -17,6 +17,7 @@ from pathlib import Path
 from string import Template
 from typing import Any
 
+from metis.adapters import INSTALLABLE_ADAPTERS
 from metis.config import (
     CONFIG_FILENAME,
     DEFAULT_ASSISTANT_NAME,
@@ -385,20 +386,17 @@ def collect_interactive_answers(
     style = _prompt("Communication style preference (optional)", default="", input_fn=input_fn)
 
     raw_adapters = _prompt(
-        "Install hooks for adapters (antigravity, claude, all, none)",
+        "Install hooks for adapters (antigravity, claude, codex, hermes, all, none)",
         default="antigravity",
         input_fn=input_fn,
     ).lower()
-    if raw_adapters in ("none", "no", ""):
+    tokens = [tok.strip() for tok in raw_adapters.replace(",", " ").split() if tok.strip()]
+    if not tokens or "none" in tokens or "no" in tokens:
         adapters: tuple[str, ...] = ()
-    elif raw_adapters == "all":
-        adapters = ("antigravity", "claude")
+    elif "all" in tokens:
+        adapters = INSTALLABLE_ADAPTERS
     else:
-        parsed = [
-            tok.strip()
-            for tok in raw_adapters.replace(",", " ").split()
-            if tok.strip() in ("antigravity", "claude")
-        ]
+        parsed = [tok for tok in tokens if tok in INSTALLABLE_ADAPTERS]
         adapters = tuple(dict.fromkeys(parsed))
 
     init_git = _prompt_bool("Initialize Git repository for sync?", default=False, input_fn=input_fn)

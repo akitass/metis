@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Any
 
+from metis._io import atomic_write_text
 from metis.adapters import (
     NormalizedPreInvocationEvent,
     NormalizedSessionStartEvent,
@@ -14,6 +17,7 @@ from metis.adapters import (
 
 ANTIGRAVITY_HOOK_KEY = "metis-memory"
 HOOK_COMMAND_MARKER = "metis hook"
+ANTIGRAVITY_EXPECTED_EVENTS: tuple[str, ...] = ("SessionStart", "PreInvocation", "Stop")
 
 
 def _extract_candidates(payload: dict[str, Any]) -> tuple[str, ...]:
@@ -183,3 +187,24 @@ def merge_antigravity_hooks_config(
 
     merged[ANTIGRAVITY_HOOK_KEY] = existing_group
     return merged
+
+
+def install_antigravity_adapter(
+    vault_root: Path,
+    *,
+    python_cmd: str | None = None,
+) -> list[Path]:
+    """Non-destructively install Metis hooks into `.agents/hooks.json`."""
+    root = Path(vault_root).expanduser().resolve()
+    target = root / ".agents" / "hooks.json"
+    existing: dict[str, Any] = {}
+    if target.is_file():
+        try:
+            parsed = json.loads(target.read_text(encoding="utf-8-sig"))
+            if isinstance(parsed, dict):
+                existing = parsed
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            existing = {}
+    merged = merge_antigravity_hooks_config(existing, python_cmd=python_cmd)
+    atomic_write_text(target, json.dumps(merged, indent=2, ensure_ascii=False) + "\n")
+    return [target]

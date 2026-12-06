@@ -8,6 +8,11 @@ import sys
 from pathlib import Path
 
 from metis import __version__
+from metis.adapters import (
+    HOOK_ADAPTERS,
+    INSTALLABLE_ADAPTERS,
+    resolve_install_adapters,
+)
 from metis.compact import compact_vault, format_compact_report
 from metis.config import ConfigError, DEFAULT_ASSISTANT_NAME, find_vault_root, load_config
 from metis.distill import (
@@ -241,7 +246,7 @@ def _cmd_hook_stop(args: argparse.Namespace) -> int:
 
 def _cmd_hook_install(args: argparse.Namespace) -> int:
     vault_root = _resolve_vault_arg(args.vault)
-    adapters = ("antigravity", "claude") if "all" in args.adapters else tuple(dict.fromkeys(args.adapters))
+    adapters = resolve_install_adapters(args.adapters)
     written = install_hooks(
         vault_root,
         adapters=adapters,
@@ -257,11 +262,7 @@ def _cmd_hook_install(args: argparse.Namespace) -> int:
 
 def _cmd_setup(args: argparse.Namespace) -> int:
     vault_root = _resolve_vault_arg(args.vault)
-    adapters = (
-        ("antigravity", "claude")
-        if "all" in args.adapters
-        else tuple(dict.fromkeys(args.adapters))
-    )
+    adapters = resolve_install_adapters(args.adapters)
     result = setup_vault_hooks(
         vault_root,
         adapters=adapters,
@@ -525,12 +526,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
     if args.non_interactive or not (sys.stdin is not None and sys.stdin.isatty()):
         raw_adapters = args.adapters or ["antigravity"]
-        if "none" in raw_adapters:
-            adapters: tuple[str, ...] = ()
-        elif "all" in raw_adapters:
-            adapters = ("antigravity", "claude")
-        else:
-            adapters = tuple(dict.fromkeys(raw_adapters))
+        adapters = resolve_install_adapters(raw_adapters, allow_none=True)
 
         focus = tuple(
             part.strip()
@@ -728,7 +724,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     hook_parser = subparsers.add_parser(
         "hook",
-        help="Run or install cross-platform lifecycle hooks (Antigravity, Claude Code).",
+        help="Run or install cross-platform lifecycle hooks (Antigravity, Claude Code, Codex, Hermes).",
     )
     hook_sub = hook_parser.add_subparsers(dest="hook_command", required=True)
 
@@ -738,7 +734,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ss_parser.add_argument(
         "--adapter",
-        choices=("antigravity", "claude", "plain"),
+        choices=HOOK_ADAPTERS,
         default="antigravity",
         help="Target agent hook output contract.",
     )
@@ -752,7 +748,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     pi_parser.add_argument(
         "--adapter",
-        choices=("antigravity", "claude", "plain"),
+        choices=HOOK_ADAPTERS,
         default="antigravity",
         help="Target agent hook output contract.",
     )
@@ -777,7 +773,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     stop_parser.add_argument(
         "--adapter",
-        choices=("antigravity", "claude", "plain"),
+        choices=HOOK_ADAPTERS,
         default="antigravity",
         help="Source agent adapter label.",
     )
@@ -786,14 +782,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     install_parser = hook_sub.add_parser(
         "install",
-        help="Non-destructively write Antigravity and/or Claude Code hook configs into a vault.",
+        help="Non-destructively write harness adapter configs into a vault.",
     )
     install_parser.add_argument("--vault", help="Path to vault root (defaults to auto-discovery/cwd).")
     install_parser.add_argument(
         "--adapter",
         dest="adapters",
         nargs="+",
-        choices=("antigravity", "claude", "all"),
+        choices=(*INSTALLABLE_ADAPTERS, "all"),
         default=["all"],
         help="Adapters to install (default: all).",
     )
@@ -935,7 +931,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--adapter",
         dest="adapters",
         nargs="+",
-        choices=("antigravity", "claude", "all", "none"),
+        choices=(*INSTALLABLE_ADAPTERS, "all", "none"),
         default=["antigravity"],
         help="Agent hook adapters to install (default: antigravity).",
     )
@@ -965,7 +961,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--adapter",
         dest="adapters",
         nargs="+",
-        choices=("antigravity", "claude", "all"),
+        choices=(*INSTALLABLE_ADAPTERS, "all"),
         default=["all"],
         help="Adapters to configure (default: all).",
     )
