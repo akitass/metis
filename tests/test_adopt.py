@@ -339,10 +339,10 @@ class TestAdoptAndDryRun(unittest.TestCase):
             # 3. Symlink/junction at AGENTS.md fails closed (never reads/writes through symlink).
             sym_vault = Path(tmp) / "SymVault"
             _write(sym_vault / "AGENTS.md", "# User\n")
-            agents_target = sym_vault / "AGENTS.md"
+            agents_target = (sym_vault / "AGENTS.md").resolve()
             with mock.patch(
                 "metis.onboarding._is_link_or_junction",
-                side_effect=lambda p: p == agents_target,
+                side_effect=lambda p: p.resolve() == agents_target,
             ):
                 with self.assertRaises(ValueError):
                     initialize_vault(
