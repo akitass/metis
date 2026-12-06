@@ -38,6 +38,15 @@ from metis.distill import (
     mark_distilled,
     render_distill_prompt,
 )
+from metis.doctor import (
+    ConfigAudit,
+    DoctorReport,
+    HookAdapterAudit,
+    MemoryHygieneAudit,
+    SearchIndexAudit,
+    format_doctor_report,
+    run_doctor,
+)
 from metis.hooks import (
     DEFAULT_PRE_INVOCATION_LIMIT,
     PRE_INVOCATION_HEADER,
@@ -98,7 +107,7 @@ from metis.writer import (
     resolve_note_path,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "ALLOWED_PROPOSAL_TARGETS",
@@ -106,6 +115,7 @@ __all__ = [
     "CONFIG_FILENAME",
     "CompactConfig",
     "CompactReport",
+    "ConfigAudit",
     "ConfigError",
     "ConflictError",
     "DEFAULT_COMPACT_ARCHIVE_SUBDIR",
@@ -118,9 +128,12 @@ __all__ = [
     "DEFAULT_STREAM_KEEP_DAYS",
     "DistillBundle",
     "DistillSourceItem",
+    "DoctorReport",
+    "HookAdapterAudit",
     "IndexStats",
     "InitResult",
     "LintReport",
+    "MemoryHygieneAudit",
     "MindCompactResult",
     "MindFiles",
     "NoteReadResult",
@@ -134,6 +147,7 @@ __all__ = [
     "ProtectedNoteError",
     "RetrievalConfig",
     "SearchHit",
+    "SearchIndexAudit",
     "SearchResponse",
     "VALID_PROPOSAL_STATUSES",
     "VaultConfig",
@@ -155,6 +169,7 @@ __all__ = [
     "estimate_tokens",
     "find_vault_root",
     "format_compact_report",
+    "format_doctor_report",
     "format_lint_report",
     "format_pre_invocation_output",
     "format_proposal_action",
@@ -184,6 +199,7 @@ __all__ = [
     "resolve_note_path",
     "resolve_proposal_target",
     "retrieve",
+    "run_doctor",
     "run_lint",
     "search_vault",
     "setup_vault_hooks",

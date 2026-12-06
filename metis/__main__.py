@@ -17,6 +17,7 @@ from metis.distill import (
     mark_distilled,
     render_distill_prompt,
 )
+from metis.doctor import format_doctor_report, run_doctor
 from metis.hooks import (
     DEFAULT_PRE_INVOCATION_LIMIT,
     handle_pre_invocation,
@@ -84,9 +85,25 @@ def _cmd_lint(args: argparse.Namespace) -> int:
     cfg = load_config(vault_root, require_file=args.strict)
     report = run_lint(cfg)
     if args.json:
-        print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+        _print_json_safe(report.to_dict())
     else:
-        print(format_lint_report(report))
+        _print_text_safe(format_lint_report(report))
+
+    if report.has_issues:
+        return 1
+    if args.fail_on_pending and report.has_pending:
+        return 1
+    return 0
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    vault_root = _resolve_vault_arg(args.vault)
+    cfg = load_config(vault_root, require_file=args.strict)
+    report = run_doctor(cfg, probe_python=not args.no_python_probe)
+    if args.json:
+        _print_json_safe(report.to_dict())
+    else:
+        _print_text_safe(format_doctor_report(report))
 
     if report.has_issues:
         return 1
@@ -583,7 +600,6 @@ def build_parser() -> argparse.ArgumentParser:
 
     lint_parser = subparsers.add_parser(
         "lint",
-        aliases=["doctor"],
         help="Run 0-token vault health checks (inbox, proposals, wikilinks, wiki index).",
     )
     lint_parser.add_argument(
@@ -606,6 +622,36 @@ def build_parser() -> argparse.ArgumentParser:
         help="Exit non-zero if inbox items or approval proposals are pending.",
     )
     lint_parser.set_defaults(func=_cmd_lint)
+
+    doctor_parser = subparsers.add_parser(
+        "doctor",
+        help="Run a read-only end-to-end health audit (config, hooks, FTS5 privacy, hygiene, lint).",
+    )
+    doctor_parser.add_argument(
+        "--vault",
+        help="Path to the vault root (defaults to auto-discovery from cwd).",
+    )
+    doctor_parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Fail if config.toml does not exist in the vault root.",
+    )
+    doctor_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output the full diagnostic report as JSON.",
+    )
+    doctor_parser.add_argument(
+        "--fail-on-pending",
+        action="store_true",
+        help="Exit non-zero if inbox items or approval proposals are pending.",
+    )
+    doctor_parser.add_argument(
+        "--no-python-probe",
+        action="store_true",
+        help="Skip subprocess check verifying installed hook Python commands can import metis.",
+    )
+    doctor_parser.set_defaults(func=_cmd_doctor)
 
     index_parser = subparsers.add_parser(
         "index",

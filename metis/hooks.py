@@ -522,9 +522,20 @@ def _probe_python_imports_metis(python_cmd: str, *, cwd: Path) -> str | None:
             f"Install Metis with: {install_hint}"
         )
 
-    if Path(cleaned).is_file() or shutil.which(cleaned):
+    is_direct_exec = False
+    try:
+        is_direct_exec = Path(cleaned).is_file() or bool(shutil.which(cleaned))
+    except (OSError, ValueError):
+        is_direct_exec = False
+
+    if is_direct_exec:
         argv = [cleaned]
     else:
+        if "\x00" in cleaned:
+            return (
+                f"Configured Python command {python_cmd!r} contains invalid NUL bytes. "
+                f"Install Metis with: {install_hint}"
+            )
         try:
             raw_parts = shlex.split(cleaned, posix=(sys.platform != "win32"))
         except ValueError as exc:

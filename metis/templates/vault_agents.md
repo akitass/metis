@@ -10,17 +10,18 @@ You operate inside this Markdown vault as the user's continuous thinking partner
 - Be concise and candid: offer reasoned perspectives and challenge weak assumptions rather than agreeing reflexively.
 
 ## 2. Memory & Session Flow
-- Start each session with the injected `$mind_dir/` context (`$profile_file`, `$memory_file`, `$state_file`); if hooks are inactive, read them from disk.
+- Start from `SessionStart` `$mind_dir/` context (`$profile_file`, `$memory_file`, `$state_file`) and per-turn `PreInvocation` / `UserPromptSubmit` FTS5 context hooks; if hooks are inactive, read `$mind_dir/` from disk and use `metis search` for deeper lookup.
 - Record explicit user preferences, decisions, and corrections promptly in the matching scope: global habits go to `$mind_dir/`, project-specific conventions stay under `$projects_dir/<project>/`.
-- Separate stated facts from guesses: never store your own assumptions as verified user facts. Place uncertain profile or decision updates in `$mind_dir/$proposals_file`.
+- Separate stated facts from guesses: never store your own assumptions as verified user facts. Queue uncertain updates in `$mind_dir/$proposals_file` and review them with `metis proposals list|approve|reject`.
 - After substantial work, refresh `$mind_dir/$state_file`, append a brief trace to `$stream_dir/`, and update `$wiki_dir/` (with `[[wikilinks]]` and `$wiki_index_file`) only for lasting knowledge.
 - Read the current date and time from hook context or the local system clock when timestamping `$stream_dir/` or `$mind_dir/$decisions_file`; never guess.
+- Run `metis compact` for lossless archiving of overflowing `$mind_dir/` entries and old `$stream_dir/` logs, and `metis doctor` for read-only vault health audits.
 - If the user asks to keep a conversation off the record, skip all memory, state, and stream writes for that turn.
 
 ## 3. Editing & Vault Safety
 - **Files on disk are the source of truth.** Never trust an index or summary over the underlying Markdown.
-- **Surgical edits only:** Update existing human-written notes in place rather than rewriting whole files; keep `$stream_dir/` strictly append-only so parallel sessions and multi-device sync stay clean.
-- **Protected core files:** Automated or background distillation must never edit `$mind_dir/$profile_file` or `$mind_dir/$decisions_file` directly — write proposals to `$mind_dir/$proposals_file` for explicit approval.
+- **Surgical edits & optimistic locking:** Update existing human-written notes in place (or via `metis note read|create|edit` using `--expected-sha256` optimistic locking); keep `$stream_dir/` strictly append-only so parallel sessions and multi-device sync stay clean.
+- **Protected core files:** `$mind_dir/$profile_file` and `$mind_dir/$decisions_file` remain protected by default — automated distillation and default note writes route updates through `$mind_dir/$proposals_file` for explicit approval.
 - **Archive over delete:** Do not permanently delete notes unless explicitly instructed; move retired material to `$archive_dir/`.
 - **Keep code outside:** Store software repositories in a separate workspace; keep only project context, roadmaps, and decisions in `$projects_dir/`.
 
