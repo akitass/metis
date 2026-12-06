@@ -204,6 +204,41 @@ class TestPrivacyGuard(unittest.TestCase):
             self.assertTrue(guard.is_private_file(link))
             self.assertEqual(list(guard.iter_public_markdown()), [])
 
+    def test_aliased_ancestor_vault_root_allows_public_and_blocks_private(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = self._make_vault(tmp)
+            public = vault / "wiki" / "note.md"
+            public.parent.mkdir(parents=True)
+            public.write_text("# Public\n", encoding="utf-8")
+            secret = vault / "private" / "secret.md"
+            secret.parent.mkdir(parents=True)
+            secret.write_text("# Secret\n", encoding="utf-8")
+
+            guard = PrivacyGuard(load_config(vault))
+            real_resolve = Path.resolve
+            resolved_vault = vault.resolve()
+            # Simulate an OS alias above vault_root (e.g. macOS /var -> /private/var or Windows 8.3 short path).
+            alias_vault = Path(tmp) / "ALIAS~1" / "vault"
+            alias_public = alias_vault / "wiki" / "note.md"
+            alias_secret = alias_vault / "private" / "secret.md"
+            alias_outside = Path(tmp) / "ALIAS~1" / "outside.md"
+
+            def fake_resolve(self_path: Path, *args: object, **kwargs: object) -> Path:
+                if self_path == alias_vault:
+                    return resolved_vault
+                if self_path == alias_public:
+                    return public.resolve()
+                if self_path == alias_secret:
+                    return secret.resolve()
+                return real_resolve(self_path, *args, **kwargs)  # type: ignore[arg-type]
+
+            with mock.patch.object(Path, "resolve", fake_resolve):
+                self.assertFalse(guard.is_private_path(alias_public))
+                self.assertTrue(guard.is_private_path(alias_secret))
+                self.assertTrue(guard.is_private_path(alias_outside))
+
 
 if __name__ == "__main__":
     unittest.main()

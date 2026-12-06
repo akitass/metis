@@ -222,6 +222,10 @@ def resolve_note_path(
             raise ValueError(f"Parent path component is not a directory: {note_path!r}")
 
     resolved_target = _resolve_safe(lexical_target, label=note_path)
+    if not _is_same_or_child(resolved_target, vault_root):
+        reanchored = guard._reanchor_to_vault_root(resolved_target)
+        if reanchored is not None:
+            resolved_target = reanchored
     if not _is_same_or_child(resolved_target, vault_root) or resolved_target == vault_root:
         raise ValueError(f"Note path escapes the vault root: {note_path!r}")
     if guard.is_hidden_path(resolved_target):

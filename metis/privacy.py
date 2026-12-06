@@ -67,6 +67,28 @@ class PrivacyGuard:
             return True
         return any(part.startswith(".") for part in rel.parts)
 
+    def _reanchor_to_vault_root(self, candidate: Path) -> Path | None:
+        """Re-anchor an absolute path whose ancestor is an OS alias of `vault_root`.
+
+        Handles OS-level path aliases above the vault (such as macOS `/var` ->
+        `/private/var` or Windows 8.3 short paths like `RUNNER~1` -> `runneradmin`)
+        without resolving symlinks inside the vault itself.
+        """
+        norm = _norm_path(candidate)
+        if _is_same_or_child(norm, self._vault_root_norm):
+            rel = norm.relative_to(self._vault_root_norm)
+            return self._vault_root_resolved / rel
+
+        for ancestor in (candidate, *candidate.parents):
+            try:
+                anc_resolved = ancestor.resolve()
+            except OSError:
+                continue
+            if anc_resolved == self._vault_root_resolved:
+                rel = candidate.relative_to(ancestor)
+                return self._vault_root_resolved / rel
+        return None
+
     def is_private_path(self, path: str | Path) -> bool:
         """Return True if `path` is inside a private path or escapes the vault.
 
@@ -75,9 +97,12 @@ class PrivacyGuard:
         into `private/` or outside the vault).
         """
         raw = Path(path)
-        lexical_abs = (
-            raw if raw.is_absolute() else (self._vault_root_resolved / raw)
-        )
+        if raw.is_absolute():
+            lexical_abs = self._reanchor_to_vault_root(raw)
+            if lexical_abs is None:
+                return True
+        else:
+            lexical_abs = self._vault_root_resolved / raw
         lexical_norm = _norm_path(lexical_abs)
 
         # Reject paths that lexically escape the vault.
@@ -96,7 +121,10 @@ class PrivacyGuard:
             return True
 
         if not _is_same_or_child(resolved, self._vault_root_resolved):
-            return True
+            reanchored_resolved = self._reanchor_to_vault_root(resolved)
+            if reanchored_resolved is None:
+                return True
+            resolved = reanchored_resolved
 
         for priv_resolved in self._private_resolved:
             if _is_same_or_child(resolved, priv_resolved):
