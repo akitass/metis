@@ -1,0 +1,509 @@
+"""Vault configuration schema, loader, and cross-platform path resolution.
+
+All vault directory and core file paths are resolved dynamically from the
+vault's `config.toml` (falling back to the default schema when fields are
+omitted). Runtime state (such as SQLite FTS5 indices and caches) is always
+stored outside the vault directory.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import sys
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+CONFIG_FILENAME = "config.toml"
+STATE_DIR_ENV_VAR = "METIS_STATE_DIR"
+
+DEFAULT_VAULT_NAME = "MyBrain"
+DEFAULT_LANGUAGE = "en"
+DEFAULT_ASSISTANT_NAME = ""
+DEFAULT_MAX_TOKENS = 2000
+
+
+class ConfigError(ValueError):
+    """Raised when `config.toml` is malformed or violates safety invariants."""
+
+
+@dataclass(frozen=True)
+class VaultPaths:
+    """Relative directory paths inside the vault."""
+
+    mind: str = "mind"
+    stream: str = "stream"
+    wiki: str = "wiki"
+    inbox: str = "01-inbox"
+    projects: str = "02-projects"
+    areas: str = "03-areas"
+    archive: str = "04-archive"
+    private: str = "private"
+
+
+@dataclass(frozen=True)
+class MindFiles:
+    """Filenames inside the configured `mind` directory."""
+
+    profile: str = "profile.md"
+    memory: str = "memory.md"
+    decisions: str = "decisions.md"
+    state: str = "state.md"
+    proposals: str = "proposals.md"
+
+
+@dataclass(frozen=True)
+class WikiFiles:
+    """Filenames inside the configured `wiki` directory."""
+
+    index: str = "index.md"
+
+
+@dataclass(frozen=True)
+class PrivacyConfig:
+    """Privacy hard-boundary configuration."""
+
+    exclude_paths: tuple[str, ...] = ()
+    private_visibility_values: tuple[str, ...] = ("private",)
+
+
+@dataclass(frozen=True)
+class RetrievalConfig:
+    """Local search and token budget configuration."""
+
+    max_tokens: int = DEFAULT_MAX_TOKENS
+
+
+@dataclass(frozen=True)
+class VaultConfig:
+    """Resolved, validated configuration for a Metis vault."""
+
+    vault_root: Path
+    config_path: Path
+    vault_name: str = DEFAULT_VAULT_NAME
+    language: str = DEFAULT_LANGUAGE
+    assistant_name: str = DEFAULT_ASSISTANT_NAME
+    paths: VaultPaths = VaultPaths()
+    mind_files: MindFiles = MindFiles()
+    wiki_files: WikiFiles = WikiFiles()
+    privacy: PrivacyConfig = PrivacyConfig()
+    retrieval: RetrievalConfig = RetrievalConfig()
+
+    def resolve_vault_path(self, relative_path: str) -> Path:
+        """Resolve a vault-relative path and enforce it remains inside `vault_root`."""
+        return _resolve_within_root(self.vault_root, relative_path, label="path")
+
+    @property
+    def mind_dir(self) -> Path:
+        return self.resolve_vault_path(self.paths.mind)
+
+    @property
+    def stream_dir(self) -> Path:
+        return self.resolve_vault_path(self.paths.stream)
+
+    @property
+    def wiki_dir(self) -> Path:
+        return self.resolve_vault_path(self.paths.wiki)
+
+    @property
+    def inbox_dir(self) -> Path:
+        return self.resolve_vault_path(self.paths.inbox)
+
+    @property
+    def projects_dir(self) -> Path:
+        return self.resolve_vault_path(self.paths.projects)
+
+    @property
+    def areas_dir(self) -> Path:
+        return self.resolve_vault_path(self.paths.areas)
+
+    @property
+    def archive_dir(self) -> Path:
+        return self.resolve_vault_path(self.paths.archive)
+
+    @property
+    def private_dir(self) -> Path:
+        return self.resolve_vault_path(self.paths.private)
+
+    @property
+    def profile_file(self) -> Path:
+        return _resolve_within_root(
+            self.vault_root,
+            f"{self.paths.mind}/{self.mind_files.profile}",
+            label="mind_files.profile",
+        )
+
+    @property
+    def memory_file(self) -> Path:
+        return _resolve_within_root(
+            self.vault_root,
+            f"{self.paths.mind}/{self.mind_files.memory}",
+            label="mind_files.memory",
+        )
+
+    @property
+    def decisions_file(self) -> Path:
+        return _resolve_within_root(
+            self.vault_root,
+            f"{self.paths.mind}/{self.mind_files.decisions}",
+            label="mind_files.decisions",
+        )
+
+    @property
+    def state_file(self) -> Path:
+        return _resolve_within_root(
+            self.vault_root,
+            f"{self.paths.mind}/{self.mind_files.state}",
+            label="mind_files.state",
+        )
+
+    @property
+    def proposals_file(self) -> Path:
+        return _resolve_within_root(
+            self.vault_root,
+            f"{self.paths.mind}/{self.mind_files.proposals}",
+            label="mind_files.proposals",
+        )
+
+    @property
+    def wiki_index_file(self) -> Path:
+        return _resolve_within_root(
+            self.vault_root,
+            f"{self.paths.wiki}/{self.wiki_files.index}",
+            label="wiki_files.index",
+        )
+
+    @property
+    def private_paths(self) -> tuple[Path, ...]:
+        """All configured private directories/files (always includes `paths.private`)."""
+        paths: list[Path] = [self.private_dir]
+        for extra in self.privacy.exclude_paths:
+            resolved = self.resolve_vault_path(extra)
+            if resolved not in paths:
+                paths.append(resolved)
+        return tuple(paths)
+
+    @property
+    def runtime_state_dir(self) -> Path:
+        """Deterministic runtime state directory stored strictly outside the vault."""
+        return get_runtime_state_dir(self.vault_root)
+
+    @property
+    def search_db_path(self) -> Path:
+        """Path to the local SQLite FTS5 index database outside the vault."""
+        return self.runtime_state_dir / "search.sqlite3"
+
+
+def _resolve_within_root(vault_root: Path, rel_path: str, *, label: str) -> Path:
+    """Validate that `rel_path` is relative and resolves inside `vault_root`."""
+    if not isinstance(rel_path, str) or not rel_path.strip():
+        raise ConfigError(f"Configuration field '{label}' must be a non-empty string.")
+
+    cleaned = rel_path.strip().replace("\\", "/")
+    candidate_rel = Path(cleaned)
+    if candidate_rel.is_absolute():
+        raise ConfigError(
+            f"Configuration field '{label}' must be relative to the vault root, got: {rel_path!r}"
+        )
+
+    root_resolved = vault_root.resolve()
+    resolved = (root_resolved / candidate_rel).resolve()
+    try:
+        resolved.relative_to(root_resolved)
+    except ValueError as exc:
+        raise ConfigError(
+            f"Configuration field '{label}' escapes the vault root: {rel_path!r}"
+        ) from exc
+
+    if resolved == root_resolved:
+        raise ConfigError(
+            f"Configuration field '{label}' cannot point to the vault root itself: {rel_path!r}"
+        )
+    return resolved
+
+
+def _get_table(raw: dict[str, Any], section: str) -> dict[str, Any]:
+    val = raw.get(section)
+    if val is None:
+        return {}
+    if not isinstance(val, dict):
+        raise ConfigError(f"Section '[{section}]' must be a TOML table.")
+    return val
+
+
+def _get_str(table: dict[str, Any], key: str, default: str, *, section: str) -> str:
+    val = table.get(key, default)
+    if not isinstance(val, str) or not val.strip():
+        raise ConfigError(f"'{section}.{key}' must be a non-empty string.")
+    return val.strip()
+
+
+def _get_optional_str(table: dict[str, Any], key: str, default: str, *, section: str) -> str:
+    val = table.get(key, default)
+    if not isinstance(val, str):
+        raise ConfigError(f"'{section}.{key}' must be a string.")
+    return val.strip()
+
+
+def _get_str_list(table: dict[str, Any], key: str, default: tuple[str, ...], *, section: str) -> tuple[str, ...]:
+    if key not in table:
+        return default
+    val = table[key]
+    if not isinstance(val, list) or not all(isinstance(item, str) and item.strip() for item in val):
+        raise ConfigError(f"'{section}.{key}' must be a list of non-empty strings.")
+    return tuple(item.strip() for item in val)
+
+
+def _get_positive_int(table: dict[str, Any], key: str, default: int, *, section: str) -> int:
+    val = table.get(key, default)
+    if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+        raise ConfigError(f"'{section}.{key}' must be a positive integer.")
+    return val
+
+
+def _slugify(name: str) -> str:
+    slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", name).strip("-").lower()
+    return slug or "vault"
+
+
+def get_base_state_dir() -> Path:
+    """Return the cross-platform base directory for Metis runtime state."""
+    override = os.environ.get(STATE_DIR_ENV_VAR)
+    if override and override.strip():
+        return Path(override.strip()).expanduser().resolve()
+
+    if sys.platform == "win32":
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if local_app_data:
+            return Path(local_app_data).resolve() / "metis"
+        return (Path.home() / "AppData" / "Local" / "metis").resolve()
+
+    if sys.platform == "darwin":
+        return (Path.home() / "Library" / "Application Support" / "metis").resolve()
+
+    xdg_state = os.environ.get("XDG_STATE_HOME")
+    if xdg_state:
+        return Path(xdg_state).expanduser().resolve() / "metis"
+    return (Path.home() / ".local" / "state" / "metis").resolve()
+
+
+def get_runtime_state_dir(vault_root: Path) -> Path:
+    """Return a unique runtime state directory outside `vault_root`."""
+    resolved_vault = vault_root.resolve()
+    digest = hashlib.sha256(str(resolved_vault).encode("utf-8")).hexdigest()[:12]
+    vault_id = f"{_slugify(resolved_vault.name)}-{digest}"
+    state_dir = (get_base_state_dir() / "vaults" / vault_id).resolve()
+
+    try:
+        state_dir.relative_to(resolved_vault)
+    except ValueError:
+        return state_dir
+
+    raise ConfigError(
+        f"Runtime state directory ({state_dir}) must not be inside the vault ({resolved_vault})."
+    )
+
+
+def find_vault_root(start_path: str | Path | None = None) -> Path | None:
+    """Walk upward from `start_path` (default: cwd) to locate a vault containing `config.toml`."""
+    current = Path(start_path).resolve() if start_path is not None else Path.cwd().resolve()
+    if current.is_file():
+        current = current.parent
+
+    for directory in (current, *current.parents):
+        if (directory / CONFIG_FILENAME).is_file():
+            return directory
+    return None
+
+
+def load_config(
+    vault_root: str | Path,
+    *,
+    require_file: bool = False,
+) -> VaultConfig:
+    """Load and validate `config.toml` for `vault_root`.
+
+    When `require_file=False` (default) and `config.toml` does not exist yet,
+    the default schema is returned. Any path overrides are validated to ensure
+    they stay strictly within `vault_root`.
+    """
+    root = Path(vault_root).expanduser().resolve()
+    config_path = root / CONFIG_FILENAME
+
+    raw: dict[str, Any] = {}
+    if config_path.is_file():
+        try:
+            with config_path.open("rb") as fh:
+                parsed = tomllib.load(fh)
+        except tomllib.TOMLDecodeError as exc:
+            raise ConfigError(f"Invalid TOML in {config_path}: {exc}") from exc
+        except OSError as exc:
+            raise ConfigError(f"Could not read {config_path}: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise ConfigError(f"Root of {config_path} must be a TOML table.")
+        raw = parsed
+    elif require_file:
+        raise ConfigError(f"Vault configuration file not found: {config_path}")
+
+    vault_tbl = _get_table(raw, "vault")
+    assistant_tbl = _get_table(raw, "assistant")
+    paths_tbl = _get_table(raw, "paths")
+    mind_tbl = _get_table(raw, "mind_files")
+    wiki_tbl = _get_table(raw, "wiki_files")
+    privacy_tbl = _get_table(raw, "privacy")
+    retrieval_tbl = _get_table(raw, "retrieval")
+
+    vault_name = _get_str(vault_tbl, "name", DEFAULT_VAULT_NAME, section="vault")
+    language = _get_str(vault_tbl, "language", DEFAULT_LANGUAGE, section="vault")
+    assistant_name = _get_optional_str(
+        assistant_tbl, "name", DEFAULT_ASSISTANT_NAME, section="assistant"
+    )
+
+    defaults_paths = VaultPaths()
+    paths = VaultPaths(
+        mind=_get_str(paths_tbl, "mind", defaults_paths.mind, section="paths"),
+        stream=_get_str(paths_tbl, "stream", defaults_paths.stream, section="paths"),
+        wiki=_get_str(paths_tbl, "wiki", defaults_paths.wiki, section="paths"),
+        inbox=_get_str(paths_tbl, "inbox", defaults_paths.inbox, section="paths"),
+        projects=_get_str(paths_tbl, "projects", defaults_paths.projects, section="paths"),
+        areas=_get_str(paths_tbl, "areas", defaults_paths.areas, section="paths"),
+        archive=_get_str(paths_tbl, "archive", defaults_paths.archive, section="paths"),
+        private=_get_str(paths_tbl, "private", defaults_paths.private, section="paths"),
+    )
+
+    defaults_mind = MindFiles()
+    mind_files = MindFiles(
+        profile=_get_str(mind_tbl, "profile", defaults_mind.profile, section="mind_files"),
+        memory=_get_str(mind_tbl, "memory", defaults_mind.memory, section="mind_files"),
+        decisions=_get_str(mind_tbl, "decisions", defaults_mind.decisions, section="mind_files"),
+        state=_get_str(mind_tbl, "state", defaults_mind.state, section="mind_files"),
+        proposals=_get_str(mind_tbl, "proposals", defaults_mind.proposals, section="mind_files"),
+    )
+
+    defaults_wiki = WikiFiles()
+    wiki_files = WikiFiles(
+        index=_get_str(wiki_tbl, "index", defaults_wiki.index, section="wiki_files"),
+    )
+
+    exclude_paths = _get_str_list(privacy_tbl, "exclude_paths", (), section="privacy")
+    raw_vis_values = _get_str_list(
+        privacy_tbl,
+        "private_visibility_values",
+        ("private",),
+        section="privacy",
+    )
+    # Hard privacy floor: "private" can never be disabled via config.
+    vis_normalized = tuple(
+        dict.fromkeys(["private", *(v.lower() for v in raw_vis_values)])
+    )
+    privacy = PrivacyConfig(
+        exclude_paths=exclude_paths,
+        private_visibility_values=vis_normalized,
+    )
+
+    retrieval = RetrievalConfig(
+        max_tokens=_get_positive_int(
+            retrieval_tbl, "max_tokens", DEFAULT_MAX_TOKENS, section="retrieval"
+        ),
+    )
+
+    config = VaultConfig(
+        vault_root=root,
+        config_path=config_path,
+        vault_name=vault_name,
+        language=language,
+        assistant_name=assistant_name,
+        paths=paths,
+        mind_files=mind_files,
+        wiki_files=wiki_files,
+        privacy=privacy,
+        retrieval=retrieval,
+    )
+
+    # Eagerly validate every configured path stays inside vault_root.
+    _validate_all_paths(config)
+    return config
+
+
+def _validate_all_paths(config: VaultConfig) -> None:
+    """Trigger resolution of every configured path to catch traversal early."""
+    _ = (
+        config.mind_dir,
+        config.stream_dir,
+        config.wiki_dir,
+        config.inbox_dir,
+        config.projects_dir,
+        config.areas_dir,
+        config.archive_dir,
+        config.private_dir,
+        config.profile_file,
+        config.memory_file,
+        config.decisions_file,
+        config.state_file,
+        config.proposals_file,
+        config.wiki_index_file,
+        config.private_paths,
+    )
+
+
+def _toml_quote(value: str) -> str:
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def render_default_config_toml(
+    *,
+    vault_name: str = DEFAULT_VAULT_NAME,
+    language: str = DEFAULT_LANGUAGE,
+    assistant_name: str = DEFAULT_ASSISTANT_NAME,
+    paths: VaultPaths | None = None,
+) -> str:
+    """Render a clean, commented `config.toml` for a new vault."""
+    p = paths or VaultPaths()
+    m = MindFiles()
+    w = WikiFiles()
+    return "\n".join(
+        [
+            "# Metis Vault Configuration",
+            "# All paths are relative to the vault root.",
+            "",
+            "[vault]",
+            f"name = {_toml_quote(vault_name)}",
+            f"language = {_toml_quote(language)}",
+            "",
+            "[assistant]",
+            f"name = {_toml_quote(assistant_name)}",
+            "",
+            "[paths]",
+            f"mind = {_toml_quote(p.mind)}",
+            f"stream = {_toml_quote(p.stream)}",
+            f"wiki = {_toml_quote(p.wiki)}",
+            f"inbox = {_toml_quote(p.inbox)}",
+            f"projects = {_toml_quote(p.projects)}",
+            f"areas = {_toml_quote(p.areas)}",
+            f"archive = {_toml_quote(p.archive)}",
+            f"private = {_toml_quote(p.private)}",
+            "",
+            "[mind_files]",
+            f"profile = {_toml_quote(m.profile)}",
+            f"memory = {_toml_quote(m.memory)}",
+            f"decisions = {_toml_quote(m.decisions)}",
+            f"state = {_toml_quote(m.state)}",
+            f"proposals = {_toml_quote(m.proposals)}",
+            "",
+            "[wiki_files]",
+            f"index = {_toml_quote(w.index)}",
+            "",
+            "[privacy]",
+            "# Extra vault-relative paths excluded from hooks, search, lint, and distillation.",
+            "exclude_paths = []",
+            'private_visibility_values = ["private"]',
+            "",
+            "[retrieval]",
+            f"max_tokens = {DEFAULT_MAX_TOKENS}",
+            "",
+        ]
+    )

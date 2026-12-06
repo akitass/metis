@@ -1,0 +1,394 @@
+"""On-demand `distill` / `compile` engine for Metis (v0.1, zero API keys).
+
+Prepares a privacy-filtered, token-budgeted distillation bundle from pending
+`inbox` notes and new/modified `stream` logs so the user's existing CLI agent
+harness can synthesize them into `wiki/` and `mind/memory.md`.
+
+Design invariants:
+- Pure Python 3 stdlib; zero external API calls or background daemons.
+- Cursor state (`distill-state.json`) lives strictly OUTSIDE the vault.
+- Strictly honors `PrivacyGuard`: `private/` and `visibility: private` notes
+  are never collected or tracked.
+- Hard write boundary: automated distillation MUST NOT write directly to
+  `mind/profile.md` or `mind/decisions.md`; updates are queued as `- [ ]`
+  items in `mind/proposals.md` for explicit user approval.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from metis.config import VaultConfig
+from metis.frontmatter import parse_frontmatter
+from metis.lint import _count_pending_proposals
+from metis.privacy import PrivacyGuard
+from metis.search import estimate_tokens, truncate_to_tokens
+
+DISTILL_STATE_FILENAME = "distill-state.json"
+ALLOWED_PROPOSAL_TARGETS = ("profile", "decisions")
+
+
+@dataclass(frozen=True)
+class DistillSourceItem:
+    """A single public `inbox` or `stream` note pending distillation."""
+
+    category: str  # "inbox" or "stream"
+    path: str
+    sha256: str
+    content: str
+    estimated_tokens: int
+    truncated: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "category": self.category,
+            "path": self.path,
+            "sha256": self.sha256,
+            "content": self.content,
+            "estimated_tokens": self.estimated_tokens,
+            "truncated": self.truncated,
+        }
+
+
+@dataclass(frozen=True)
+class DistillBundle:
+    """Collected pending material and vault context for an on-demand distill run."""
+
+    vault_root: str
+    last_distilled_at: str | None
+    max_tokens: int
+    tokens_used: int
+    truncated: bool
+    items: tuple[DistillSourceItem, ...]
+    skipped_unchanged: int
+    existing_wiki_index: str
+    existing_memory: str
+    existing_state: str
+    pending_proposals_count: int
+
+    @property
+    def inbox_count(self) -> int:
+        return sum(1 for item in self.items if item.category == "inbox")
+
+    @property
+    def stream_count(self) -> int:
+        return sum(1 for item in self.items if item.category == "stream")
+
+    @property
+    def has_work(self) -> bool:
+        return bool(self.items)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "vault_root": self.vault_root,
+            "last_distilled_at": self.last_distilled_at,
+            "has_work": self.has_work,
+            "inbox_count": self.inbox_count,
+            "stream_count": self.stream_count,
+            "skipped_unchanged": self.skipped_unchanged,
+            "pending_proposals_count": self.pending_proposals_count,
+            "max_tokens": self.max_tokens,
+            "tokens_used": self.tokens_used,
+            "truncated": self.truncated,
+            "items": [item.to_dict() for item in self.items],
+        }
+
+
+def get_distill_state_path(config: VaultConfig) -> Path:
+    """Return the out-of-vault path for the distill cursor file."""
+    return config.runtime_state_dir / DISTILL_STATE_FILENAME
+
+
+def _load_distill_state(config: VaultConfig) -> dict[str, Any]:
+    path = get_distill_state_path(config)
+    if not path.is_file():
+        return {"last_distilled_at": None, "processed_hashes": {}}
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {"last_distilled_at": None, "processed_hashes": {}}
+    if not isinstance(parsed, dict):
+        return {"last_distilled_at": None, "processed_hashes": {}}
+    hashes = parsed.get("processed_hashes")
+    return {
+        "last_distilled_at": parsed.get("last_distilled_at"),
+        "processed_hashes": dict(hashes) if isinstance(hashes, dict) else {},
+    }
+
+
+def _rel_posix(path: Path, root: Path) -> str:
+    return path.resolve().relative_to(root.resolve()).as_posix()
+
+
+def is_protected_distill_target(config: VaultConfig, path: str | Path) -> bool:
+    """Return True if `path` is a protected mind file (`profile.md` or `decisions.md`).
+
+    Automated distillation must never overwrite these files directly; proposed
+    changes must go through `mind/proposals.md`.
+    """
+    raw = Path(path)
+    candidate = (
+        raw.resolve()
+        if raw.is_absolute()
+        else (config.vault_root.resolve() / raw).resolve()
+    )
+    protected = (
+        config.profile_file.resolve(),
+        config.decisions_file.resolve(),
+    )
+    return candidate in protected
+
+
+def _scan_public_sources(
+    config: VaultConfig,
+    guard: PrivacyGuard,
+) -> list[tuple[str, str, str, str]]:
+    """Return `(category, rel_path, sha256, body)` tuples for public inbox & stream notes."""
+    root = config.vault_root.resolve()
+    sources: list[tuple[str, str, str, str]] = []
+
+    for category, directory in (("inbox", config.inbox_dir), ("stream", config.stream_dir)):
+        if not directory.is_dir():
+            continue
+        for md_path in guard.iter_public_markdown(directory):
+            text = guard.read_public_text(md_path)
+            if text is None:
+                continue
+            rel = _rel_posix(md_path, root)
+            digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            body = parse_frontmatter(text).body.strip()
+            sources.append((category, rel, digest, body))
+
+    return sources
+
+
+def collect_distill_bundle(
+    config: VaultConfig,
+    *,
+    include_all: bool = False,
+    max_tokens: int | None = None,
+) -> DistillBundle:
+    """Collect pending public `inbox` and `stream` notes within a token budget."""
+    budget = (
+        max_tokens
+        if max_tokens is not None
+        else max(config.retrieval.max_tokens * 2, 4000)
+    )
+    if budget <= 0:
+        raise ValueError("max_tokens must be a positive integer.")
+
+    guard = PrivacyGuard(config)
+    state = _load_distill_state(config)
+    prev_hashes: dict[str, str] = state["processed_hashes"]
+
+    all_sources = _scan_public_sources(config, guard)
+    pending: list[tuple[str, str, str, str]] = []
+    skipped_unchanged = 0
+
+    for category, rel, digest, body in all_sources:
+        if not include_all and prev_hashes.get(rel) == digest:
+            skipped_unchanged += 1
+            continue
+        pending.append((category, rel, digest, body))
+
+    items: list[DistillSourceItem] = []
+    tokens_used = 0
+    truncated_bundle = False
+
+    for category, rel, digest, body in pending:
+        header_cost = estimate_tokens(f"{category} {rel}")
+        body_cost = estimate_tokens(body)
+        total_cost = header_cost + body_cost
+        remaining = budget - tokens_used
+
+        if remaining <= header_cost:
+            truncated_bundle = True
+            break
+
+        if total_cost > remaining:
+            fitted, was_cut = truncate_to_tokens(body, remaining - header_cost)
+            cost = header_cost + estimate_tokens(fitted)
+            items.append(
+                DistillSourceItem(
+                    category=category,
+                    path=rel,
+                    sha256=digest,
+                    content=fitted,
+                    estimated_tokens=cost,
+                    truncated=was_cut,
+                )
+            )
+            tokens_used += cost
+            truncated_bundle = True
+            break
+
+        items.append(
+            DistillSourceItem(
+                category=category,
+                path=rel,
+                sha256=digest,
+                content=body,
+                estimated_tokens=total_cost,
+                truncated=False,
+            )
+        )
+        tokens_used += total_cost
+
+    def _safe_snapshot(path: Path, cap: int) -> str:
+        if not path.is_file():
+            return ""
+        raw_text = guard.read_public_text(path)
+        if raw_text is None:
+            return ""
+        body_text = parse_frontmatter(raw_text).body.strip()
+        fitted_text, _ = truncate_to_tokens(body_text, cap)
+        return fitted_text
+
+    return DistillBundle(
+        vault_root=str(config.vault_root.resolve()),
+        last_distilled_at=state["last_distilled_at"],
+        max_tokens=budget,
+        tokens_used=tokens_used,
+        truncated=truncated_bundle,
+        items=tuple(items),
+        skipped_unchanged=skipped_unchanged,
+        existing_wiki_index=_safe_snapshot(config.wiki_index_file, 600),
+        existing_memory=_safe_snapshot(config.memory_file, 600),
+        existing_state=_safe_snapshot(config.state_file, 400),
+        pending_proposals_count=len(_count_pending_proposals(guard)),
+    )
+
+
+def mark_distilled(
+    config: VaultConfig,
+    *,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Record current SHA-256 watermarks of public `inbox` and `stream` notes outside the vault."""
+    guard = PrivacyGuard(config)
+    sources = _scan_public_sources(config, guard)
+    hashes = {rel: digest for _, rel, digest, _ in sources}
+    ts = (now if now is not None else datetime.now(timezone.utc)).isoformat()
+
+    payload = {
+        "last_distilled_at": ts,
+        "processed_hashes": hashes,
+    }
+    state_path = get_distill_state_path(config)
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    return {
+        "state_path": str(state_path),
+        "last_distilled_at": ts,
+        "tracked_files": len(hashes),
+    }
+
+
+def append_proposal(
+    config: VaultConfig,
+    *,
+    target: str,
+    summary: str,
+    rationale: str = "",
+    source: str = "",
+    now: datetime | None = None,
+) -> Path:
+    """Append a user-approval `- [ ]` proposal into `mind/proposals.md`.
+
+    Enforces the distillation write boundary for protected mind files
+    (`profile` and `decisions`).
+    """
+    normalized_target = target.strip().lower()
+    if normalized_target not in ALLOWED_PROPOSAL_TARGETS:
+        raise ValueError(
+            f"Proposal target must be one of {ALLOWED_PROPOSAL_TARGETS}, got: {target!r}"
+        )
+
+    cleaned_summary = " ".join(summary.strip().split())
+    if not cleaned_summary:
+        raise ValueError("Proposal summary must be a non-empty string.")
+
+    proposals_path = config.proposals_file
+    guard = PrivacyGuard(config)
+    if guard.is_private_path(proposals_path):
+        raise ValueError("Configured proposals file resolves inside a private path.")
+
+    proposals_path.parent.mkdir(parents=True, exist_ok=True)
+    ts = (now if now is not None else datetime.now(timezone.utc)).strftime("%Y-%m-%d")
+
+    meta_bits: list[str] = [ts]
+    if rationale.strip():
+        meta_bits.append(f"rationale: {' '.join(rationale.strip().split())}")
+    if source.strip():
+        meta_bits.append(f"source: {' '.join(source.strip().split())}")
+    meta_suffix = f" _({'; '.join(meta_bits)})_"
+
+    line = f"- [ ] `[{normalized_target}]` {cleaned_summary}{meta_suffix}\n"
+    needs_header = not proposals_path.exists() or proposals_path.stat().st_size == 0
+    with proposals_path.open("a", encoding="utf-8") as fh:
+        if needs_header:
+            fh.write("# Pending Proposals\n\n")
+        fh.write(line)
+
+    return proposals_path
+
+
+def render_distill_prompt(bundle: DistillBundle, config: VaultConfig) -> str:
+    """Render a thin, English distillation packet for any CLI agent harness."""
+    root = config.vault_root.resolve()
+    wiki_rel = _rel_posix(config.wiki_dir, root)
+    wiki_index_rel = _rel_posix(config.wiki_index_file, root)
+    memory_rel = _rel_posix(config.memory_file, root)
+    state_rel = _rel_posix(config.state_file, root)
+    archive_rel = _rel_posix(config.archive_dir, root)
+    profile_rel = _rel_posix(config.profile_file, root)
+    decisions_rel = _rel_posix(config.decisions_file, root)
+    proposals_rel = _rel_posix(config.proposals_file, root)
+
+    lines = [
+        f"# Metis Distill Packet — {config.vault_name}",
+        "",
+        "## Rules (Invariants)",
+        f"- Write note bodies in the vault's natural language (`{config.language}`); keep system/file names English.",
+        f"- Allowed writes: `{wiki_rel}/` pages + `{wiki_index_rel}`, concise `{memory_rel}`, and `{state_rel}`.",
+        f"- Never permanently delete user notes; move processed inbox items to `{archive_rel}/`.",
+        f"- **Write boundary:** NEVER edit `{profile_rel}` or `{decisions_rel}` directly. "
+        f"Queue any proposed profile/decision updates as `- [ ]` items in `{proposals_rel}` "
+        "(or run `metis distill propose --target profile|decisions --summary ...`).",
+        "- **Privacy boundary:** Never read, reference, or copy anything from private paths or `visibility: private` notes.",
+        "- After distilling, run `metis distill mark-done`, `metis index`, and `metis doctor`.",
+        "",
+        "## Queue Summary",
+        f"- Pending sources: {bundle.inbox_count} inbox, {bundle.stream_count} stream "
+        f"(unchanged skipped: {bundle.skipped_unchanged}, tokens: {bundle.tokens_used}/{bundle.max_tokens}"
+        f"{', truncated' if bundle.truncated else ''})",
+        f"- Last distilled: {bundle.last_distilled_at or 'never'}",
+        f"- Proposals awaiting user approval: {bundle.pending_proposals_count}",
+    ]
+
+    if bundle.existing_wiki_index:
+        lines.extend(["", f"## Current `{wiki_index_rel}`", bundle.existing_wiki_index])
+    if bundle.existing_memory:
+        lines.extend(["", f"## Current `{memory_rel}`", bundle.existing_memory])
+    if bundle.existing_state:
+        lines.extend(["", f"## Current `{state_rel}`", bundle.existing_state])
+
+    if not bundle.items:
+        lines.extend(["", "## Pending Material", "No new or modified inbox/stream notes since last distill."])
+        return "\n".join(lines)
+
+    lines.extend(["", "## Pending Material"])
+    for item in bundle.items:
+        trunc_note = " [truncated]" if item.truncated else ""
+        lines.append(f"\n### [{item.category}] `{item.path}`{trunc_note}")
+        lines.append(item.content or "_(empty)_")
+
+    return "\n".join(lines)

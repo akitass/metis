@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Local runtime state & search indices
+*.sqlite
+*.sqlite3
+*.db
+.metis-state/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+.obsidian/
+
+# Local development workshop files (never part of the Metis product)
+/AGENTS.md
+/CLAUDE.md
+/notes.md
+/backlog.md
+/done-log.md
+/reports/

@@ -1,0 +1,568 @@
+"""Minimal CLI entrypoint for Metis."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from metis import __version__
+from metis.config import ConfigError, DEFAULT_ASSISTANT_NAME, find_vault_root, load_config
+from metis.distill import (
+    ALLOWED_PROPOSAL_TARGETS,
+    append_proposal,
+    collect_distill_bundle,
+    mark_distilled,
+    render_distill_prompt,
+)
+from metis.hooks import handle_session_start, handle_stop, install_hooks
+from metis.lint import format_lint_report, run_lint
+from metis.onboarding import (
+    OnboardingAnswers,
+    collect_interactive_answers,
+    initialize_vault,
+)
+from metis.search import format_search_response, index_vault, retrieve
+
+
+def _resolve_vault_arg(vault_arg: str | None) -> Path:
+    if vault_arg:
+        return Path(vault_arg).expanduser().resolve()
+    discovered = find_vault_root()
+    if discovered is not None:
+        return discovered
+    return Path.cwd().resolve()
+
+
+def _cmd_config(args: argparse.Namespace) -> int:
+    vault_root = _resolve_vault_arg(args.vault)
+    cfg = load_config(vault_root, require_file=args.strict)
+    payload = {
+        "vault_root": str(cfg.vault_root),
+        "config_path": str(cfg.config_path),
+        "config_exists": cfg.config_path.is_file(),
+        "vault_name": cfg.vault_name,
+        "language": cfg.language,
+        "assistant_name": cfg.assistant_name,
+        "paths": {
+            "mind": str(cfg.mind_dir),
+            "stream": str(cfg.stream_dir),
+            "wiki": str(cfg.wiki_dir),
+            "inbox": str(cfg.inbox_dir),
+            "projects": str(cfg.projects_dir),
+            "areas": str(cfg.areas_dir),
+            "archive": str(cfg.archive_dir),
+            "private": str(cfg.private_dir),
+        },
+        "runtime_state_dir": str(cfg.runtime_state_dir),
+        "search_db_path": str(cfg.search_db_path),
+    }
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _cmd_lint(args: argparse.Namespace) -> int:
+    vault_root = _resolve_vault_arg(args.vault)
+    cfg = load_config(vault_root, require_file=args.strict)
+    report = run_lint(cfg)
+    if args.json:
+        print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        print(format_lint_report(report))
+
+    if report.has_issues:
+        return 1
+    if args.fail_on_pending and report.has_pending:
+        return 1
+    return 0
+
+
+def _cmd_index(args: argparse.Namespace) -> int:
+    vault_root = _resolve_vault_arg(args.vault)
+    cfg = load_config(vault_root, require_file=args.strict)
+    stats = index_vault(cfg, force_rebuild=args.rebuild)
+    if args.json:
+        print(json.dumps(stats.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        print(
+            f"Indexed {stats.total_indexed} notes "
+            f"(+{stats.added} added, ~{stats.updated} updated, "
+            f"-{stats.removed} removed, ={stats.unchanged} unchanged)\n"
+            f"DB: {stats.db_path}"
+        )
+    return 0
+
+
+def _cmd_search(args: argparse.Namespace) -> int:
+    vault_root = _resolve_vault_arg(args.vault)
+    cfg = load_config(vault_root, require_file=args.strict)
+    query = " ".join(args.query).strip()
+    response = retrieve(
+        cfg,
+        query,
+        mode=args.mode,
+        max_tokens=args.max_tokens,
+        limit=args.limit,
+        auto_sync=not args.no_sync,
+    )
+    if args.json:
+        print(json.dumps(response.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        print(format_search_response(response))
+    return 0
+
+
+def _read_stdin_json() -> dict[str, object]:
+    if sys.stdin is None or sys.stdin.isatty():
+        return {}
+    try:
+        raw = sys.stdin.read().strip()
+    except OSError:
+        return {}
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _cmd_hook_session_start(args: argparse.Namespace) -> int:
+    payload = _read_stdin_json()
+    try:
+        output = handle_session_start(
+            payload,
+            adapter=args.adapter,
+            explicit_vault=args.vault,
+            max_tokens=args.max_tokens,
+        )
+    except Exception as exc:  # Fail open so hooks never block agent startup.
+        print(f"metis hook warning: {exc}", file=sys.stderr)
+        output = {}
+    print(json.dumps(output, ensure_ascii=False))
+    return 0
+
+
+def _cmd_hook_stop(args: argparse.Namespace) -> int:
+    payload = _read_stdin_json()
+    try:
+        output = handle_stop(
+            payload,
+            adapter=args.adapter,
+            explicit_vault=args.vault,
+        )
+    except Exception as exc:  # Fail open so hooks never trap or block agent stop.
+        print(f"metis hook warning: {exc}", file=sys.stderr)
+        output = {}
+    print(json.dumps(output, ensure_ascii=False))
+    return 0
+
+
+def _cmd_hook_install(args: argparse.Namespace) -> int:
+    vault_root = _resolve_vault_arg(args.vault)
+    adapters = ("antigravity", "claude") if "all" in args.adapters else tuple(dict.fromkeys(args.adapters))
+    written = install_hooks(
+        vault_root,
+        adapters=adapters,
+        python_cmd=args.python,
+    )
+    if args.json:
+        print(json.dumps({"installed": [str(p) for p in written]}, indent=2, ensure_ascii=False))
+    else:
+        for path in written:
+            print(f"Installed hook config: {path}")
+    return 0
+
+
+def _cmd_distill_prepare(args: argparse.Namespace) -> int:
+    vault_root = _resolve_vault_arg(getattr(args, "vault", None))
+    cfg = load_config(vault_root, require_file=getattr(args, "strict", False))
+    bundle = collect_distill_bundle(
+        cfg,
+        include_all=getattr(args, "all", False),
+        max_tokens=getattr(args, "max_tokens", None),
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(bundle.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        print(render_distill_prompt(bundle, cfg))
+    return 0
+
+
+def _cmd_distill_mark_done(args: argparse.Namespace) -> int:
+    vault_root = _resolve_vault_arg(getattr(args, "vault", None))
+    cfg = load_config(vault_root, require_file=getattr(args, "strict", False))
+    result = mark_distilled(cfg)
+    if not getattr(args, "no_index", False):
+        idx_stats = index_vault(cfg)
+        result["index_stats"] = idx_stats.to_dict()
+    if getattr(args, "json", False):
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        print(
+            f"Marked {result['tracked_files']} inbox/stream file(s) as distilled "
+            f"at {result['last_distilled_at']}."
+        )
+    return 0
+
+
+def _cmd_distill_propose(args: argparse.Namespace) -> int:
+    vault_root = _resolve_vault_arg(getattr(args, "vault", None))
+    cfg = load_config(vault_root, require_file=getattr(args, "strict", False))
+    target_path = append_proposal(
+        cfg,
+        target=args.target,
+        summary=args.summary,
+        rationale=args.rationale or "",
+        source=args.source or "",
+    )
+    if getattr(args, "json", False):
+        print(
+            json.dumps(
+                {
+                    "proposals_file": str(target_path),
+                    "target": args.target,
+                    "summary": args.summary,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+    else:
+        print(f"Queued [{args.target}] proposal in {target_path}")
+    return 0
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    vault_root = (
+        Path(args.vault).expanduser().resolve()
+        if args.vault
+        else Path.cwd().resolve()
+    )
+
+    if args.non_interactive or not (sys.stdin is not None and sys.stdin.isatty()):
+        raw_adapters = args.adapters or ["antigravity"]
+        if "none" in raw_adapters:
+            adapters: tuple[str, ...] = ()
+        elif "all" in raw_adapters:
+            adapters = ("antigravity", "claude")
+        else:
+            adapters = tuple(dict.fromkeys(raw_adapters))
+
+        focus = tuple(
+            part.strip()
+            for part in (args.focus or "").split(",")
+            if part.strip()
+        )
+        answers = OnboardingAnswers(
+            vault_name=args.name or vault_root.name or "MyBrain",
+            assistant_name=args.assistant,
+            language=args.language,
+            user_name=args.user or "",
+            focus_areas=focus,
+            communication_style=args.style or "",
+            adapters=adapters,
+            init_git=args.git,
+            python_cmd=args.python,
+        )
+    else:
+        answers = collect_interactive_answers(vault_root)
+
+    result = initialize_vault(vault_root, answers, force=args.force)
+    if args.json:
+        print(json.dumps(result.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        print(f"Initialized Metis vault at {result.vault_root}")
+        print(
+            f"Created {len(result.created_dirs)} dir(s), "
+            f"{len(result.created_files)} file(s), "
+            f"skipped {len(result.skipped_files)} existing file(s)."
+        )
+        if result.installed_hooks:
+            print(f"Installed hooks: {', '.join(result.installed_hooks)}")
+        if result.git_initialized:
+            print("Initialized Git repository.")
+        for warn in result.warnings:
+            print(f"warning: {warn}", file=sys.stderr)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="metis",
+        description="Metis cross-platform second-brain engine.",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
+
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    cfg_parser = subparsers.add_parser(
+        "config",
+        help="Print resolved vault configuration and paths as JSON.",
+    )
+    cfg_parser.add_argument(
+        "--vault",
+        help="Path to the vault root (defaults to auto-discovery from cwd).",
+    )
+    cfg_parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Fail if config.toml does not exist in the vault root.",
+    )
+    cfg_parser.set_defaults(func=_cmd_config)
+
+    lint_parser = subparsers.add_parser(
+        "lint",
+        aliases=["doctor"],
+        help="Run 0-token vault health checks (inbox, proposals, wikilinks, wiki index).",
+    )
+    lint_parser.add_argument(
+        "--vault",
+        help="Path to the vault root (defaults to auto-discovery from cwd).",
+    )
+    lint_parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Fail if config.toml does not exist in the vault root.",
+    )
+    lint_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output the health report as JSON.",
+    )
+    lint_parser.add_argument(
+        "--fail-on-pending",
+        action="store_true",
+        help="Exit non-zero if inbox items or approval proposals are pending.",
+    )
+    lint_parser.set_defaults(func=_cmd_lint)
+
+    index_parser = subparsers.add_parser(
+        "index",
+        help="Build or incrementally sync the out-of-vault SQLite FTS5 search index.",
+    )
+    index_parser.add_argument(
+        "--vault",
+        help="Path to the vault root (defaults to auto-discovery from cwd).",
+    )
+    index_parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Fail if config.toml does not exist in the vault root.",
+    )
+    index_parser.add_argument(
+        "--rebuild",
+        action="store_true",
+        help="Drop and rebuild the search index from scratch.",
+    )
+    index_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output index statistics as JSON.",
+    )
+    index_parser.set_defaults(func=_cmd_index)
+
+    search_parser = subparsers.add_parser(
+        "search",
+        help="Search the vault using tiered retrieval (wiki/index.md + SQLite FTS5).",
+    )
+    search_parser.add_argument(
+        "query",
+        nargs="*",
+        help="Search query (omit in auto/index mode to read wiki/index.md catalog).",
+    )
+    search_parser.add_argument(
+        "--vault",
+        help="Path to the vault root (defaults to auto-discovery from cwd).",
+    )
+    search_parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Fail if config.toml does not exist in the vault root.",
+    )
+    search_parser.add_argument(
+        "--mode",
+        choices=("auto", "fts", "index"),
+        default="auto",
+        help="Retrieval mode: auto (default), fts (SQLite FTS5), or index (wiki/index.md).",
+    )
+    search_parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=None,
+        help="Maximum token budget for returned results (defaults to config.toml).",
+    )
+    search_parser.add_argument(
+        "--limit",
+        type=int,
+        default=20,
+        help="Maximum number of candidate hits to evaluate.",
+    )
+    search_parser.add_argument(
+        "--no-sync",
+        action="store_true",
+        help="Query existing FTS5 index without rescanning the vault first.",
+    )
+    search_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output search results as JSON.",
+    )
+    search_parser.set_defaults(func=_cmd_search)
+
+    hook_parser = subparsers.add_parser(
+        "hook",
+        help="Run or install cross-platform lifecycle hooks (Antigravity, Claude Code).",
+    )
+    hook_sub = hook_parser.add_subparsers(dest="hook_command", required=True)
+
+    ss_parser = hook_sub.add_parser(
+        "session-start",
+        help="Emit hot-context JSON for SessionStart hook.",
+    )
+    ss_parser.add_argument(
+        "--adapter",
+        choices=("antigravity", "claude", "plain"),
+        default="antigravity",
+        help="Target agent hook output contract.",
+    )
+    ss_parser.add_argument("--vault", help="Explicit path to vault root.")
+    ss_parser.add_argument("--max-tokens", type=int, default=None, help="Context token budget.")
+    ss_parser.set_defaults(func=_cmd_hook_session_start)
+
+    stop_parser = hook_sub.add_parser(
+        "stop",
+        help="Record lightweight append-only session trace for Stop hook.",
+    )
+    stop_parser.add_argument(
+        "--adapter",
+        choices=("antigravity", "claude", "plain"),
+        default="antigravity",
+        help="Source agent adapter label.",
+    )
+    stop_parser.add_argument("--vault", help="Explicit path to vault root.")
+    stop_parser.set_defaults(func=_cmd_hook_stop)
+
+    install_parser = hook_sub.add_parser(
+        "install",
+        help="Non-destructively write Antigravity and/or Claude Code hook configs into a vault.",
+    )
+    install_parser.add_argument("--vault", help="Path to vault root (defaults to auto-discovery/cwd).")
+    install_parser.add_argument(
+        "--adapter",
+        dest="adapters",
+        nargs="+",
+        choices=("antigravity", "claude", "all"),
+        default=["all"],
+        help="Adapters to install (default: all).",
+    )
+    install_parser.add_argument(
+        "--python",
+        default=None,
+        help="Python command to embed in hook configs (defaults to OS convention).",
+    )
+    install_parser.add_argument("--json", action="store_true", help="Output installed paths as JSON.")
+    install_parser.set_defaults(func=_cmd_hook_install)
+
+    distill_parser = subparsers.add_parser(
+        "distill",
+        aliases=["compile"],
+        help="On-demand distillation packet, cursor update, and proposal queue (zero API keys).",
+    )
+    distill_parser.add_argument("--vault", default=None, help="Path to vault root.")
+    distill_parser.add_argument("--strict", action="store_true", default=False, help="Require config.toml.")
+    distill_parser.add_argument("--all", action="store_true", default=False, help="Include unchanged sources.")
+    distill_parser.add_argument("--max-tokens", type=int, default=None, help="Token budget for packet.")
+    distill_parser.add_argument("--json", action="store_true", default=False, help="Output JSON.")
+    distill_parser.set_defaults(func=_cmd_distill_prepare)
+
+    distill_sub = distill_parser.add_subparsers(dest="distill_command", required=False)
+
+    dp_prepare = distill_sub.add_parser("prepare", help="Emit the distillation packet for your CLI agent.")
+    dp_prepare.add_argument("--vault", default=argparse.SUPPRESS)
+    dp_prepare.add_argument("--strict", action="store_true", default=argparse.SUPPRESS)
+    dp_prepare.add_argument("--all", action="store_true", default=argparse.SUPPRESS)
+    dp_prepare.add_argument("--max-tokens", type=int, default=argparse.SUPPRESS)
+    dp_prepare.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    dp_prepare.set_defaults(func=_cmd_distill_prepare)
+
+    dp_done = distill_sub.add_parser("mark-done", help="Advance out-of-vault distill cursor and refresh index.")
+    dp_done.add_argument("--vault", default=argparse.SUPPRESS)
+    dp_done.add_argument("--strict", action="store_true", default=argparse.SUPPRESS)
+    dp_done.add_argument("--no-index", action="store_true", default=False, help="Skip refreshing FTS5 index.")
+    dp_done.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    dp_done.set_defaults(func=_cmd_distill_mark_done)
+
+    dp_prop = distill_sub.add_parser("propose", help="Queue a profile/decisions update into mind/proposals.md.")
+    dp_prop.add_argument("--target", required=True, choices=ALLOWED_PROPOSAL_TARGETS)
+    dp_prop.add_argument("--summary", required=True, help="Concise description of the proposed update.")
+    dp_prop.add_argument("--rationale", default="", help="Optional reason for the update.")
+    dp_prop.add_argument("--source", default="", help="Optional source note path.")
+    dp_prop.add_argument("--vault", default=argparse.SUPPRESS)
+    dp_prop.add_argument("--strict", action="store_true", default=argparse.SUPPRESS)
+    dp_prop.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    dp_prop.set_defaults(func=_cmd_distill_propose)
+
+    init_parser = subparsers.add_parser(
+        "init",
+        help="Initialize a new Metis vault via guided onboarding or CLI flags.",
+    )
+    init_parser.add_argument("--vault", help="Target directory for the vault (defaults to cwd).")
+    init_parser.add_argument(
+        "--non-interactive",
+        action="store_true",
+        help="Skip interactive prompts and use CLI flags/defaults.",
+    )
+    init_parser.add_argument("--name", default=None, help="Vault name.")
+    init_parser.add_argument(
+        "--assistant",
+        default=DEFAULT_ASSISTANT_NAME,
+        help="Assistant partner name (optional; empty by default).",
+    )
+    init_parser.add_argument("--language", default="en", help="Primary natural language for notes (e.g. tr, en).")
+    init_parser.add_argument("--user", default="", help="User display name for initial mind/profile.md.")
+    init_parser.add_argument("--focus", default="", help="Comma-separated focus areas for profile.md.")
+    init_parser.add_argument("--style", default="", help="Communication style preference for profile.md.")
+    init_parser.add_argument(
+        "--adapter",
+        dest="adapters",
+        nargs="+",
+        choices=("antigravity", "claude", "all", "none"),
+        default=["antigravity"],
+        help="Agent hook adapters to install (default: antigravity).",
+    )
+    init_parser.add_argument("--python", default=None, help="Python command for generated hook configs.")
+    init_parser.add_argument(
+        "--git",
+        action="store_true",
+        help="Optionally initialize a Git repository in the vault (off by default).",
+    )
+    init_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite existing starter files if present.",
+    )
+    init_parser.add_argument("--json", action="store_true", help="Output init summary as JSON.")
+    init_parser.set_defaults(func=_cmd_init)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except (ConfigError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
