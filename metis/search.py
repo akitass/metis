@@ -155,12 +155,20 @@ def _extract_title(rel_path: str, frontmatter_data: dict[str, Any], body: str) -
 
 
 def _extract_tags(frontmatter_data: dict[str, Any]) -> str:
+    tokens: list[str] = []
     raw_tags = frontmatter_data.get("tags")
     if isinstance(raw_tags, list):
-        return " ".join(str(t).strip() for t in raw_tags if str(t).strip())
-    if isinstance(raw_tags, str):
-        return raw_tags.strip()
-    return ""
+        tokens.extend(str(t).strip() for t in raw_tags if str(t).strip())
+    elif isinstance(raw_tags, str) and raw_tags.strip():
+        tokens.append(raw_tags.strip())
+
+    # Index task metadata (id, status, project, owner) so public tasks are findable by id/project.
+    if str(frontmatter_data.get("kind") or "").strip().lower() == "task":
+        for field_name in ("id", "status", "project", "owner"):
+            val = frontmatter_data.get(field_name)
+            if isinstance(val, str) and val.strip():
+                tokens.append(val.strip())
+    return " ".join(tokens)
 
 
 def _open_db(config: VaultConfig) -> sqlite3.Connection:

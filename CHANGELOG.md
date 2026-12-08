@@ -2,6 +2,26 @@
 
 All notable changes to Metis are documented in this file.
 
+## [0.5.0] - 2026-12-08
+
+### Added
+- **Lazy Markdown Task Engine (`metis/tasks.py` + `[paths].tasks`):**
+  - Configurable `[paths].tasks` (default `"tasks"`) in `config.toml`; preserves lazy `metis init` (created on demand on first `metis task create`, or up front with `metis init --scaffold`; auto-discovered by `--adopt`).
+  - Single-file Markdown storage (`tasks/<id>.md`) with validated YAML frontmatter (`id`, `title`, `kind: "task"`, `revision`, `status`, `visibility` `internal|private`, `created_at`, `updated_at`, plus optional `owner`, `project`, `due`, `tags`, `completion_contract`, `completion_criterion`, `evidence_refs`).
+  - Fail-closed `id` validation blocking path traversal, absolute/drive paths, hidden dotfiles, NTFS ADS (`:`), Windows reserved device names, and duplicate/case-insensitive collisions, with post-write readback verification.
+- **Task CLI with `revision` optimistic locking (`metis task create|update|list|show`):**
+  - `metis task create` & `metis task update`: support CLI flags, `--file`, `--body-file`, and Windows UTF-8 safe `--stdin` JSON payloads.
+  - `metis task update` requires `--expected-revision N`: mismatches fail with `TaskConflictError` (exit code `2`) reporting the current revision; successful updates atomically increment `revision` to `N + 1` via SHA-256 locking (`writer.py` for `internal` tasks, matching SHA-256 atomic locking + `protected_files` enforcement for `private` tasks).
+  - `metis task list` & `metis task show <id>`: support `--status`, `--project`, `--owner`, `--include-private`, `--human`, and `--json`; hide `visibility: private` tasks by default.
+- **Optional `completion_contract: "strict"` with word-boundary evidence verification:**
+  - Transitioning a `strict` task to `done` requires non-empty vault-relative `evidence_refs` that exist on disk, obey `PrivacyGuard`, are not the task's own file, and contain the task `id` as an exact Unicode-aware whole word (`T-10`, `T-1ş`, `T-1.2` do not satisfy `T-1`).
+  - Blocks modifying `completion_criterion` or downgrading `strict -> standard` in the same update as transitioning to `done`; `cancelled` and `standard` tasks require no evidence.
+- **Cross-module integrations:**
+  - `metis doctor`: tolerates missing `tasks/` cleanly; audits existing `tasks/` read-only for malformed frontmatter, filename/ID mismatches, duplicate IDs, and `strict` `done` tasks with missing/broken evidence while excluding `visibility: private` tasks.
+  - `metis brief`: displays public open task counts (`active`, `blocked`, `waiting`) without ever leaking private task titles or IDs.
+  - FTS5 search (`metis search` / `PreInvocation`): indexes `internal` tasks (including `id`, `project`, `owner`, `status`, `tags`, `title`, `body`) and excludes `visibility: private` tasks.
+  - Updated `metis/frontmatter.py` (double-quoted YAML escape handling), `metis/templates/vault_agents.md`, `docs/REFERENCE.md` (27 commands), `README.md`, and `README.tr.md`.
+
 ## [0.4.0] - 2026-12-08
 
 ### Added

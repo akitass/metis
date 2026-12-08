@@ -45,6 +45,7 @@ from metis.config import ConfigError, VaultConfig
 from metis.hooks import _probe_python_imports_metis
 from metis.lint import LintReport, run_lint
 from metis.privacy import PrivacyGuard
+from metis.tasks import TaskAuditSummary, audit_tasks_readonly
 
 _METIS_MODULE_RE = re.compile(r"\s+-m\s+metis(?:\s|$)")
 _EMPTY_METIS_MODULE_RE = re.compile(r"^\s*-m\s+metis(?:\s|$)")
@@ -191,6 +192,7 @@ class DoctorReport:
     hooks: dict[str, HookAdapterAudit]
     search_index: SearchIndexAudit
     memory_hygiene: MemoryHygieneAudit
+    tasks: TaskAuditSummary = field(default_factory=lambda: TaskAuditSummary(tasks_dir_exists=False))
     warnings: tuple[str, ...] = ()
     errors: tuple[str, ...] = ()
 
@@ -210,6 +212,7 @@ class DoctorReport:
             or any(hook.has_issues for hook in self.hooks.values())
             or self.search_index.has_issues
             or self.memory_hygiene.has_issues
+            or self.tasks.has_issues
         )
 
     @property
@@ -225,6 +228,7 @@ class DoctorReport:
         }
         payload["search_index"] = self.search_index.to_dict()
         payload["memory_hygiene"] = self.memory_hygiene.to_dict()
+        payload["tasks"] = self.tasks.to_dict()
         payload["warnings"] = list(self.warnings)
         payload["errors"] = list(self.errors)
         return payload
@@ -299,6 +303,7 @@ def _audit_config(config: VaultConfig) -> tuple[ConfigAudit, list[str]]:
             config.mind_dir,
             config.stream_dir,
             config.wiki_dir,
+            config.tasks_dir,
             config.inbox_dir,
             config.projects_dir,
             config.areas_dir,
@@ -1454,6 +1459,7 @@ def run_doctor(
     warnings.extend(hygiene_warnings)
 
     lint_report = run_lint(config)
+    tasks_audit = audit_tasks_readonly(config)
 
     errors: list[str] = []
     errors.extend(config_audit.issues)
@@ -1461,6 +1467,7 @@ def run_doctor(
         errors.extend(hook.issues)
     errors.extend(search_audit.issues)
     errors.extend(hygiene_audit.issues)
+    errors.extend(tasks_audit.issues)
     errors.extend(_collect_lint_errors(lint_report))
 
     return DoctorReport(
@@ -1469,6 +1476,7 @@ def run_doctor(
         hooks=hooks_audit,
         search_index=search_audit,
         memory_hygiene=hygiene_audit,
+        tasks=tasks_audit,
         warnings=tuple(dict.fromkeys(warnings)),
         errors=tuple(dict.fromkeys(errors)),
     )
@@ -1603,6 +1611,19 @@ def format_doctor_report(report: DoctorReport) -> str:
         )
     else:
         lines.append(f"   - wiki index: OK ({wi.wiki_page_count} pages indexed)")
+
+    # 6. Tasks
+    ta = report.tasks
+    tasks_status = "ISSUES FOUND" if ta.has_issues else "OK"
+    lines.append(f"6. Tasks [{tasks_status}]")
+    if not ta.tasks_dir_exists and not ta.has_issues:
+        lines.append("   - tasks directory: not created yet (on-demand)")
+    else:
+        lines.append(
+            f"   - public tasks: {ta.total_public_tasks} "
+            f"(malformed: {len(ta.malformed_files)}, duplicate ids: {len(ta.duplicate_ids)}, "
+            f"broken strict evidence: {len(ta.broken_strict_tasks)})"
+        )
 
     if report.warnings:
         lines.append("")

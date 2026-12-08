@@ -103,12 +103,13 @@ Need another client? All adapters live in thin, self-contained modules under `me
 | `metis setup --adapter <name>` | Wire hooks for `claude`, `codex`, `antigravity`, `hermes`, or `all` |
 | `metis search "<query>"` | Search public notes via the out-of-vault SQLite FTS5 index |
 | `metis proposals list \| approve <id>` | Review and approve agent-suggested updates to protected files |
-| `metis checkpoint` / `metis brief` | Record source-linked work checkpoints (`stream/checkpoints.jsonl`) and summarize recent work + handoffs |
+| `metis checkpoint` / `metis brief` | Record source-linked work checkpoints (`stream/checkpoints.jsonl`) and summarize recent work, handoffs, and open tasks |
+| `metis task create\|update\|list\|show` | Manage Markdown tasks under `tasks/` with revision optimistic locking and optional strict evidence checks |
 | `metis maintain` | Run index refresh + lossless compact + read-only health check |
 | `metis schedule --format hermes\|cron\|windows\|launchd` | Print a ready-to-copy maintenance schedule (never touches OS schedulers) |
 | `metis doctor --strict` | Read-only audit of config, hooks, privacy boundaries, and index health |
 
-For all 23 commands, `config.toml` options, safe `sha256` note editing, and architecture details, see [docs/REFERENCE.md](docs/REFERENCE.md).
+For all 27 commands, `config.toml` options, safe `sha256` note editing, and architecture details, see [docs/REFERENCE.md](docs/REFERENCE.md).
 
 ---
 

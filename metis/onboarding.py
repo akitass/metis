@@ -51,6 +51,7 @@ _ADOPT_SLOT_ORDER: tuple[str, ...] = (
     "private",
     "inbox",
     "wiki",
+    "tasks",
     "projects",
     "areas",
     "archive",
@@ -62,6 +63,7 @@ _ADOPT_ALIASES: dict[str, tuple[str, ...]] = {
     "private": ("private", "personal", "secret", "secrets", "confidential", "diary", "vault-private"),
     "inbox": ("inbox", "triage", "capture", "clippings", "clipper", "unsorted"),
     "wiki": ("wiki", "kb", "knowledge", "knowledge-base", "notes", "permanent", "reference", "references", "evergreen", "zettelkasten", "slipbox", "atlas"),
+    "tasks": ("tasks", "task", "todos", "todo", "actions"),
     "projects": ("projects", "project", "work"),
     "areas": ("areas", "area", "spaces", "topics"),
     "archive": ("archive", "archives", "archived", "old"),
@@ -93,6 +95,7 @@ class AdoptionDiscovery:
                 "mind": self.suggested_paths.mind,
                 "stream": self.suggested_paths.stream,
                 "wiki": self.suggested_paths.wiki,
+                "tasks": self.suggested_paths.tasks,
                 "inbox": self.suggested_paths.inbox,
                 "projects": self.suggested_paths.projects,
                 "areas": self.suggested_paths.areas,
@@ -201,6 +204,7 @@ def discover_vault_layout(vault_root: str | Path) -> AdoptionDiscovery:
         "mind": defaults.mind,
         "stream": defaults.stream,
         "wiki": defaults.wiki,
+        "tasks": defaults.tasks,
         "inbox": defaults.inbox,
         "projects": defaults.projects,
         "areas": defaults.areas,
@@ -247,7 +251,7 @@ def discover_vault_layout(vault_root: str | Path) -> AdoptionDiscovery:
             claimed_lower.add(best.lower())
 
     final_map: dict[str, str] = {}
-    for slot in ("mind", "stream", "wiki", "inbox", "projects", "areas", "archive", "private"):
+    for slot in ("mind", "stream", "wiki", "tasks", "inbox", "projects", "areas", "archive", "private"):
         if slot in discovered:
             final_map[slot] = discovered[slot]
         else:
@@ -444,6 +448,7 @@ def render_vault_agents_markdown(
         mind_dir=config.paths.mind,
         stream_dir=config.paths.stream,
         wiki_dir=config.paths.wiki,
+        tasks_dir=config.paths.tasks,
         inbox_dir=config.paths.inbox,
         projects_dir=config.paths.projects,
         areas_dir=config.paths.areas,
@@ -746,6 +751,7 @@ def initialize_vault(
             cfg.mind_dir,
             cfg.stream_dir,
             cfg.wiki_dir,
+            cfg.tasks_dir,
             cfg.inbox_dir,
             cfg.projects_dir,
             cfg.areas_dir,

@@ -21,7 +21,7 @@ _Vault mechanics below run quietly in the background; keep them out of replies u
 - Start from `SessionStart` context (`$mind_dir/$rules_file`, `$mind_dir/$handoff_file`, `$mind_dir/$state_file`, `$mind_dir/$memory_file`, `$mind_dir/$profile_file`) and per-turn `PreInvocation` / `UserPromptSubmit` context; if hooks are inactive, read `$mind_dir/` from disk and use `metis search` when needed.
 - Update `$mind_dir/$handoff_file` using one card per session (`## YYYY-MM-DD HH:MM · <label> · <session_id[:8]>`); edit only your own session card so parallel sessions never clobber each other, and mark key choices with `**Decision:**`.
 - Never save guesses as user facts; queue uncertain or protected updates in `$mind_dir/$proposals_file` for review with `metis proposals list|approve|reject`.
-- After substantial work, refresh `$mind_dir/$state_file`, record milestones via `metis checkpoint` (or append a brief trace to `$stream_dir/`), and update `$wiki_dir/` (`[[wikilinks]]` and `$wiki_index_file`) only for lasting knowledge.
+- After substantial work, refresh `$mind_dir/$state_file`, track actionable tasks under `$tasks_dir/` via `metis task create|update|list|show` (with `--expected-revision`; `completion_contract: strict` requires non-private `evidence_refs` referencing the task ID before marking `done`), record milestones via `metis checkpoint`, and update `$wiki_dir/` (`[[wikilinks]]` and `$wiki_index_file`) only for lasting knowledge.
 - Use hook context or the local clock for dates in `$stream_dir/`, `$mind_dir/$handoff_file`, and `$mind_dir/$decisions_file` (never guess); run `metis compact` to archive overflow and promote handoff decisions, and `metis doctor` for read-only health checks.
 
 ## 4. Safe Editing, Workspace & Privacy

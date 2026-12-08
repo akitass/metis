@@ -19,7 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PureWindowsPath
 from typing import Any
@@ -30,6 +30,7 @@ from metis.config import VaultConfig
 from metis.frontmatter import parse_frontmatter
 from metis.handoff import HandoffCard, parse_handoff_cards
 from metis.privacy import PrivacyGuard
+from metis.tasks import summarize_open_tasks
 
 DEFAULT_BRIEF_DAYS = 7
 DEFAULT_HARNESS_NAME = "manual"
@@ -163,6 +164,9 @@ class BriefReport:
     generated_at: str
     checkpoints: tuple[CheckpointRecord, ...] = ()
     handoff_cards: tuple[HandoffCard, ...] = ()
+    open_tasks: dict[str, int] = field(
+        default_factory=lambda: {"active": 0, "blocked": 0, "waiting": 0}
+    )
     private_refs_count: int = 0
     handoff_file_exists: bool = False
     checkpoints_file_exists: bool = False
@@ -175,6 +179,7 @@ class BriefReport:
             "generated_at": self.generated_at,
             "checkpoint_count": len(self.checkpoints),
             "handoff_count": len(self.handoff_cards),
+            "open_tasks": dict(self.open_tasks),
             "private_refs_count": self.private_refs_count,
             "handoff_file_exists": self.handoff_file_exists,
             "checkpoints_file_exists": self.checkpoints_file_exists,
@@ -637,6 +642,8 @@ def build_brief(
             body = parse_frontmatter(handoff_text).body
             handoff_cards = parse_handoff_cards(body)
 
+    open_tasks = summarize_open_tasks(config)
+
     return BriefReport(
         vault_root=str(config.vault_root.resolve()),
         vault_name=config.vault_name,
@@ -644,6 +651,7 @@ def build_brief(
         generated_at=now_dt.isoformat(),
         checkpoints=tuple(recent_checkpoints),
         handoff_cards=tuple(handoff_cards),
+        open_tasks=open_tasks,
         private_refs_count=total_private_refs,
         handoff_file_exists=handoff_exists,
         checkpoints_file_exists=checkpoints_exists,
@@ -672,9 +680,11 @@ def format_checkpoint_result(result: CheckpointWriteResult) -> str:
 
 def format_brief_human(report: BriefReport) -> str:
     """Render a concise, human-friendly 'where did we leave off?' summary."""
+    ot = report.open_tasks
     lines = [
         f"Metis Brief — {report.vault_name} (last {report.days} day(s))",
         f"Checkpoints: {len(report.checkpoints)} | Active handoff cards: {len(report.handoff_cards)}",
+        f"Open tasks: {ot.get('active', 0)} active, {ot.get('blocked', 0)} blocked, {ot.get('waiting', 0)} waiting",
     ]
     if report.private_refs_count:
         lines.append(f"Private references hidden: {report.private_refs_count}")

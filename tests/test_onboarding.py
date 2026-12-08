@@ -409,6 +409,7 @@ class TestOnboarding(unittest.TestCase):
             "04-archive",
             "stream",
             "wiki",
+            "tasks",
             "private",
         )
         with tempfile.TemporaryDirectory() as tmp:
@@ -541,7 +542,7 @@ class TestOnboarding(unittest.TestCase):
                     dry_run=True,
                 )
                 self.assertTrue(res_dry.scaffold)
-                self.assertEqual(len(res_dry.created_dirs), 8)
+                self.assertEqual(len(res_dry.created_dirs), 9)
                 self.assertFalse(dry_vault.exists())
 
 

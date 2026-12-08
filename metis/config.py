@@ -52,6 +52,7 @@ class VaultPaths:
     mind: str = "mind"
     stream: str = "stream"
     wiki: str = "wiki"
+    tasks: str = "tasks"
     inbox: str = "01-inbox"
     projects: str = "02-projects"
     areas: str = "03-areas"
@@ -158,6 +159,10 @@ class VaultConfig:
     @property
     def wiki_dir(self) -> Path:
         return self.resolve_vault_path(self.paths.wiki)
+
+    @property
+    def tasks_dir(self) -> Path:
+        return self.resolve_vault_path(self.paths.tasks)
 
     @property
     def inbox_dir(self) -> Path:
@@ -580,6 +585,7 @@ def load_config(
         mind=_get_str(paths_tbl, "mind", defaults_paths.mind, section="paths"),
         stream=_get_str(paths_tbl, "stream", defaults_paths.stream, section="paths"),
         wiki=_get_str(paths_tbl, "wiki", defaults_paths.wiki, section="paths"),
+        tasks=_get_str(paths_tbl, "tasks", defaults_paths.tasks, section="paths"),
         inbox=_get_str(paths_tbl, "inbox", defaults_paths.inbox, section="paths"),
         projects=_get_str(paths_tbl, "projects", defaults_paths.projects, section="paths"),
         areas=_get_str(paths_tbl, "areas", defaults_paths.areas, section="paths"),
@@ -732,6 +738,7 @@ def _validate_all_paths(config: VaultConfig) -> None:
         config.mind_dir,
         config.stream_dir,
         config.wiki_dir,
+        config.tasks_dir,
         config.inbox_dir,
         config.projects_dir,
         config.areas_dir,
@@ -809,6 +816,7 @@ def render_default_config_toml(
             f"mind = {_toml_quote(p.mind)}",
             f"stream = {_toml_quote(p.stream)}",
             f"wiki = {_toml_quote(p.wiki)}",
+            f"tasks = {_toml_quote(p.tasks)}",
             f"inbox = {_toml_quote(p.inbox)}",
             f"projects = {_toml_quote(p.projects)}",
             f"areas = {_toml_quote(p.areas)}",

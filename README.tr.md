@@ -103,12 +103,13 @@ Başka bir istemci mi eklemek istiyorsun? Tüm adaptörler `metis/adapters/` alt
 | `metis setup --adapter <ad>` | `claude`, `codex`, `antigravity`, `hermes` veya `all` hook'larını kurar |
 | `metis search "<sorgu>"` | Kasa dışındaki SQLite FTS5 indeksinde herkese açık notları arar |
 | `metis proposals list \| approve <id>` | Ajanların korunan dosyalar için önerdiği değişiklikleri inceler ve onaylar |
-| `metis checkpoint` / `metis brief` | Kaynak bağlantılı iş checkpoint'leri kaydeder (`stream/checkpoints.jsonl`) ve "nerede kaldık?" özeti verir |
+| `metis checkpoint` / `metis brief` | Kaynak bağlantılı iş checkpoint'leri kaydeder (`stream/checkpoints.jsonl`) ve son işler, handoff ile açık görev özetini verir |
+| `metis task create\|update\|list\|show` | `tasks/` altında revizyon kilidi ve opsiyonel sıkı kanıt doğrulamalı Markdown görevleri yönetir |
 | `metis maintain` | İndeks tazeleme + kayıpsız compact + salt-okunur sağlık kontrolü çalıştırır |
 | `metis schedule --format hermes\|cron\|windows\|launchd` | Kopyala-yapıştır bakım şablonu üretir (işletim sistemi zamanlayıcısına dokunmaz) |
 | `metis doctor --strict` | Config, hook'lar, gizlilik sınırları ve indeks sağlığını salt-okunur denetler |
 
-Tüm 23 komut, `config.toml` ayarları, `sha256` güvenli not düzenleme ve mimari ayrıntılar için [docs/REFERENCE.md](docs/REFERENCE.md) dosyasına bakabilirsin.
+Tüm 27 komut, `config.toml` ayarları, `sha256` güvenli not düzenleme ve mimari ayrıntılar için [docs/REFERENCE.md](docs/REFERENCE.md) dosyasına bakabilirsin.
 
 ---
 

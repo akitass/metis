@@ -16,6 +16,7 @@ from metis.adapters import (
 from metis.checkpoints import (
     DEFAULT_BRIEF_DAYS,
     DEFAULT_HARNESS_NAME,
+    _resolve_and_guard_external_input_path,
     build_brief,
     format_brief_human,
     format_checkpoint_result,
@@ -63,6 +64,18 @@ from metis.schedule import (
     generate_schedule_template,
 )
 from metis.search import format_search_response, index_vault, retrieve
+from metis.tasks import (
+    VALID_COMPLETION_CONTRACTS,
+    VALID_TASK_STATUSES,
+    VALID_TASK_VISIBILITIES,
+    _UNSET as _TASK_UNSET,
+    create_task,
+    format_task_human,
+    format_tasks_list_human,
+    get_task,
+    list_tasks,
+    update_task,
+)
 from metis.writer import create_note, edit_note, read_note
 
 
@@ -89,6 +102,7 @@ def _cmd_config(args: argparse.Namespace) -> int:
             "mind": str(cfg.mind_dir),
             "stream": str(cfg.stream_dir),
             "wiki": str(cfg.wiki_dir),
+            "tasks": str(cfg.tasks_dir),
             "inbox": str(cfg.inbox_dir),
             "projects": str(cfg.projects_dir),
             "areas": str(cfg.areas_dir),
@@ -660,6 +674,214 @@ def _cmd_brief(args: argparse.Namespace) -> int:
         _print_json_safe(report.to_dict())
     else:
         _print_text_safe(format_brief_human(report))
+    return 0
+
+
+def _load_task_json_payload(cfg, *, file_arg: str | None, use_stdin: bool) -> dict[str, object]:
+    if file_arg and use_stdin:
+        raise ValueError("Specify either --file or --stdin, not both.")
+    if use_stdin:
+        raw_text = _read_note_stdin().lstrip("\ufeff").strip()
+        if not raw_text:
+            raise ValueError("Task JSON input from stdin is empty.")
+        try:
+            parsed = json.loads(raw_text)
+        except (json.JSONDecodeError, ValueError) as exc:
+            raise ValueError(f"Invalid JSON in task stdin payload: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError("Task stdin JSON payload must be a JSON object.")
+        return parsed
+    if file_arg:
+        abs_path = _resolve_and_guard_external_input_path(
+            cfg, file_arg, label="Task JSON input file"
+        )
+        try:
+            raw_text = abs_path.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ValueError(f"Could not read task JSON file {file_arg!r}: {exc}") from exc
+        try:
+            parsed = json.loads(raw_text)
+        except (json.JSONDecodeError, ValueError) as exc:
+            raise ValueError(f"Invalid JSON in task file {file_arg!r}: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError(f"Task JSON file {file_arg!r} must contain a JSON object.")
+        return parsed
+    return {}
+
+
+def _read_task_body_file(cfg, file_arg: str) -> str:
+    abs_path = _resolve_and_guard_external_input_path(cfg, file_arg, label="Task body file")
+    try:
+        return abs_path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError(f"Could not read task body file {file_arg!r}: {exc}") from exc
+
+
+def _cmd_task_create(args: argparse.Namespace) -> int:
+    if args.human and args.json:
+        raise ValueError("Specify either --human or --json, not both.")
+    if args.body is not None and args.body_file is not None:
+        raise ValueError("Specify either --body or --body-file, not both.")
+
+    vault_root = _resolve_vault_arg(getattr(args, "vault", None))
+    cfg = load_config(vault_root, require_file=getattr(args, "strict", False))
+    payload = _load_task_json_payload(cfg, file_arg=args.file, use_stdin=bool(args.stdin))
+
+    task_id = args.id if args.id is not None else payload.get("id")
+    title = args.title if args.title is not None else payload.get("title")
+    status = args.status if args.status is not None else payload.get("status", "inbox")
+    visibility = args.visibility if args.visibility is not None else payload.get("visibility", "internal")
+    owner = args.owner if args.owner is not None else payload.get("owner", "")
+    project = args.project if args.project is not None else payload.get("project", "")
+    due = args.due if args.due is not None else payload.get("due", "")
+    contract = args.contract if args.contract is not None else payload.get("completion_contract", "standard")
+    criterion = args.criterion if args.criterion is not None else payload.get("completion_criterion", "")
+
+    tags = args.tags if args.tags is not None else payload.get("tags", ())
+    evidence_refs = args.evidence_refs if args.evidence_refs is not None else payload.get("evidence_refs", ())
+
+    if args.body is not None:
+        body = args.body
+    elif args.body_file is not None:
+        body = _read_task_body_file(cfg, args.body_file)
+    else:
+        body = payload.get("body", "")
+
+    task = create_task(
+        cfg,
+        task_id=task_id,  # type: ignore[arg-type]
+        title=title,  # type: ignore[arg-type]
+        status=status,  # type: ignore[arg-type]
+        visibility=visibility,  # type: ignore[arg-type]
+        owner=owner,  # type: ignore[arg-type]
+        project=project,  # type: ignore[arg-type]
+        due=due,  # type: ignore[arg-type]
+        tags=tags,  # type: ignore[arg-type]
+        completion_contract=contract,  # type: ignore[arg-type]
+        completion_criterion=criterion,  # type: ignore[arg-type]
+        evidence_refs=evidence_refs,  # type: ignore[arg-type]
+        body=body,  # type: ignore[arg-type]
+    )
+    if getattr(args, "json", False):
+        _print_json_safe(task.to_dict())
+    else:
+        _print_text_safe(format_task_human(task))
+    return 0
+
+
+def _cmd_task_update(args: argparse.Namespace) -> int:
+    if args.human and args.json:
+        raise ValueError("Specify either --human or --json, not both.")
+    if args.body is not None and args.body_file is not None:
+        raise ValueError("Specify either --body or --body-file, not both.")
+    if args.tags is not None and args.clear_tags:
+        raise ValueError("Cannot combine --tag with --clear-tags.")
+    if args.evidence_refs is not None and args.clear_evidence_refs:
+        raise ValueError("Cannot combine --evidence-ref with --clear-evidence-refs.")
+
+    vault_root = _resolve_vault_arg(getattr(args, "vault", None))
+    cfg = load_config(vault_root, require_file=getattr(args, "strict", False))
+    payload = _load_task_json_payload(cfg, file_arg=args.file, use_stdin=bool(args.stdin))
+
+    task_id = args.id if args.id is not None else payload.get("id")
+    expected_rev = (
+        args.expected_revision
+        if args.expected_revision is not None
+        else payload.get("expected_revision")
+    )
+    if expected_rev is None:
+        raise ValueError("Missing required --expected-revision (or 'expected_revision' in JSON payload).")
+
+    def _pick(cli_val: object, key: str) -> object:
+        if cli_val is not None:
+            return cli_val
+        if key in payload:
+            return payload[key]
+        return _TASK_UNSET
+
+    tags_val: object
+    if args.clear_tags:
+        tags_val = ()
+    elif args.tags is not None:
+        tags_val = args.tags
+    elif "tags" in payload:
+        tags_val = payload["tags"]
+    else:
+        tags_val = _TASK_UNSET
+
+    evidence_val: object
+    if args.clear_evidence_refs:
+        evidence_val = ()
+    elif args.evidence_refs is not None:
+        evidence_val = args.evidence_refs
+    elif "evidence_refs" in payload:
+        evidence_val = payload["evidence_refs"]
+    else:
+        evidence_val = _TASK_UNSET
+
+    body_val: object
+    if args.body is not None:
+        body_val = args.body
+    elif args.body_file is not None:
+        body_val = _read_task_body_file(cfg, args.body_file)
+    elif "body" in payload:
+        body_val = payload["body"]
+    else:
+        body_val = _TASK_UNSET
+
+    task = update_task(
+        cfg,
+        task_id=task_id,  # type: ignore[arg-type]
+        expected_revision=expected_rev,  # type: ignore[arg-type]
+        title=_pick(args.title, "title"),
+        status=_pick(args.status, "status"),
+        visibility=_pick(args.visibility, "visibility"),
+        owner=_pick(args.owner, "owner"),
+        project=_pick(args.project, "project"),
+        due=_pick(args.due, "due"),
+        tags=tags_val,
+        completion_contract=_pick(args.contract, "completion_contract"),
+        completion_criterion=_pick(args.criterion, "completion_criterion"),
+        evidence_refs=evidence_val,
+        body=body_val,
+        include_private=bool(args.include_private),
+    )
+    if getattr(args, "json", False):
+        _print_json_safe(task.to_dict())
+    else:
+        _print_text_safe(format_task_human(task))
+    return 0
+
+
+def _cmd_task_list(args: argparse.Namespace) -> int:
+    if args.human and args.json:
+        raise ValueError("Specify either --human or --json, not both.")
+    vault_root = _resolve_vault_arg(getattr(args, "vault", None))
+    cfg = load_config(vault_root, require_file=getattr(args, "strict", False))
+    tasks = list_tasks(
+        cfg,
+        status=args.status,
+        project=args.project,
+        owner=args.owner,
+        include_private=bool(args.include_private),
+    )
+    if getattr(args, "json", False):
+        _print_json_safe([t.to_dict() for t in tasks])
+    else:
+        _print_text_safe(format_tasks_list_human(tasks))
+    return 0
+
+
+def _cmd_task_show(args: argparse.Namespace) -> int:
+    if args.human and args.json:
+        raise ValueError("Specify either --human or --json, not both.")
+    vault_root = _resolve_vault_arg(getattr(args, "vault", None))
+    cfg = load_config(vault_root, require_file=getattr(args, "strict", False))
+    task = get_task(cfg, args.id, include_private=bool(args.include_private))
+    if getattr(args, "json", False):
+        _print_json_safe(task.to_dict())
+    else:
+        _print_text_safe(format_task_human(task))
     return 0
 
 
@@ -1385,6 +1607,142 @@ def build_parser() -> argparse.ArgumentParser:
     )
     brief_parser.add_argument("--json", action="store_true", default=False, help="Output structured JSON.")
     brief_parser.set_defaults(func=_cmd_brief)
+
+    task_parser = subparsers.add_parser(
+        "task",
+        help="Create, update (revision-locked), list, and inspect Markdown tasks under tasks/.",
+    )
+    task_parser.add_argument("--vault", default=None, help="Path to vault root.")
+    task_parser.add_argument("--strict", action="store_true", default=False, help="Require config.toml.")
+    task_parser.add_argument("--json", action="store_true", default=False, help="Output JSON.")
+    task_parser.add_argument("--human", action="store_true", default=False, help="Output readable text.")
+    task_sub = task_parser.add_subparsers(dest="task_command", required=True)
+
+    task_create = task_sub.add_parser(
+        "create",
+        help="Create a new Markdown task under tasks/<id>.md (creates tasks/ on demand).",
+    )
+    task_create.add_argument("--id", default=None, help="Unique task identifier (e.g. T-1).")
+    task_create.add_argument("--title", default=None, help="Concise single-line task title.")
+    task_create.add_argument("--status", choices=VALID_TASK_STATUSES, default=None, help="Initial status (default: inbox).")
+    task_create.add_argument("--owner", default=None, help="Task owner.")
+    task_create.add_argument("--project", default=None, help="Associated project name.")
+    task_create.add_argument("--due", default=None, help="Optional due date string.")
+    task_create.add_argument("--tag", dest="tags", action="append", default=None, help="Task tag (repeatable).")
+    task_create.add_argument(
+        "--visibility",
+        choices=VALID_TASK_VISIBILITIES,
+        default=None,
+        help="Visibility: internal (default) or private.",
+    )
+    task_create.add_argument("--body", default=None, help="Inline UTF-8 Markdown task body.")
+    task_create.add_argument("--body-file", dest="body_file", default=None, help="Read UTF-8 task body from a file.")
+    task_create.add_argument(
+        "--contract",
+        choices=VALID_COMPLETION_CONTRACTS,
+        default=None,
+        help="Completion contract: standard (default) or strict.",
+    )
+    task_create.add_argument("--criterion", default=None, help="Completion criterion description.")
+    task_create.add_argument(
+        "--evidence-ref",
+        dest="evidence_refs",
+        action="append",
+        default=None,
+        help="Vault-relative evidence file path (repeatable; required for strict done).",
+    )
+    task_create.add_argument("--file", default=None, help="Read task creation payload from a JSON file.")
+    task_create.add_argument("--stdin", action="store_true", default=False, help="Read UTF-8 task JSON payload from stdin.")
+    task_create.add_argument("--vault", default=argparse.SUPPRESS)
+    task_create.add_argument("--strict", action="store_true", default=argparse.SUPPRESS)
+    task_create.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    task_create.add_argument("--human", action="store_true", default=argparse.SUPPRESS)
+    task_create.set_defaults(func=_cmd_task_create)
+
+    task_update = task_sub.add_parser(
+        "update",
+        help="Update an existing task with --expected-revision optimistic locking.",
+    )
+    task_update.add_argument("--id", default=None, help="Task identifier to update.")
+    task_update.add_argument(
+        "--expected-revision",
+        dest="expected_revision",
+        type=int,
+        default=None,
+        help="Expected current integer revision (required for optimistic locking).",
+    )
+    task_update.add_argument("--title", default=None, help="Updated task title.")
+    task_update.add_argument("--status", choices=VALID_TASK_STATUSES, default=None, help="Updated task status.")
+    task_update.add_argument("--owner", default=None, help="Updated owner.")
+    task_update.add_argument("--project", default=None, help="Updated project.")
+    task_update.add_argument("--due", default=None, help="Updated due date.")
+    task_update.add_argument("--tag", dest="tags", action="append", default=None, help="Replace tags (repeatable).")
+    task_update.add_argument("--clear-tags", dest="clear_tags", action="store_true", default=False, help="Clear all tags.")
+    task_update.add_argument("--visibility", choices=VALID_TASK_VISIBILITIES, default=None, help="Updated visibility.")
+    task_update.add_argument("--body", default=None, help="Replacement UTF-8 Markdown body.")
+    task_update.add_argument("--body-file", dest="body_file", default=None, help="Read replacement UTF-8 body from file.")
+    task_update.add_argument("--contract", choices=VALID_COMPLETION_CONTRACTS, default=None, help="Updated completion contract.")
+    task_update.add_argument("--criterion", default=None, help="Updated completion criterion.")
+    task_update.add_argument(
+        "--evidence-ref",
+        dest="evidence_refs",
+        action="append",
+        default=None,
+        help="Replace evidence references (repeatable).",
+    )
+    task_update.add_argument(
+        "--clear-evidence-refs",
+        dest="clear_evidence_refs",
+        action="store_true",
+        default=False,
+        help="Clear all evidence references.",
+    )
+    task_update.add_argument(
+        "--include-private",
+        dest="include_private",
+        action="store_true",
+        default=False,
+        help="Allow updating a visibility: private task.",
+    )
+    task_update.add_argument("--file", default=None, help="Read patch fields from a JSON file.")
+    task_update.add_argument("--stdin", action="store_true", default=False, help="Read UTF-8 patch JSON payload from stdin.")
+    task_update.add_argument("--vault", default=argparse.SUPPRESS)
+    task_update.add_argument("--strict", action="store_true", default=argparse.SUPPRESS)
+    task_update.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    task_update.add_argument("--human", action="store_true", default=argparse.SUPPRESS)
+    task_update.set_defaults(func=_cmd_task_update)
+
+    task_list = task_sub.add_parser("list", help="List tasks with optional status/project/owner filters.")
+    task_list.add_argument("--status", choices=VALID_TASK_STATUSES, default=None, help="Filter by status.")
+    task_list.add_argument("--project", default=None, help="Filter by project.")
+    task_list.add_argument("--owner", default=None, help="Filter by owner.")
+    task_list.add_argument(
+        "--include-private",
+        dest="include_private",
+        action="store_true",
+        default=False,
+        help="Include visibility: private tasks (hidden by default).",
+    )
+    task_list.add_argument("--vault", default=argparse.SUPPRESS)
+    task_list.add_argument("--strict", action="store_true", default=argparse.SUPPRESS)
+    task_list.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    task_list.add_argument("--human", action="store_true", default=argparse.SUPPRESS)
+    task_list.set_defaults(func=_cmd_task_list)
+
+    task_show = task_sub.add_parser("show", help="Show full details for a single task by ID.")
+    task_show.add_argument("id", help="Task identifier to inspect.")
+    task_show.add_argument(
+        "--include-private",
+        dest="include_private",
+        action="store_true",
+        default=False,
+        help="Allow showing a visibility: private task.",
+    )
+    task_show.add_argument("--vault", default=argparse.SUPPRESS)
+    task_show.add_argument("--strict", action="store_true", default=argparse.SUPPRESS)
+    task_show.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    task_show.add_argument("--human", action="store_true", default=argparse.SUPPRESS)
+    task_show.set_defaults(func=_cmd_task_show)
 
     return parser
 

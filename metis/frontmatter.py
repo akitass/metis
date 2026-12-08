@@ -8,6 +8,7 @@ privacy enforcement.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from typing import Any
 
@@ -26,11 +27,22 @@ def _strip_inline_comment(value: str) -> str:
     """Strip an unquoted `# ...` comment from a scalar value."""
     in_single = False
     in_double = False
+    escaped = False
     for idx, ch in enumerate(value):
+        if in_double:
+            if escaped:
+                escaped = False
+                continue
+            if ch == "\\":
+                escaped = True
+                continue
+            if ch == '"':
+                in_double = False
+            continue
         if ch == "'" and not in_double:
             in_single = not in_single
         elif ch == '"' and not in_single:
-            in_double = not in_double
+            in_double = True
         elif ch == "#" and not in_single and not in_double:
             if idx == 0 or value[idx - 1].isspace():
                 return value[:idx].rstrip()
@@ -43,11 +55,17 @@ def _parse_scalar(raw: str) -> Any:
     if not cleaned:
         return ""
 
-    if len(cleaned) >= 2 and (
-        (cleaned[0] == '"' and cleaned[-1] == '"')
-        or (cleaned[0] == "'" and cleaned[-1] == "'")
-    ):
+    if len(cleaned) >= 2 and cleaned[0] == '"' and cleaned[-1] == '"':
+        try:
+            decoded = json.loads(cleaned)
+            if isinstance(decoded, str):
+                return decoded
+        except (json.JSONDecodeError, ValueError):
+            pass
         return cleaned[1:-1]
+
+    if len(cleaned) >= 2 and cleaned[0] == "'" and cleaned[-1] == "'":
+        return cleaned[1:-1].replace("''", "'")
 
     lowered = cleaned.lower()
     if lowered == "true":
@@ -69,12 +87,22 @@ def _parse_inline_list(raw: str) -> list[Any]:
     current: list[str] = []
     in_single = False
     in_double = False
+    escaped = False
     for ch in inner:
+        if in_double:
+            current.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+            continue
         if ch == "'" and not in_double:
             in_single = not in_single
             current.append(ch)
         elif ch == '"' and not in_single:
-            in_double = not in_double
+            in_double = True
             current.append(ch)
         elif ch == "," and not in_single and not in_double:
             items.append("".join(current))
