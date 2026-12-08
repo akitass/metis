@@ -243,7 +243,8 @@ def _derive_learning_id(
         return base
     occ = 2
     while True:
-        alt = f"lrn-{hashlib.sha256(f'{seed}\n#{occ}'.encode('utf-8')).hexdigest()[:8]}"
+        occ_seed = f"{seed}\n#{occ}"
+        alt = f"lrn-{hashlib.sha256(occ_seed.encode('utf-8')).hexdigest()[:8]}"
         if alt not in existing_ids:
             return alt
         occ += 1

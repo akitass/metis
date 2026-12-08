@@ -359,6 +359,21 @@ class TestTaskEngine(unittest.TestCase):
                     get_task(cfg, "T-PRIV-1")
                 with self.assertRaises(FileNotFoundError):
                     get_task(cfg, "t-priv-1")
+                # Regression test for macOS case-insensitive APFS where `Path.resolve()` keeps
+                # the requested filename casing (`t-priv-1.md`) instead of normalizing to `T-PRIV-1.md`.
+                orig_resolve = Path.resolve
+
+                def _macos_like_resolve(p: Path, strict: bool = False) -> Path:
+                    resolved = orig_resolve(p, strict=strict)
+                    if p.name == "t-priv-1.md":
+                        return resolved.with_name(p.name)
+                    return resolved
+
+                with mock.patch.object(Path, "resolve", _macos_like_resolve):
+                    with self.assertRaises(FileNotFoundError):
+                        get_task(cfg, "t-priv-1")
+                    with self.assertRaises(FileNotFoundError):
+                        update_task(cfg, task_id="t-priv-1", expected_revision=1, status="done")
                 with self.assertRaises(ValueError) as priv_upd_ctx:
                     update_task(cfg, task_id="T-PRIV-1", expected_revision=999, status="done")
                 self.assertNotIn("current revision", str(priv_upd_ctx.exception).lower())

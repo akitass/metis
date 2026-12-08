@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -681,6 +682,20 @@ def create_task(
     return _verify_task_readback(target, rel_path, task)
 
 
+def _has_exact_case_filename(target: Path) -> bool:
+    """Verify `target.name` exists with exact on-disk casing in its parent directory.
+
+    On macOS case-insensitive APFS, `Path.resolve()` (`realpath()`) keeps the
+    caller's requested casing rather than normalizing to the directory entry, so
+    checking `os.listdir(target.parent)` enforces exact-case matching across
+    Linux, Windows NTFS, and macOS APFS before reading any file content.
+    """
+    try:
+        return target.name in os.listdir(target.parent)
+    except OSError:
+        return False
+
+
 def _read_existing_task_file(config: VaultConfig, task_id: str) -> tuple[Task, Path, str]:
     clean_id = validate_task_id(task_id)
     target = _resolve_task_file_path(config, clean_id)
@@ -697,7 +712,7 @@ def _read_existing_task_file(config: VaultConfig, task_id: str) -> tuple[Task, P
         raise TaskValidationError(f"Task path is not a regular file: {rel_path}")
     # Enforce exact ID case matching across case-insensitive filesystems (Windows/macOS)
     # before inspecting content so wrong-case probes never leak private task existence.
-    if target.resolve().stem != clean_id:
+    if not _has_exact_case_filename(target) or target.resolve().stem != clean_id:
         raise FileNotFoundError(f"Task not found: {clean_id}")
 
     raw_bytes = target.read_bytes()
@@ -709,6 +724,8 @@ def _read_existing_task_file(config: VaultConfig, task_id: str) -> tuple[Task, P
 
     task = parse_task_markdown(raw_text, path=rel_path, sha256=current_sha)
     if task.id != clean_id:
+        if task.visibility == "private":
+            raise FileNotFoundError(f"Task not found: {clean_id}")
         raise TaskValidationError(
             f"Task file '{rel_path}' declares id '{task.id}', expected '{clean_id}'."
         )

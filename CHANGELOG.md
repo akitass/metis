@@ -2,6 +2,12 @@
 
 All notable changes to Metis are documented in this file.
 
+## [0.6.1] - 2026-12-08
+
+### Fixed
+- **Python 3.11 syntax compatibility (`metis/learn.py`):** Removed a PEP 701 (Python 3.12+) nested f-string with a backslash inside `_derive_learning_id` so Metis imports and runs cleanly on Python 3.11 across Linux, macOS, and Windows.
+- **macOS APFS case-insensitive exact-ID privacy check (`metis/tasks.py`):** Added `_has_exact_case_filename` (`os.listdir` exact-case check) before reading task files so wrong-case probes (e.g. `t-priv-1` against `T-PRIV-1.md`) raise `FileNotFoundError` without reading file contents or leaking private task IDs on macOS APFS where `Path.resolve()` (`realpath()`) preserves the caller's casing. Added a cross-platform regression test in `tests/test_tasks.py`.
+
 ## [0.6.0] - 2026-12-08
 
 ### Added
