@@ -42,7 +42,7 @@ from metis.adapters.claude import (
     merge_claude_settings_config,
 )
 from metis.config import VaultConfig, find_vault_root
-from metis.frontmatter import parse_frontmatter
+from metis.frontmatter import is_rejected_frontmatter, parse_frontmatter
 from metis.handoff import (
     detect_active_project,
     extract_rule_scopes,
@@ -111,7 +111,10 @@ def _read_mind_body(guard: PrivacyGuard, path: Path) -> str:
     text = guard.read_public_text(path)
     if text is None:
         return ""
-    return parse_frontmatter(text).body.strip()
+    fm = parse_frontmatter(text)
+    if is_rejected_frontmatter(fm.data):
+        return ""
+    return fm.body.strip()
 
 
 def build_session_context(
@@ -148,7 +151,7 @@ def build_session_context(
         header_lines.append(f"- Active project: {active_project.strip()}")
     header_lines.extend(
         [
-            f"- Note language: {config.language}",
+            f"- Note language: {config.effective_note_language}",
             f"- Pending queue: {inbox_count} inbox note(s), {proposals_count} proposal(s) awaiting approval",
         ]
     )

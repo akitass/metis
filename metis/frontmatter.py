@@ -208,3 +208,27 @@ def parse_frontmatter(text: str) -> FrontmatterResult:
         has_frontmatter=True,
         closed=True,
     )
+
+
+def is_rejected_frontmatter(data: dict[str, Any]) -> bool:
+    """Return True if frontmatter marks a note as rejected (`validity: rejected` or legacy `status: rejected`)."""
+    if not isinstance(data, dict):
+        return False
+    for key in ("validity", "status"):
+        val = data.get(key)
+        if isinstance(val, str) and val.strip().lower() == "rejected":
+            return True
+        if isinstance(val, list) and any(
+            isinstance(item, str) and item.strip().lower() == "rejected"
+            for item in val
+        ):
+            return True
+    return False
+
+
+def is_rejected_text(text: str) -> bool:
+    """Return True if Markdown text declares `validity: rejected` or legacy `status: rejected`."""
+    fm = parse_frontmatter(text)
+    if not fm.has_frontmatter:
+        return False
+    return is_rejected_frontmatter(fm.data)

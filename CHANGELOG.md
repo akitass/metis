@@ -2,6 +2,27 @@
 
 All notable changes to Metis are documented in this file.
 
+## [0.6.0] - 2026-12-08
+
+### Added
+- **Rejected Proposals Memory & `validity: rejected` Guard (`metis/proposals.py`, `metis/distill.py`, `metis/frontmatter.py`, `metis/hooks.py`, `metis/search.py`):**
+  - Added `metis proposals add` and extended `metis distill propose` with optional `--quote "..."` for verbatim user statements (fail-closed rejection if secrets or credentials are detected).
+  - `metis proposals reject <id> --reason "..."` now moves rejected entries into a persistent `## Rejected` section in `mind/proposals.md` with `rejected_at` and `rejected_reason`, instead of deleting them.
+  - Added normalized `(target, summary)` duplicate/re-generation guard (`RejectedProposalError`, exit code `2`) so previously rejected proposals cannot drift back into the queue; `render_distill_prompt` also surfaces previously rejected items.
+  - Excluded notes declaring `validity: rejected` (or legacy `status: rejected`) in YAML frontmatter from `SessionStart`, `PreInvocation`, and default `metis search` (opt-in `--include-rejected` for inspection; live disk defense-in-depth even when `--no-sync` is passed).
+- **Strictly Read-Only Memory Accuracy Audit (`metis verify`, `metis/verify.py`):**
+  - Added `metis verify` (`--human` / `--json`, `--stale-days`) with zero disk or database mutation.
+  - Detects broken `[[wikilink]]`, Markdown links, vault file paths, and task `evidence_refs` across `mind/` files (`rules.md`, `handoff.md`, `state.md`, `decisions.md`, `memory.md`, `profile.md`) and public `tasks/`.
+  - Flags `done`/`cancelled` public tasks still referenced as active in `mind/state.md` or `mind/handoff.md` (with whole-word boundary matching and exemption for checked/completed markers).
+  - Reports stale `mind/handoff.md` and `mind/state.md` records exceeding configurable `[verify].stale_days` in `config.toml` (default `14` days).
+  - Strictly enforces `PrivacyGuard` so `private/`, `privacy.exclude_paths`, and `visibility: private` notes/tasks never leak.
+- **Cross-Language Search, Learning Candidates Ledger, Person Aliases & Migration Guide:**
+  - **Cross-language search (`metis search QUERY --also ALT_QUERY`):** Repeatable `--also` runs alternative/cross-language terms under the same privacy and validity boundaries and returns deduplicated merged results (FTS5 and `index` modes), with optional `note_language` support in `config.toml`.
+  - **Learning candidates ledger (`metis learn add|list|dismiss`, `metis/learn.py`):** On-demand `stream/learnings.jsonl` staging area for tentative learnings not yet ready for `wiki/`, with secret/private redaction, scope filtering, idempotent dismissal, and Windows UTF-8 stdin safety.
+  - **Person notes (`kind: person` + `aliases`):** Indexes all `aliases` (inline and block YAML lists) of public `kind: person` notes into FTS5 (`SCHEMA_VERSION = "2"`) for automatic matching in `metis search` and `PreInvocation` while strictly excluding `visibility: private`.
+  - **Chat memory migration guide ([docs/MIGRATION.md](docs/MIGRATION.md)):** Short copy-paste guide for migrating existing ChatGPT, Claude, or Gemini memory into a Metis vault via Q&A rounds.
+  - Updated `metis/templates/vault_agents.md`, `docs/REFERENCE.md` (32 commands), `README.md`, and `README.tr.md`.
+
 ## [0.5.0] - 2026-12-08
 
 ### Added

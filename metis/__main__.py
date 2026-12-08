@@ -41,6 +41,13 @@ from metis.hooks import (
     install_hooks,
     setup_vault_hooks,
 )
+from metis.learn import (
+    add_learning,
+    dismiss_learning,
+    format_learning_action,
+    format_learnings_list,
+    list_learnings,
+)
 from metis.lint import format_lint_report, run_lint
 from metis.maintain import format_maintain_report, run_maintain
 from metis.onboarding import (
@@ -76,6 +83,7 @@ from metis.tasks import (
     list_tasks,
     update_task,
 )
+from metis.verify import format_verify_report, run_verify
 from metis.writer import create_note, edit_note, read_note
 
 
@@ -97,6 +105,7 @@ def _cmd_config(args: argparse.Namespace) -> int:
         "config_exists": cfg.config_path.is_file(),
         "vault_name": cfg.vault_name,
         "language": cfg.language,
+        "note_language": cfg.effective_note_language,
         "assistant_name": cfg.assistant_name,
         "paths": {
             "mind": str(cfg.mind_dir),
@@ -110,6 +119,7 @@ def _cmd_config(args: argparse.Namespace) -> int:
             "private": str(cfg.private_dir),
         },
         "protected_files": list(cfg.protected_files),
+        "verify": {"stale_days": cfg.verify.stale_days},
         "runtime_state_dir": str(cfg.runtime_state_dir),
         "search_db_path": str(cfg.search_db_path),
     }
@@ -165,6 +175,19 @@ def _cmd_index(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_verify(args: argparse.Namespace) -> int:
+    if args.human and args.json:
+        raise ValueError("Specify either --human or --json, not both.")
+    vault_root = _resolve_vault_arg(args.vault)
+    cfg = load_config(vault_root, require_file=args.strict)
+    report = run_verify(cfg, stale_days=args.stale_days)
+    if args.json:
+        _print_json_safe(report.to_dict())
+    else:
+        _print_text_safe(format_verify_report(report))
+    return 1 if report.has_issues else 0
+
+
 def _cmd_search(args: argparse.Namespace) -> int:
     vault_root = _resolve_vault_arg(args.vault)
     cfg = load_config(vault_root, require_file=args.strict)
@@ -172,15 +195,17 @@ def _cmd_search(args: argparse.Namespace) -> int:
     response = retrieve(
         cfg,
         query,
+        also=tuple(args.also or ()),
         mode=args.mode,
         max_tokens=args.max_tokens,
         limit=args.limit,
         auto_sync=not args.no_sync,
+        include_rejected=bool(args.include_rejected),
     )
     if args.json:
-        print(json.dumps(response.to_dict(), indent=2, ensure_ascii=False))
+        _print_json_safe(response.to_dict())
     else:
-        print(format_search_response(response))
+        _print_text_safe(format_search_response(response))
     return 0
 
 
@@ -372,27 +397,26 @@ def _cmd_distill_mark_done(args: argparse.Namespace) -> int:
 def _cmd_distill_propose(args: argparse.Namespace) -> int:
     vault_root = _resolve_vault_arg(getattr(args, "vault", None))
     cfg = load_config(vault_root, require_file=getattr(args, "strict", False))
+    quote = getattr(args, "quote", "") or ""
     target_path = append_proposal(
         cfg,
         target=args.target,
         summary=args.summary,
         rationale=args.rationale or "",
         source=args.source or "",
+        quote=quote,
     )
     if getattr(args, "json", False):
-        print(
-            json.dumps(
-                {
-                    "proposals_file": str(target_path),
-                    "target": args.target,
-                    "summary": args.summary,
-                },
-                indent=2,
-                ensure_ascii=False,
-            )
-        )
+        payload: dict[str, object] = {
+            "proposals_file": str(target_path),
+            "target": args.target,
+            "summary": args.summary,
+        }
+        if quote.strip():
+            payload["quote"] = " ".join(quote.strip().split())
+        _print_json_safe(payload)
     else:
-        print(f"Queued [{args.target}] proposal in {target_path}")
+        _print_text_safe(f"Queued [{args.target}] proposal in {target_path}")
     return 0
 
 
@@ -408,9 +432,9 @@ def _cmd_proposals_list(args: argparse.Namespace) -> int:
             "count": len(items),
             "proposals": [item.to_dict() for item in items],
         }
-        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        _print_json_safe(payload)
     else:
-        print(format_proposals_list(items, status=args.status))
+        _print_text_safe(format_proposals_list(items, status=args.status))
     return 0
 
 
@@ -419,9 +443,9 @@ def _cmd_proposals_approve(args: argparse.Namespace) -> int:
     cfg = load_config(vault_root, require_file=getattr(args, "strict", False))
     result = approve_proposal(cfg, args.identifier)
     if getattr(args, "json", False):
-        print(json.dumps(result.to_dict(), indent=2, ensure_ascii=False))
+        _print_json_safe(result.to_dict())
     else:
-        print(format_proposal_action(result))
+        _print_text_safe(format_proposal_action(result))
     return 0
 
 
@@ -430,9 +454,75 @@ def _cmd_proposals_reject(args: argparse.Namespace) -> int:
     cfg = load_config(vault_root, require_file=getattr(args, "strict", False))
     result = reject_proposal(cfg, args.identifier, reason=args.reason)
     if getattr(args, "json", False):
-        print(json.dumps(result.to_dict(), indent=2, ensure_ascii=False))
+        _print_json_safe(result.to_dict())
     else:
-        print(format_proposal_action(result))
+        _print_text_safe(format_proposal_action(result))
+    return 0
+
+
+def _cmd_learn_add(args: argparse.Namespace) -> int:
+    if args.human and args.json:
+        raise ValueError("Specify either --human or --json, not both.")
+    if args.stdin and args.candidate is not None and args.candidate != "-":
+        raise ValueError("Specify either --candidate or --stdin, not both.")
+
+    if args.stdin or args.candidate == "-":
+        candidate_text = _read_note_stdin()
+    elif args.candidate is not None:
+        candidate_text = args.candidate
+    else:
+        raise ValueError("Specify --candidate or --stdin for the learning candidate.")
+
+    vault_root = _resolve_vault_arg(getattr(args, "vault", None))
+    cfg = load_config(vault_root, require_file=getattr(args, "strict", False))
+    result = add_learning(
+        cfg,
+        candidate=candidate_text,
+        source=args.source or "",
+        scope=args.scope or "",
+        session=args.session or "",
+    )
+    if getattr(args, "json", False):
+        _print_json_safe(result.to_dict())
+    else:
+        _print_text_safe(format_learning_action(result))
+    return 0
+
+
+def _cmd_learn_list(args: argparse.Namespace) -> int:
+    if args.human and args.json:
+        raise ValueError("Specify either --human or --json, not both.")
+    vault_root = _resolve_vault_arg(getattr(args, "vault", None))
+    cfg = load_config(vault_root, require_file=getattr(args, "strict", False))
+    records = list_learnings(
+        cfg,
+        scope=args.scope,
+        include_dismissed=bool(args.include_dismissed),
+    )
+    if getattr(args, "json", False):
+        payload = {
+            "vault_root": str(cfg.vault_root),
+            "learnings_file": str(cfg.learnings_file),
+            "scope": args.scope or "",
+            "count": len(records),
+            "learnings": [rec.to_dict() for rec in records],
+        }
+        _print_json_safe(payload)
+    else:
+        _print_text_safe(format_learnings_list(records, scope=args.scope))
+    return 0
+
+
+def _cmd_learn_dismiss(args: argparse.Namespace) -> int:
+    if args.human and args.json:
+        raise ValueError("Specify either --human or --json, not both.")
+    vault_root = _resolve_vault_arg(getattr(args, "vault", None))
+    cfg = load_config(vault_root, require_file=getattr(args, "strict", False))
+    result = dismiss_learning(cfg, args.id, reason=args.reason or "")
+    if getattr(args, "json", False):
+        _print_json_safe(result.to_dict())
+    else:
+        _print_text_safe(format_learning_action(result))
     return 0
 
 
@@ -1040,6 +1130,40 @@ def build_parser() -> argparse.ArgumentParser:
     )
     doctor_parser.set_defaults(func=_cmd_doctor)
 
+    verify_parser = subparsers.add_parser(
+        "verify",
+        help="Run a strictly read-only memory accuracy audit (broken refs, closed-task drift, stale handoff/state).",
+    )
+    verify_parser.add_argument(
+        "--vault",
+        help="Path to the vault root (defaults to auto-discovery from cwd).",
+    )
+    verify_parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Fail if config.toml does not exist in the vault root.",
+    )
+    verify_parser.add_argument(
+        "--stale-days",
+        dest="stale_days",
+        type=int,
+        default=None,
+        help="Override staleness threshold in days for handoff.md / state.md (defaults to config.toml).",
+    )
+    verify_parser.add_argument(
+        "--human",
+        action="store_true",
+        default=False,
+        help="Render human-readable report (default unless --json is passed).",
+    )
+    verify_parser.add_argument(
+        "--json",
+        action="store_true",
+        default=False,
+        help="Output the verification report as JSON.",
+    )
+    verify_parser.set_defaults(func=_cmd_verify)
+
     index_parser = subparsers.add_parser(
         "index",
         help="Build or incrementally sync the out-of-vault SQLite FTS5 search index.",
@@ -1100,6 +1224,19 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=20,
         help="Maximum number of candidate hits to evaluate.",
+    )
+    search_parser.add_argument(
+        "--also",
+        action="append",
+        default=[],
+        help="Additional cross-language/alternative query terms to search and merge without duplicates (repeatable).",
+    )
+    search_parser.add_argument(
+        "--include-rejected",
+        dest="include_rejected",
+        action="store_true",
+        default=False,
+        help="Include notes marked validity: rejected (or status: rejected) in results.",
     )
     search_parser.add_argument(
         "--no-sync",
@@ -1230,6 +1367,11 @@ def build_parser() -> argparse.ArgumentParser:
     dp_prop.add_argument("--summary", required=True, help="Concise description of the proposed update.")
     dp_prop.add_argument("--rationale", default="", help="Optional reason for the update.")
     dp_prop.add_argument("--source", default="", help="Optional source note path.")
+    dp_prop.add_argument(
+        "--quote",
+        default="",
+        help="Optional verbatim user quote (fail-closed if secrets are detected).",
+    )
     dp_prop.add_argument("--vault", default=argparse.SUPPRESS)
     dp_prop.add_argument("--strict", action="store_true", default=argparse.SUPPRESS)
     dp_prop.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
@@ -1237,12 +1379,34 @@ def build_parser() -> argparse.ArgumentParser:
 
     proposals_parser = subparsers.add_parser(
         "proposals",
-        help="List, approve, or reject queued proposals in mind/proposals.md.",
+        help="Add, list, approve, or reject queued proposals in mind/proposals.md.",
     )
     proposals_parser.add_argument("--vault", default=None, help="Path to vault root.")
     proposals_parser.add_argument("--strict", action="store_true", default=False, help="Require config.toml.")
     proposals_parser.add_argument("--json", action="store_true", default=False, help="Output JSON.")
     proposals_sub = proposals_parser.add_subparsers(dest="proposals_command", required=True)
+
+    prop_add = proposals_sub.add_parser(
+        "add",
+        help="Queue a protected-file update into mind/proposals.md (with optional --quote).",
+    )
+    prop_add.add_argument(
+        "--target",
+        required=True,
+        help="Target shorthand (profile, decisions, memory, state, rules, handoff) or vault-relative .md path listed in protected_files.",
+    )
+    prop_add.add_argument("--summary", required=True, help="Concise description of the proposed update.")
+    prop_add.add_argument("--rationale", default="", help="Optional reason for the update.")
+    prop_add.add_argument("--source", default="", help="Optional source note path.")
+    prop_add.add_argument(
+        "--quote",
+        default="",
+        help="Optional verbatim user quote (fail-closed if secrets are detected).",
+    )
+    prop_add.add_argument("--vault", default=argparse.SUPPRESS)
+    prop_add.add_argument("--strict", action="store_true", default=argparse.SUPPRESS)
+    prop_add.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    prop_add.set_defaults(func=_cmd_distill_propose)
 
     prop_list = proposals_sub.add_parser("list", help="List queued proposals.")
     prop_list.add_argument("--vault", default=argparse.SUPPRESS)
@@ -1743,6 +1907,70 @@ def build_parser() -> argparse.ArgumentParser:
     task_show.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     task_show.add_argument("--human", action="store_true", default=argparse.SUPPRESS)
     task_show.set_defaults(func=_cmd_task_show)
+
+    learn_parser = subparsers.add_parser(
+        "learn",
+        help="Manage tentative learning candidates in stream/learnings.jsonl (created on demand).",
+    )
+    learn_parser.add_argument("--vault", default=None, help="Path to vault root.")
+    learn_parser.add_argument("--strict", action="store_true", default=False, help="Require config.toml.")
+    learn_parser.add_argument("--json", action="store_true", default=False, help="Output JSON.")
+    learn_parser.add_argument("--human", action="store_true", default=False, help="Output readable text.")
+    learn_sub = learn_parser.add_subparsers(dest="learn_command", required=True)
+
+    learn_add = learn_sub.add_parser(
+        "add",
+        help="Record a new learning candidate (secret/private redacted, UTF-8 stdin safe).",
+    )
+    learn_add.add_argument(
+        "--candidate",
+        default=None,
+        help="Tentative learning text (pass '-' or use --stdin to read UTF-8 from stdin).",
+    )
+    learn_add.add_argument(
+        "--stdin",
+        action="store_true",
+        default=False,
+        help="Read UTF-8 learning candidate text from stdin.",
+    )
+    learn_add.add_argument("--source", default="", help="Optional source note path or URL.")
+    learn_add.add_argument("--scope", default="", help="Optional project or topic scope.")
+    learn_add.add_argument("--session", default="", help="Optional session identifier.")
+    learn_add.add_argument("--vault", default=argparse.SUPPRESS)
+    learn_add.add_argument("--strict", action="store_true", default=argparse.SUPPRESS)
+    learn_add.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    learn_add.add_argument("--human", action="store_true", default=argparse.SUPPRESS)
+    learn_add.set_defaults(func=_cmd_learn_add)
+
+    learn_list = learn_sub.add_parser(
+        "list",
+        help="List active learning candidates (read-only; optional --scope filter).",
+    )
+    learn_list.add_argument("--scope", default=None, help="Filter by scope (case-insensitive).")
+    learn_list.add_argument(
+        "--include-dismissed",
+        dest="include_dismissed",
+        action="store_true",
+        default=False,
+        help="Include dismissed learning candidates.",
+    )
+    learn_list.add_argument("--vault", default=argparse.SUPPRESS)
+    learn_list.add_argument("--strict", action="store_true", default=argparse.SUPPRESS)
+    learn_list.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    learn_list.add_argument("--human", action="store_true", default=argparse.SUPPRESS)
+    learn_list.set_defaults(func=_cmd_learn_list)
+
+    learn_dismiss = learn_sub.add_parser(
+        "dismiss",
+        help="Dismiss a learning candidate by ID without deleting its audit trail.",
+    )
+    learn_dismiss.add_argument("id", help="Learning candidate ID (e.g. lrn-xxxxxxxx).")
+    learn_dismiss.add_argument("--reason", default="", help="Optional dismissal reason.")
+    learn_dismiss.add_argument("--vault", default=argparse.SUPPRESS)
+    learn_dismiss.add_argument("--strict", action="store_true", default=argparse.SUPPRESS)
+    learn_dismiss.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    learn_dismiss.add_argument("--human", action="store_true", default=argparse.SUPPRESS)
+    learn_dismiss.set_defaults(func=_cmd_learn_dismiss)
 
     return parser
 

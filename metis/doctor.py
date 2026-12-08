@@ -318,6 +318,7 @@ def _audit_config(config: VaultConfig) -> tuple[ConfigAudit, list[str]]:
             config.rules_file,
             config.handoff_file,
             config.checkpoints_file,
+            config.learnings_file,
             config.wiki_index_file,
             config.private_paths,
             config.protected_file_paths,

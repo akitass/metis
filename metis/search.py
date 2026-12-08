@@ -18,10 +18,10 @@ from pathlib import Path
 from typing import Any
 
 from metis.config import VaultConfig
-from metis.frontmatter import parse_frontmatter
+from metis.frontmatter import is_rejected_frontmatter, is_rejected_text, parse_frontmatter
 from metis.privacy import PrivacyGuard
 
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
 DEFAULT_SMALL_VAULT_THRESHOLD = 40
 
 _HEADING_RE = re.compile(r"(?m)^#\s+(.+?)\s*$")
@@ -85,6 +85,8 @@ class SearchResponse:
     catalog_text: str = ""
     catalog_path: str = ""
     index_stats: IndexStats | None = None
+    also: tuple[str, ...] = ()
+    note_language: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -96,6 +98,10 @@ class SearchResponse:
             "total_matches": self.total_matches,
             "hits": [h.to_dict() for h in self.hits],
         }
+        if self.also:
+            payload["also"] = list(self.also)
+        if self.note_language:
+            payload["note_language"] = self.note_language
         if self.catalog_text:
             payload["catalog_path"] = self.catalog_path
             payload["catalog_text"] = self.catalog_text
@@ -162,11 +168,21 @@ def _extract_tags(frontmatter_data: dict[str, Any]) -> str:
     elif isinstance(raw_tags, str) and raw_tags.strip():
         tokens.append(raw_tags.strip())
 
+    kind = str(frontmatter_data.get("kind") or "").strip().lower()
     # Index task metadata (id, status, project, owner) so public tasks are findable by id/project.
-    if str(frontmatter_data.get("kind") or "").strip().lower() == "task":
+    if kind == "task":
         for field_name in ("id", "status", "project", "owner"):
             val = frontmatter_data.get(field_name)
             if isinstance(val, str) and val.strip():
+                tokens.append(val.strip())
+    # Index person metadata & aliases so public `kind: person` notes match any alias in search & PreInvocation.
+    elif kind == "person":
+        tokens.append("person")
+        for field_name in ("aliases", "alias", "name", "role", "org", "organization"):
+            val = frontmatter_data.get(field_name)
+            if isinstance(val, list):
+                tokens.extend(str(a).strip() for a in val if str(a).strip())
+            elif isinstance(val, str) and val.strip():
                 tokens.append(val.strip())
     return " ".join(tokens)
 
@@ -203,7 +219,8 @@ def _ensure_schema(conn: sqlite3.Connection, vault_root: Path) -> None:
             title TEXT NOT NULL,
             tags TEXT NOT NULL,
             body TEXT NOT NULL,
-            sha256 TEXT NOT NULL
+            sha256 TEXT NOT NULL,
+            rejected INTEGER NOT NULL DEFAULT 0
         )
         """
     )
@@ -280,6 +297,7 @@ def index_vault(
             title = _extract_title(rel, fm.data, fm.body)
             tags = _extract_tags(fm.data)
             body = fm.body.strip()
+            rejected_flag = 1 if is_rejected_frontmatter(fm.data) else 0
 
             if prev_digest is None:
                 added += 1
@@ -289,10 +307,10 @@ def index_vault(
 
             conn.execute(
                 """
-                INSERT OR REPLACE INTO documents (path, title, tags, body, sha256)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT OR REPLACE INTO documents (path, title, tags, body, sha256, rejected)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (rel, title, tags, body, digest),
+                (rel, title, tags, body, digest, rejected_flag),
             )
             conn.execute(
                 """
@@ -343,25 +361,100 @@ def _tokenize_query(raw_query: str) -> list[str]:
     return terms
 
 
+def _normalize_also_queries(also: tuple[str, ...] | list[str] | str | None) -> tuple[str, ...]:
+    if also is None:
+        return ()
+    raw_list = [also] if isinstance(also, str) else list(also)
+    cleaned: list[str] = []
+    seen_lower: set[str] = set()
+    for item in raw_list:
+        if not isinstance(item, str):
+            continue
+        q = item.strip()
+        if not q:
+            continue
+        key = q.casefold()
+        if key not in seen_lower:
+            seen_lower.add(key)
+            cleaned.append(q)
+    return tuple(cleaned)
+
+
 def _run_fts_query(
     conn: sqlite3.Connection,
     fts_expr: str,
     *,
     limit: int,
+    include_rejected: bool = False,
 ) -> list[sqlite3.Row]:
-    sql = """
-        SELECT
-            path,
-            title,
-            snippet(documents_fts, 3, '[', ']', ' ... ', 28) AS snippet,
-            body,
-            bm25(documents_fts, 0.0, 5.0, 2.0, 1.0) AS rank
-        FROM documents_fts
-        WHERE documents_fts MATCH ?
-        ORDER BY rank ASC, path ASC
-        LIMIT ?
-    """
+    if include_rejected:
+        sql = """
+            SELECT
+                documents_fts.path AS path,
+                documents_fts.title AS title,
+                documents_fts.tags AS tags,
+                snippet(documents_fts, 3, '[', ']', ' ... ', 28) AS snippet,
+                documents_fts.body AS body,
+                bm25(documents_fts, 0.0, 5.0, 2.0, 1.0) AS rank
+            FROM documents_fts
+            WHERE documents_fts MATCH ?
+            ORDER BY rank ASC, documents_fts.path ASC
+            LIMIT ?
+        """
+    else:
+        sql = """
+            SELECT
+                documents_fts.path AS path,
+                documents_fts.title AS title,
+                documents_fts.tags AS tags,
+                snippet(documents_fts, 3, '[', ']', ' ... ', 28) AS snippet,
+                documents_fts.body AS body,
+                bm25(documents_fts, 0.0, 5.0, 2.0, 1.0) AS rank
+            FROM documents_fts
+            JOIN documents ON documents.path = documents_fts.path
+            WHERE documents_fts MATCH ? AND documents.rejected = 0
+            ORDER BY rank ASC, documents_fts.path ASC
+            LIMIT ?
+        """
     return list(conn.execute(sql, (fts_expr, limit)))
+
+
+def _run_single_fts_branch(
+    conn: sqlite3.Connection,
+    raw_query: str,
+    *,
+    limit: int,
+    include_rejected: bool = False,
+) -> list[sqlite3.Row]:
+    terms = _tokenize_query(raw_query)
+    if not terms:
+        return []
+    and_expr = " AND ".join(terms)
+    rows = _run_fts_query(conn, and_expr, limit=limit, include_rejected=include_rejected)
+    if not rows and len(terms) > 1:
+        or_expr = " OR ".join(terms)
+        rows = _run_fts_query(conn, or_expr, limit=limit, include_rejected=include_rejected)
+    return rows
+
+
+def _merge_fts_rows(
+    branches: list[list[sqlite3.Row]],
+    *,
+    limit: int,
+) -> list[sqlite3.Row]:
+    """Merge rows from primary and `--also` queries without duplicate paths, keeping best rank."""
+    best_by_path: dict[str, sqlite3.Row] = {}
+    for rows in branches:
+        for row in rows:
+            path = row["path"]
+            existing = best_by_path.get(path)
+            if existing is None or float(row["rank"]) < float(existing["rank"]):
+                best_by_path[path] = row
+    merged = sorted(
+        best_by_path.values(),
+        key=lambda r: (float(r["rank"]), str(r["path"])),
+    )
+    return merged[:limit]
 
 
 def _fit_hits_to_budget(
@@ -369,14 +462,18 @@ def _fit_hits_to_budget(
     guard: PrivacyGuard,
     *,
     max_tokens: int,
+    include_rejected: bool = False,
 ) -> tuple[tuple[SearchHit, ...], int, bool, int]:
-    """Filter results through PrivacyGuard and pack into `max_tokens`."""
+    """Filter results through PrivacyGuard and validity guard, then pack into `max_tokens`."""
     root = guard.config.vault_root.resolve()
     valid_rows: list[sqlite3.Row] = []
     for row in rows:
         candidate = root / row["path"]
-        # Defense-in-depth: never leak a file that became private even if auto_sync=False.
-        if guard.is_private_file(candidate):
+        # Defense-in-depth: never leak a file that became private or rejected even if auto_sync=False.
+        public_text = guard.read_public_text(candidate)
+        if public_text is None:
+            continue
+        if not include_rejected and is_rejected_text(public_text):
             continue
         valid_rows.append(row)
 
@@ -389,6 +486,8 @@ def _fit_hits_to_budget(
         snippet_text = (row["snippet"] or "").strip()
         if not snippet_text:
             snippet_text = (row["body"] or "").strip()[:240]
+        if not snippet_text:
+            snippet_text = (row["tags"] or "").strip()[:240]
         snippet_text = " ".join(snippet_text.split())
 
         header_cost = estimate_tokens(f"{row['path']} {row['title']}")
@@ -442,11 +541,17 @@ def search_vault(
     config: VaultConfig,
     query: str,
     *,
+    also: tuple[str, ...] | list[str] | str = (),
     max_tokens: int | None = None,
     limit: int = 20,
     auto_sync: bool = True,
+    include_rejected: bool = False,
 ) -> SearchResponse:
-    """Search public vault notes via out-of-vault SQLite FTS5 within a token budget."""
+    """Search public vault notes via out-of-vault SQLite FTS5 within a token budget.
+
+    Optional `also` alternative/cross-language queries are executed under the exact same
+    privacy and validity filters and merged without duplicate paths.
+    """
     budget = max_tokens if max_tokens is not None else config.retrieval.max_tokens
     if budget <= 0:
         raise ValueError("max_tokens must be a positive integer.")
@@ -455,8 +560,11 @@ def search_vault(
     if auto_sync:
         stats = index_vault(config)
 
-    terms = _tokenize_query(query)
-    if not terms:
+    also_queries = _normalize_also_queries(also)
+    all_queries = [q for q in (query.strip(), *also_queries) if q]
+    note_lang = config.note_language.strip()
+
+    if not any(_tokenize_query(q) for q in all_queries):
         return SearchResponse(
             strategy="fts5",
             query=query,
@@ -466,21 +574,29 @@ def search_vault(
             total_matches=0,
             hits=(),
             index_stats=stats,
+            also=also_queries,
+            note_language=note_lang,
         )
 
     guard = PrivacyGuard(config)
     conn = _open_db(config)
     try:
-        and_expr = " AND ".join(terms)
-        rows = _run_fts_query(conn, and_expr, limit=limit)
-        if not rows and len(terms) > 1:
-            or_expr = " OR ".join(terms)
-            rows = _run_fts_query(conn, or_expr, limit=limit)
+        branches = [
+            _run_single_fts_branch(
+                conn,
+                q,
+                limit=limit,
+                include_rejected=include_rejected,
+            )
+            for q in all_queries
+        ]
+        rows = _merge_fts_rows(branches, limit=limit) if len(branches) > 1 else (branches[0] if branches else [])
 
         hits, tokens_used, truncated, total_matches = _fit_hits_to_budget(
             rows,
             guard,
             max_tokens=budget,
+            include_rejected=include_rejected,
         )
         return SearchResponse(
             strategy="fts5",
@@ -491,6 +607,8 @@ def search_vault(
             total_matches=total_matches,
             hits=hits,
             index_stats=stats,
+            also=also_queries,
+            note_language=note_lang,
         )
     finally:
         conn.close()
@@ -500,7 +618,9 @@ def read_wiki_catalog(
     config: VaultConfig,
     *,
     query: str = "",
+    also: tuple[str, ...] | list[str] | str = (),
     max_tokens: int | None = None,
+    include_rejected: bool = False,
 ) -> SearchResponse:
     """Read (and optionally filter) `wiki/index.md` for lightweight small-vault lookup."""
     budget = max_tokens if max_tokens is not None else config.retrieval.max_tokens
@@ -511,9 +631,11 @@ def read_wiki_catalog(
     index_file = config.wiki_index_file
     root = config.vault_root.resolve()
     index_rel = _rel_posix(index_file, root)
+    also_queries = _normalize_also_queries(also)
+    note_lang = config.note_language.strip()
 
     text = guard.read_public_text(index_file) if index_file.is_file() else None
-    if text is None:
+    if text is None or (not include_rejected and is_rejected_text(text)):
         return SearchResponse(
             strategy="wiki_index",
             query=query,
@@ -523,23 +645,33 @@ def read_wiki_catalog(
             total_matches=0,
             catalog_path=index_rel,
             catalog_text="",
+            also=also_queries,
+            note_language=note_lang,
         )
 
     fm = parse_frontmatter(text)
     content = fm.body.strip()
-    if query.strip():
-        needles = [p.lower() for p in _WORD_PART_RE.findall(query)]
-        matched_lines = [
-            line
-            for line in content.splitlines()
-            if all(needle in line.lower() for needle in needles)
-        ]
-        if not matched_lines and len(needles) > 1:
-            matched_lines = [
-                line
-                for line in content.splitlines()
-                if any(needle in line.lower() for needle in needles)
+    filter_queries = [q for q in (query.strip(), *also_queries) if q]
+    if filter_queries:
+        all_lines = content.splitlines()
+        matched_indices: set[int] = set()
+        for fq in filter_queries:
+            needles = [p.lower() for p in _WORD_PART_RE.findall(fq)]
+            if not needles:
+                continue
+            branch_idx = [
+                idx
+                for idx, line in enumerate(all_lines)
+                if all(needle in line.lower() for needle in needles)
             ]
+            if not branch_idx and len(needles) > 1:
+                branch_idx = [
+                    idx
+                    for idx, line in enumerate(all_lines)
+                    if any(needle in line.lower() for needle in needles)
+                ]
+            matched_indices.update(branch_idx)
+        matched_lines = [all_lines[idx] for idx in sorted(matched_indices)]
         content = "\n".join(matched_lines)
         match_count = len(matched_lines)
     else:
@@ -555,6 +687,8 @@ def read_wiki_catalog(
         total_matches=match_count,
         catalog_path=index_rel,
         catalog_text=fitted,
+        also=also_queries,
+        note_language=note_lang,
     )
 
 
@@ -562,46 +696,71 @@ def retrieve(
     config: VaultConfig,
     query: str = "",
     *,
+    also: tuple[str, ...] | list[str] | str = (),
     mode: str = "auto",
     max_tokens: int | None = None,
     limit: int = 20,
     small_vault_threshold: int = DEFAULT_SMALL_VAULT_THRESHOLD,
     auto_sync: bool = True,
+    include_rejected: bool = False,
 ) -> SearchResponse:
     """Tiered retrieval entrypoint: `wiki/index.md` for small/catalog mode, SQLite FTS5 for search."""
     if mode not in ("auto", "index", "fts"):
         raise ValueError(f"Unsupported retrieval mode: {mode!r}. Expected 'auto', 'index', or 'fts'.")
 
+    also_queries = _normalize_also_queries(also)
+
     if mode == "index":
-        return read_wiki_catalog(config, query=query, max_tokens=max_tokens)
+        return read_wiki_catalog(
+            config,
+            query=query,
+            also=also_queries,
+            max_tokens=max_tokens,
+            include_rejected=include_rejected,
+        )
 
     if mode == "fts":
         return search_vault(
             config,
             query,
+            also=also_queries,
             max_tokens=max_tokens,
             limit=limit,
             auto_sync=auto_sync,
+            include_rejected=include_rejected,
         )
 
+    has_query = bool(query.strip() or also_queries)
     # Auto mode:
     # - Empty query on a small vault with an existing `wiki/index.md` -> lightweight catalog (0 DB).
     # - Non-empty query -> incremental SQLite FTS5 for accurate full-text + BM25 snippets.
-    if not query.strip() and config.wiki_index_file.is_file():
+    if not has_query and config.wiki_index_file.is_file():
         guard = PrivacyGuard(config)
         public_count = sum(1 for _ in guard.iter_public_markdown())
         if public_count <= small_vault_threshold:
-            return read_wiki_catalog(config, query="", max_tokens=max_tokens)
+            return read_wiki_catalog(
+                config,
+                query="",
+                max_tokens=max_tokens,
+                include_rejected=include_rejected,
+            )
 
-    if not query.strip():
-        return read_wiki_catalog(config, query="", max_tokens=max_tokens)
+    if not has_query:
+        return read_wiki_catalog(
+            config,
+            query="",
+            max_tokens=max_tokens,
+            include_rejected=include_rejected,
+        )
 
     return search_vault(
         config,
         query,
+        also=also_queries,
         max_tokens=max_tokens,
         limit=limit,
         auto_sync=auto_sync,
+        include_rejected=include_rejected,
     )
 
 
@@ -621,7 +780,10 @@ def format_search_response(response: SearchResponse) -> str:
             lines.append("No matching entries in wiki index.")
         return "\n".join(lines)
 
-    lines.append(f"Query: {response.query!r} ({len(response.hits)}/{response.total_matches} shown)")
+    also_part = f" +also={list(response.also)!r}" if response.also else ""
+    lines.append(
+        f"Query: {response.query!r}{also_part} ({len(response.hits)}/{response.total_matches} shown)"
+    )
     if not response.hits:
         lines.append("No matches found.")
         return "\n".join(lines)

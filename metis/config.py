@@ -33,6 +33,8 @@ DEFAULT_DECISIONS_MAX_ENTRIES = 50
 DEFAULT_STREAM_KEEP_DAYS = 14
 DEFAULT_COMPACT_ARCHIVE_SUBDIR = "compacted"
 DEFAULT_CHECKPOINTS_FILENAME = "checkpoints.jsonl"
+DEFAULT_LEARNINGS_FILENAME = "learnings.jsonl"
+DEFAULT_VERIFY_STALE_DAYS = 14
 
 DEFAULT_SESSION_START_RULES_WEIGHT = 0.20
 DEFAULT_SESSION_START_HANDOFF_WEIGHT = 0.20
@@ -127,6 +129,13 @@ class CompactConfig:
 
 
 @dataclass(frozen=True)
+class VerifyConfig:
+    """Thresholds for read-only memory accuracy audit (`metis verify`)."""
+
+    stale_days: int = DEFAULT_VERIFY_STALE_DAYS
+
+
+@dataclass(frozen=True)
 class VaultConfig:
     """Resolved, validated configuration for a Metis vault."""
 
@@ -134,6 +143,7 @@ class VaultConfig:
     config_path: Path
     vault_name: str = DEFAULT_VAULT_NAME
     language: str = DEFAULT_LANGUAGE
+    note_language: str = ""
     assistant_name: str = DEFAULT_ASSISTANT_NAME
     paths: VaultPaths = VaultPaths()
     mind_files: MindFiles = MindFiles()
@@ -143,6 +153,12 @@ class VaultConfig:
     retrieval: RetrievalConfig = RetrievalConfig()
     session_start: SessionStartConfig = SessionStartConfig()
     compact: CompactConfig = CompactConfig()
+    verify: VerifyConfig = VerifyConfig()
+
+    @property
+    def effective_note_language(self) -> str:
+        """Primary language for vault note bodies (falls back to `language` when unset)."""
+        return self.note_language.strip() or self.language
 
     def resolve_vault_path(self, relative_path: str) -> Path:
         """Resolve a vault-relative path and enforce it remains inside `vault_root`."""
@@ -269,6 +285,14 @@ class VaultConfig:
         return _resolve_within_root(
             self.vault_root,
             f"{self.paths.stream}/{DEFAULT_CHECKPOINTS_FILENAME}",
+            label="paths.stream",
+        )
+
+    @property
+    def learnings_file(self) -> Path:
+        return _resolve_within_root(
+            self.vault_root,
+            f"{self.paths.stream}/{DEFAULT_LEARNINGS_FILENAME}",
             label="paths.stream",
         )
 
@@ -573,9 +597,13 @@ def load_config(
     retrieval_tbl = _get_table(raw, "retrieval")
     session_start_tbl = _get_table(raw, "session_start")
     compact_tbl = _get_table(raw, "compact")
+    verify_tbl = _get_table(raw, "verify")
 
     vault_name = _get_str(vault_tbl, "name", DEFAULT_VAULT_NAME, section="vault")
     language = _get_str(vault_tbl, "language", DEFAULT_LANGUAGE, section="vault")
+    note_language = _get_optional_str(vault_tbl, "note_language", "", section="vault")
+    if not note_language and "note_language" in retrieval_tbl:
+        note_language = _get_optional_str(retrieval_tbl, "note_language", "", section="retrieval")
     assistant_name = _get_optional_str(
         assistant_tbl, "name", DEFAULT_ASSISTANT_NAME, section="assistant"
     )
@@ -711,11 +739,18 @@ def load_config(
         ),
     )
 
+    verify = VerifyConfig(
+        stale_days=_get_positive_int(
+            verify_tbl, "stale_days", DEFAULT_VERIFY_STALE_DAYS, section="verify"
+        ),
+    )
+
     config = VaultConfig(
         vault_root=root,
         config_path=config_path,
         vault_name=vault_name,
         language=language,
+        note_language=note_language,
         assistant_name=assistant_name,
         paths=paths,
         mind_files=mind_files,
@@ -725,6 +760,7 @@ def load_config(
         retrieval=retrieval,
         session_start=session_start,
         compact=compact,
+        verify=verify,
     )
 
     # Eagerly validate every configured path stays inside vault_root.
@@ -753,6 +789,7 @@ def _validate_all_paths(config: VaultConfig) -> None:
         config.rules_file,
         config.handoff_file,
         config.checkpoints_file,
+        config.learnings_file,
         config.wiki_index_file,
         config.private_paths,
         config.protected_file_paths,
@@ -808,6 +845,7 @@ def render_default_config_toml(
             "[vault]",
             f"name = {_toml_quote(vault_name)}",
             f"language = {_toml_quote(language)}",
+            f"# note_language = {_toml_quote(language)}  # optional: primary language of vault notes",
             "",
             "[assistant]",
             f"name = {_toml_quote(assistant_name)}",
@@ -863,6 +901,9 @@ def render_default_config_toml(
             f"decisions_max_entries = {DEFAULT_DECISIONS_MAX_ENTRIES}",
             f"stream_keep_days = {DEFAULT_STREAM_KEEP_DAYS}",
             f"archive_subdir = {_toml_quote(DEFAULT_COMPACT_ARCHIVE_SUBDIR)}",
+            "",
+            "[verify]",
+            f"stale_days = {DEFAULT_VERIFY_STALE_DAYS}",
             "",
         ]
     )

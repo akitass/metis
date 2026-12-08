@@ -101,15 +101,17 @@ Need another client? All adapters live in thin, self-contained modules under `me
 | --- | --- |
 | `metis init [--adopt]` | Create a new vault or safely adopt an existing Obsidian vault |
 | `metis setup --adapter <name>` | Wire hooks for `claude`, `codex`, `antigravity`, `hermes`, or `all` |
-| `metis search "<query>"` | Search public notes via the out-of-vault SQLite FTS5 index |
-| `metis proposals list \| approve <id>` | Review and approve agent-suggested updates to protected files |
+| `metis search "<query>" [--also "<alt>"]` | Search public notes (including `kind: person` `aliases`) via SQLite FTS5 with optional cross-language merge |
+| `metis proposals add \| list \| approve \| reject` | Queue (with optional `--quote`), review, approve, or permanently reject protected-file updates |
+| `metis learn add \| list \| dismiss` | Stage tentative learning candidates in `stream/learnings.jsonl` before promoting to `wiki/` |
 | `metis checkpoint` / `metis brief` | Record source-linked work checkpoints (`stream/checkpoints.jsonl`) and summarize recent work, handoffs, and open tasks |
 | `metis task create\|update\|list\|show` | Manage Markdown tasks under `tasks/` with revision optimistic locking and optional strict evidence checks |
+| `metis verify` | Read-only memory accuracy audit (broken refs in `mind/` & `tasks/`, closed-task drift, stale `handoff.md`/`state.md`) |
 | `metis maintain` | Run index refresh + lossless compact + read-only health check |
 | `metis schedule --format hermes\|cron\|windows\|launchd` | Print a ready-to-copy maintenance schedule (never touches OS schedulers) |
 | `metis doctor --strict` | Read-only audit of config, hooks, privacy boundaries, and index health |
 
-For all 27 commands, `config.toml` options, safe `sha256` note editing, and architecture details, see [docs/REFERENCE.md](docs/REFERENCE.md).
+For all 32 commands, `config.toml` options, safe `sha256` note editing, and architecture details, see [docs/REFERENCE.md](docs/REFERENCE.md). Migrating existing memory from ChatGPT, Claude, or Gemini? See [docs/MIGRATION.md](docs/MIGRATION.md).
 
 ---
 

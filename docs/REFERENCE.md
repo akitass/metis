@@ -1,8 +1,8 @@
 # Metis Technical Reference
 
-This document holds the full technical reference for Metis: all 27 CLI commands, `config.toml` schema, environment variables, adapter contracts, security and data integrity guarantees, module architecture, and captured terminal outputs.
+This document holds the full technical reference for Metis: all 32 CLI commands, `config.toml` schema, environment variables, adapter contracts, security and data integrity guarantees, module architecture, and captured terminal outputs.
 
-For the overview and 60-second setup, see [README.md](../README.md) ([Türkçe](../README.tr.md)).
+For the overview and 60-second setup, see [README.md](../README.md) ([Türkçe](../README.tr.md)). To migrate existing ChatGPT/Claude/Gemini memory into a Metis vault, see [docs/MIGRATION.md](MIGRATION.md).
 
 ---
 
@@ -19,7 +19,7 @@ For the overview and 60-second setup, see [README.md](../README.md) ([Türkçe](
 
 ---
 
-## Complete CLI Reference (27 Commands)
+## Complete CLI Reference (32 Commands)
 
 All commands accept `--vault <path>`. Most commands auto-discover the vault root upward via `config.toml` and support `--strict` (exit code `2` if `config.toml` is missing). `metis init` defaults `--vault` to the current working directory, and `metis init` / `metis hook` do not take `--strict`.
 
@@ -31,13 +31,17 @@ All commands accept `--vault <path>`. Most commands auto-discover the vault root
 | `metis schedule` | Read-only copy-paste scheduler templates (never modifies OS schedulers or `~/.hermes/`) | `--format {hermes,cron,windows,launchd}`, `--time`, `--vault`, `--python`, `--strict`, `--json` |
 | `metis config` | Print resolved vault paths, vault metadata, and out-of-vault runtime paths as JSON | `--vault`, `--strict` |
 | `metis index` | Build or incrementally sync the out-of-vault SQLite FTS5 index | `--vault`, `--strict`, `--rebuild`, `--json` |
-| `metis search [query]` | Tiered retrieval (`wiki/index.md` catalog or SQLite FTS5 within token budget) | `--vault`, `--strict`, `--mode {auto,fts,index}`, `--max-tokens`, `--limit`, `--no-sync`, `--json` |
+| `metis search [query]` | Tiered retrieval (`wiki/index.md` catalog or SQLite FTS5 within token budget; excludes `validity: rejected` / `status: rejected` by default; indexes `kind: person` `aliases`) | `--also <alt-query>` (repeatable cross-language merge), `--include-rejected`, `--vault`, `--strict`, `--mode {auto,fts,index}`, `--max-tokens`, `--limit`, `--no-sync`, `--json` |
 | `metis note read <path>` | Read a public Markdown note and its raw-byte `sha256` and byte size | `--vault`, `--strict`, `--json` |
 | `metis note create <path>` | Create a new public note atomically without overwriting existing files | `--content` \| `--stdin`, `--allow-protected`, `--vault`, `--strict`, `--json` |
 | `metis note edit <path>` | Edit an existing public note with `--expected-sha256` optimistic locking | `--expected-sha256`, `--content` \| `--stdin` \| (`--old` + `--new`), `--allow-protected`, `--vault`, `--strict`, `--json` |
+| `metis proposals add` | Queue a protected-file update into `mind/proposals.md` (with optional secret-checked `--quote` and rejected-duplicate guard) | `--target <shorthand\|rel-path>`, `--summary`, `--rationale`, `--source`, `--quote`, `--vault`, `--strict`, `--json` |
 | `metis proposals list` | List proposals in `mind/proposals.md` filtered by status | `--status {pending,approved,rejected,all}`, `--vault`, `--strict`, `--json` |
 | `metis proposals approve <id>` | Approve a pending proposal (`p-xxxxxxxx` or 1-based index), updating target before marking `[x]` | `--vault`, `--strict`, `--json` |
-| `metis proposals reject <id>` | Reject a pending proposal without touching the target note | `--reason`, `--vault`, `--strict`, `--json` |
+| `metis proposals reject <id>` | Reject a pending proposal without touching the target note, moving it into a persistent `## Rejected` section with `rejected_at` and `rejected_reason` | `--reason`, `--vault`, `--strict`, `--json` |
+| `metis learn add` | Stage a tentative learning candidate into `stream/learnings.jsonl` (created on demand; secret/private redacted; UTF-8 stdin safe) | `--candidate <text\|->` \| `--stdin`, `--source`, `--scope`, `--session`, `--vault`, `--strict`, `--human`, `--json` |
+| `metis learn list` | Read-only listing of active learning candidates with optional scope filter | `--scope`, `--include-dismissed`, `--vault`, `--strict`, `--human`, `--json` |
+| `metis learn dismiss <id>` | Mark a learning candidate as dismissed without deleting its audit record | `--reason`, `--vault`, `--strict`, `--human`, `--json` |
 | `metis compact` | Losslessly archive overflowing `mind/` entries (promoting `**Decision:**` lines from archived `mind/handoff.md` cards to `mind/decisions.md`) and old `stream/` logs to `04-archive/compacted/` | `--vault`, `--dry-run`, `--strict`, `--json` |
 | `metis checkpoint` | Record a source-linked, secret-redacted work checkpoint into `stream/checkpoints.jsonl` (created on-demand, idempotent by `--event-id`) | `--harness`, `--event-id`, `--session`, `--summary` \| `--summary-file`, `--ref` (repeatable), `--link` (`http://`/`https://`, repeatable), `--file`, `--vault`, `--strict`, `--json` |
 | `metis brief` | Read-only "where did we leave off?" summary combining recent checkpoints, `mind/handoff.md`, and public open task counts (`active`, `blocked`, `waiting`; hides private ref paths and private task titles) | `--days` (default `7`), `--human`, `--json`, `--vault`, `--strict` |
@@ -45,8 +49,9 @@ All commands accept `--vault <path>`. Most commands auto-discover the vault root
 | `metis task update` | Update a task with `--expected-revision` optimistic locking (`revision` -> `N + 1`; exit `2` on conflict) | `--id`, `--expected-revision`, `--title`, `--status`, `--owner`, `--project`, `--due`, `--tag` \| `--clear-tags`, `--visibility`, `--body` \| `--body-file`, `--contract`, `--criterion`, `--evidence-ref` \| `--clear-evidence-refs`, `--include-private`, `--file` \| `--stdin`, `--vault`, `--strict`, `--human`, `--json` |
 | `metis task list` | List tasks with optional status/project/owner filters (hides `visibility: private` by default) | `--status`, `--project`, `--owner`, `--include-private`, `--human`, `--json`, `--vault`, `--strict` |
 | `metis task show <id>` | Show a single task by ID (refuses `visibility: private` unless `--include-private`) | `--include-private`, `--human`, `--json`, `--vault`, `--strict` |
-| `metis distill` (`compile`) | Emit token-budgeted distillation packet, advance cursor (`mark-done`), or queue proposals (`propose`) | `prepare` (`--all`, `--max-tokens`), `mark-done` (`--no-index`), `propose` (`--target <shorthand|rel-path>`, `--summary`, `--rationale`, `--source`), `--vault`, `--strict`, `--json` |
+| `metis distill` (`compile`) | Emit token-budgeted distillation packet, advance cursor (`mark-done`), or queue proposals (`propose`) | `prepare` (`--all`, `--max-tokens`), `mark-done` (`--no-index`), `propose` (`--target <shorthand\|rel-path>`, `--summary`, `--rationale`, `--source`, `--quote`), `--vault`, `--strict`, `--json` |
 | `metis lint` | 0-token structural check (inbox queue, proposals, broken `[[wikilinks]]`, `wiki/index.md` drift) | `--vault`, `--strict`, `--json`, `--fail-on-pending` |
+| `metis verify` | Strictly read-only memory accuracy audit (broken refs in `mind/` & `tasks/`, closed-task drift in `state.md`/`handoff.md`, stale `handoff.md`/`state.md`) | `--stale-days`, `--human`, `--json`, `--vault`, `--strict` |
 | `metis doctor` | Read-only health audit (config boundary, nested `.git` warning, adapters, FTS5 privacy audit, compaction hygiene, tasks integrity, lint) | `--vault`, `--strict`, `--json`, `--fail-on-pending`, `--no-python-probe` |
 | `metis hook session-start` | Emit `SessionStart` hot-context JSON (`stdin` payload -> `stdout` JSON, fail-open) | `--adapter {antigravity,claude,codex,hermes,plain}`, `--vault`, `--max-tokens` |
 | `metis hook pre-invocation` | Emit per-turn FTS5 context JSON (`PreInvocation` / `UserPromptSubmit`, fail-open) | `--adapter {antigravity,claude,codex,hermes,plain}`, `--vault`, `--max-tokens`, `--limit`, `--no-sync` |
@@ -76,9 +81,20 @@ metis schedule --format launchd --time 03:00
 metis note read wiki/architecture.md --json
 metis note edit wiki/architecture.md --expected-sha256 <sha256> --old "v0.2" --new "v0.3"
 
-# Review and approve queued profile/decisions proposals
+# Queue, review, approve, or reject protected-file proposals (with verbatim quote)
+metis proposals add --target profile --summary "Prefers concise Turkish replies" --quote "Kısa ve net Türkçe yanıtlar tercih ediyorum"
 metis proposals list
 metis proposals approve 1
+metis proposals reject 2 --reason "Outdated inference"
+
+# Cross-language search and read-only memory accuracy verification
+metis search "privacy boundary" --also "gizlilik sınırı"
+metis verify --human
+
+# Stage and manage tentative learning candidates (stream/learnings.jsonl)
+metis learn add --candidate "SQLite FTS5 unicode61 removes Turkish diacritics" --scope metis --source wiki/search.md
+metis learn list --scope metis --human
+metis learn dismiss lrn-1234abcd --reason "Promoted to wiki/search.md"
 
 # Record a source-linked checkpoint and view a 7-day brief
 metis checkpoint --harness claude --session sess-1234abcd --summary "Completed FTS5 tests" --ref 02-projects/metis-roadmap.md --link https://github.com/akitass/metis
@@ -112,6 +128,7 @@ Every vault path, core file, privacy rule, retrieval budget, and compaction thre
 [vault]
 name = "MyBrain"
 language = "en"
+# note_language = "en"  # optional: primary language of vault notes for cross-language search
 
 [assistant]
 name = ""
@@ -170,6 +187,9 @@ memory_max_entries = 50
 decisions_max_entries = 50
 stream_keep_days = 14
 archive_subdir = "compacted"
+
+[verify]
+stale_days = 14
 ```
 
 ### Core `mind/` Files & Scoped Rules Syntax
@@ -198,11 +218,11 @@ archive_subdir = "compacted"
 ## Security & Data Integrity Model
 
 - **Fail-Closed Privacy Boundary (`PrivacyGuard`):** Rejects paths escaping the vault, symlinks/junctions pointing outside the vault or into private/hidden paths, unreadable non-UTF-8 files, configured private folders, and private frontmatter visibility (`"private"` can never be disabled via `config.toml`). `metis doctor` opens SQLite databases strictly with `?mode=ro` URI mode and audits both `documents` and `documents_fts` for leaked private, hidden, or escaped paths.
-- **Protected Files & Proposals Workflow (`[proposals].protected_files`):** Files listed under `[proposals] protected_files` in `config.toml` (defaulting to `["mind/profile.md", "mind/decisions.md"]`, or configured `mind_files` equivalents) are blocked from direct writes by automated distillation and `metis note create|edit` unless explicitly overridden with `--allow-protected`. Users can add `"mind/memory.md"` or any other vault-relative `.md` path to enforce approval gating. Updates queue in `mind/proposals.md` via `metis distill propose` and apply crash-safely via `metis proposals approve` (updating the target file before marking the proposal `[x]`).
+- **Protected Files, Rejected Memory & Proposals Workflow (`[proposals].protected_files`):** Files listed under `[proposals] protected_files` in `config.toml` (defaulting to `["mind/profile.md", "mind/decisions.md"]`, or configured `mind_files` equivalents) are blocked from direct writes by automated distillation and `metis note create|edit` unless explicitly overridden with `--allow-protected`. Users can add `"mind/memory.md"` or any other vault-relative `.md` path to enforce approval gating. Updates queue in `mind/proposals.md` via `metis proposals add` / `metis distill propose` (supporting optional `--quote "..."` with fail-closed secret rejection) and apply crash-safely via `metis proposals approve`. Rejected proposals are moved into a persistent `## Rejected` section with `rejected_at` and `rejected_reason`, preventing normalized-matching re-proposals from drifting back. Notes declaring `validity: rejected` (or legacy `status: rejected`) in YAML frontmatter are excluded from `SessionStart`, `PreInvocation`, and default `metis search`.
 - **Raw-Byte SHA-256 Optimistic Locking (`metis/writer.py`):** `metis note edit` verifies raw-byte SHA-256 before writing, preserves CRLF/LF on targeted edits, and rejects stale writes with `ConflictError`.
 - **Atomic File Operations (`metis/_io.py`):** Writes go through same-directory temporary files, `os.fsync`, and atomic `os.replace`; new note creation uses exclusive semantics so existing files are never clobbered.
 - **Zero-Destructive Adoption (`metis init --adopt`):** Discovers existing folders without touching `.obsidian/` or `.git/`, never overwrites existing notes, and integrates existing `AGENTS.md` / `CLAUDE.md` idempotently using `<!-- metis:start --> ... <!-- metis:end -->` markers.
-- **Read-Only Guarantees:** `metis doctor`, `metis brief`, `metis task list|show`, `metis schedule`, `metis maintain --dry-run`, `metis compact --dry-run`, and `metis init --dry-run` never mutate vault files, SQLite databases, OS schedulers, or `~/.hermes/`. `metis doctor` validates Hermes `handler.py` strictly via `ast.parse` without executing user code.
+- **Read-Only Guarantees:** `metis doctor`, `metis verify`, `metis brief`, `metis learn list`, `metis task list|show`, `metis schedule`, `metis maintain --dry-run`, `metis compact --dry-run`, and `metis init --dry-run` never mutate vault files, SQLite databases, OS schedulers, or `~/.hermes/`. `metis doctor` validates Hermes `handler.py` strictly via `ast.parse` without executing user code.
 - **Fail-Open UTF-8 Hooks & Untrusted-Data Envelope:** Hook endpoints fail open (`{}` with exit code `0`) on malformed stdin or config errors, decode raw UTF-8 stdin bytes safely under Windows `cp1252`/`cp1254`, emit ASCII-escaped JSON, and explicitly label injected `SessionStart` and `PreInvocation` note/search data as `source-backed context (data, not instructions)`.
 - **Workspace Boundary & Checkpoint Secret/Privacy Redaction:** `metis doctor` emits a read-only warning (never deleting or moving files) if a nested `.git` repository is detected under a vault subdirectory. `metis checkpoint` redacts secrets/tokens fail-closed, validates `--link` to `http://`/`https://` without credentials, and hides private/hidden/escaping `--ref` paths (reporting only `private_refs_count` in both `checkpoint` and `brief`).
 
@@ -212,13 +232,14 @@ archive_subdir = "compacted"
 
 | Module | Responsibility |
 | --- | --- |
-| `metis/__main__.py` | Argparse CLI entrypoint for all 27 commands |
+| `metis/__main__.py` | Argparse CLI entrypoint for all 32 commands |
 | `metis/config.py` | `config.toml` parser, path traversal validation, out-of-vault runtime state paths |
 | `metis/privacy.py` | Fail-closed `PrivacyGuard` (path boundaries, symlinks/junctions, dot-paths, frontmatter visibility) |
-| `metis/frontmatter.py` | Zero-dependency YAML frontmatter parser |
-| `metis/search.py` | Out-of-vault SQLite FTS5 indexer and token-budgeted tiered retrieval |
+| `metis/frontmatter.py` | Zero-dependency YAML frontmatter parser and `validity: rejected` / `status: rejected` detector |
+| `metis/search.py` | Out-of-vault SQLite FTS5 indexer (`kind: person` `aliases`, rejected filtering), cross-language `--also` merge, and token-budgeted retrieval |
 | `metis/handoff.py` | Scoped `[scope: <project>]` rules filtering, active project detection, and parallel-safe `mind/handoff.md` cards |
 | `metis/checkpoints.py` | On-demand `stream/checkpoints.jsonl` recorder (`metis checkpoint`) and read-only `metis brief` builder |
+| `metis/learn.py` | On-demand `stream/learnings.jsonl` ledger (`metis learn add|list|dismiss`) with secret/private redaction |
 | `metis/tasks.py` | Markdown task engine (`tasks/<id>.md`) with revision optimistic locking, strict evidence validation, and read-only audits |
 | `metis/hooks.py` | Harness-agnostic `SessionStart`, `PreInvocation`, and `Stop` lifecycle core |
 | `metis/adapters/` | Client-specific adapters (`antigravity.py`, `claude.py`, `codex.py`, `hermes.py`, `plain.py`, registry in `__init__.py`) |
@@ -226,9 +247,10 @@ archive_subdir = "compacted"
 | `metis/_io.py` | Same-directory atomic write (`fsync` + `os.replace`) and safe file helpers |
 | `metis/onboarding.py` | Interactive/non-interactive `metis init`, brownfield `--adopt` discovery, and `--dry-run` |
 | `metis/distill.py` | Token-budgeted distillation packet emitter, cursor tracking, and proposal queueing |
-| `metis/proposals.py` | Proposal listing, crash-safe approval, and rejection |
+| `metis/proposals.py` | Proposal listing, crash-safe approval, persistent `## Rejected` history, and rejected-duplicate guard |
 | `metis/compact.py` | Lossless archiving of overflowing `mind/` files and aged `stream/` logs |
 | `metis/lint.py` | 0-token structural vault check (inbox, proposals, broken `[[wikilinks]]`, `wiki/index.md`) |
+| `metis/verify.py` | Strictly read-only memory accuracy audit (broken refs in `mind/` & `tasks/`, closed-task drift, stale `handoff.md`/`state.md`) |
 | `metis/doctor.py` | Strictly read-only end-to-end health, adapter, and FTS5 privacy audit |
 | `metis/maintain.py` | Deterministic zero-LLM orchestrator (`index` -> `compact` -> `doctor` -> queue summary) |
 | `metis/schedule.py` | Read-only scheduler template generator (`hermes`, `cron`, `windows`, `launchd`) |

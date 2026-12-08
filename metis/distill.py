@@ -23,10 +23,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from metis._io import atomic_write_text
 from metis.config import VaultConfig
 from metis.frontmatter import parse_frontmatter
 from metis.lint import _count_pending_proposals
 from metis.privacy import PrivacyGuard
+from metis.proposals import (
+    RejectedProposalError,
+    _find_rejected_section_span,
+    find_matching_rejected_proposal,
+    list_proposals,
+    validate_proposal_quote,
+)
 from metis.search import estimate_tokens, truncate_to_tokens
 
 DISTILL_STATE_FILENAME = "distill-state.json"
@@ -362,12 +370,15 @@ def append_proposal(
     summary: str,
     rationale: str = "",
     source: str = "",
+    quote: str = "",
     now: datetime | None = None,
 ) -> Path:
     """Append a user-approval `- [ ]` proposal into `mind/proposals.md`.
 
-    Enforces the distillation write boundary for configured protected files
-    (`mind/profile.md` and `mind/decisions.md` by default).
+    Enforces:
+    - Distillation write boundary for configured protected files (`profile` / `decisions` by default).
+    - Fail-closed secret rejection on optional verbatim `--quote`.
+    - Duplicate/re-generation guard against previously rejected proposals.
     """
     display_target, _ = _resolve_append_proposal_target(config, target)
 
@@ -375,10 +386,33 @@ def append_proposal(
     if not cleaned_summary:
         raise ValueError("Proposal summary must be a non-empty string.")
 
+    cleaned_quote = validate_proposal_quote(quote)
+
     proposals_path = config.proposals_file
     guard = PrivacyGuard(config)
     if guard.is_private_path(proposals_path):
         raise ValueError("Configured proposals file resolves inside a private path.")
+    if proposals_path.exists() or proposals_path.is_symlink():
+        if proposals_path.is_dir():
+            raise ValueError("Configured proposals path is a directory, expected Markdown file.")
+        if guard.is_private_file(proposals_path):
+            raise ValueError("Configured proposals file is private or unreadable.")
+
+    existing_rejected = find_matching_rejected_proposal(
+        config,
+        target=display_target,
+        summary=cleaned_summary,
+    )
+    if existing_rejected is not None:
+        when = existing_rejected.rejected_at or "unknown"
+        why = existing_rejected.rejected_reason or "no reason given"
+        raise RejectedProposalError(
+            f"Proposal matches previously rejected proposal {existing_rejected.id} "
+            f"(rejected_at={when}; reason={why}); refusing to re-propose.",
+            existing_id=existing_rejected.id,
+            rejected_at=existing_rejected.rejected_at,
+            rejected_reason=existing_rejected.rejected_reason,
+        )
 
     proposals_path.parent.mkdir(parents=True, exist_ok=True)
     ts = (now if now is not None else datetime.now(timezone.utc)).strftime("%Y-%m-%d")
@@ -388,14 +422,33 @@ def append_proposal(
         meta_bits.append(f"rationale: {' '.join(rationale.strip().split())}")
     if source.strip():
         meta_bits.append(f"source: {' '.join(source.strip().split())}")
+    if cleaned_quote:
+        meta_bits.append(f"quote: {json.dumps(cleaned_quote, ensure_ascii=False)}")
     meta_suffix = f" _({'; '.join(meta_bits)})_"
 
-    line = f"- [ ] `[{display_target}]` {cleaned_summary}{meta_suffix}\n"
-    needs_header = not proposals_path.exists() or proposals_path.stat().st_size == 0
-    with proposals_path.open("a", encoding="utf-8") as fh:
-        if needs_header:
-            fh.write("# Pending Proposals\n\n")
-        fh.write(line)
+    line = f"- [ ] `[{display_target}]` {cleaned_summary}{meta_suffix}"
+
+    if not proposals_path.exists() or proposals_path.stat().st_size == 0:
+        atomic_write_text(proposals_path, f"# Pending Proposals\n\n{line}\n")
+        return proposals_path
+
+    raw_existing = proposals_path.read_text(encoding="utf-8")
+    normalized = raw_existing.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    lines = normalized.split("\n")
+    if lines and lines[-1] == "":
+        lines = lines[:-1]
+
+    rejected_span = _find_rejected_section_span(lines)
+    if rejected_span is not None:
+        heading_idx, _ = rejected_span
+        insert_at = heading_idx
+        while insert_at > 0 and not lines[insert_at - 1].strip():
+            insert_at -= 1
+        new_lines = [*lines[:insert_at], line, "", *lines[heading_idx:]]
+        atomic_write_text(proposals_path, "\n".join(new_lines).rstrip("\n") + "\n")
+    else:
+        base = normalized.rstrip("\n")
+        atomic_write_text(proposals_path, f"{base}\n{line}\n")
 
     return proposals_path
 
@@ -456,6 +509,16 @@ def render_distill_prompt(bundle: DistillBundle, config: VaultConfig) -> str:
         lines.extend(["", f"## Current `{memory_rel}`", bundle.existing_memory])
     if bundle.existing_state:
         lines.extend(["", f"## Current `{state_rel}`", bundle.existing_state])
+
+    try:
+        rejected_items = list_proposals(config, status="rejected")
+    except ValueError:
+        rejected_items = []
+    if rejected_items:
+        lines.extend(["", "## Previously Rejected Proposals (Do Not Re-Propose)"])
+        for rej in rejected_items[:20]:
+            reason_part = f" — reason: {rej.rejected_reason}" if rej.rejected_reason else ""
+            lines.append(f"- `[{rej.target or 'untargeted'}]` {rej.summary}{reason_part}")
 
     if not bundle.items:
         lines.extend(["", "## Pending Material", "No new or modified inbox/stream notes since last distill."])

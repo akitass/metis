@@ -101,15 +101,17 @@ Başka bir istemci mi eklemek istiyorsun? Tüm adaptörler `metis/adapters/` alt
 | --- | --- |
 | `metis init [--adopt]` | Yeni kasa açar veya mevcut Obsidian kasasını zarar vermeden bağlar |
 | `metis setup --adapter <ad>` | `claude`, `codex`, `antigravity`, `hermes` veya `all` hook'larını kurar |
-| `metis search "<sorgu>"` | Kasa dışındaki SQLite FTS5 indeksinde herkese açık notları arar |
-| `metis proposals list \| approve <id>` | Ajanların korunan dosyalar için önerdiği değişiklikleri inceler ve onaylar |
+| `metis search "<sorgu>" [--also "<alt>"]` | SQLite FTS5 üzerinden herkese açık notları (`kind: person` `aliases` dahil) ve opsiyonel çapraz dil terimlerini arar |
+| `metis proposals add \| list \| approve \| reject` | Korunan dosya güncellemelerini (`--quote` ile) kuyruğa ekler, inceler, onaylar veya kalıcı reddedilmiş izle reddeder |
+| `metis learn add \| list \| dismiss` | Henüz `wiki/` notu olmaya hazır olmayan öğrenim adaylarını `stream/learnings.jsonl` defterinde tutar |
 | `metis checkpoint` / `metis brief` | Kaynak bağlantılı iş checkpoint'leri kaydeder (`stream/checkpoints.jsonl`) ve son işler, handoff ile açık görev özetini verir |
 | `metis task create\|update\|list\|show` | `tasks/` altında revizyon kilidi ve opsiyonel sıkı kanıt doğrulamalı Markdown görevleri yönetir |
+| `metis verify` | Salt-okunur hafıza doğruluk denetimi (`mind/` & `tasks/` kırık linkleri, kapanmış görev tutarsızlıkları, bayat `handoff.md`/`state.md`) |
 | `metis maintain` | İndeks tazeleme + kayıpsız compact + salt-okunur sağlık kontrolü çalıştırır |
 | `metis schedule --format hermes\|cron\|windows\|launchd` | Kopyala-yapıştır bakım şablonu üretir (işletim sistemi zamanlayıcısına dokunmaz) |
 | `metis doctor --strict` | Config, hook'lar, gizlilik sınırları ve indeks sağlığını salt-okunur denetler |
 
-Tüm 27 komut, `config.toml` ayarları, `sha256` güvenli not düzenleme ve mimari ayrıntılar için [docs/REFERENCE.md](docs/REFERENCE.md) dosyasına bakabilirsin.
+Tüm 32 komut, `config.toml` ayarları, `sha256` güvenli not düzenleme ve mimari ayrıntılar için [docs/REFERENCE.md](docs/REFERENCE.md) dosyasına bakabilirsin. ChatGPT, Claude veya Gemini'deki mevcut hafızanı taşımak için bkz. [docs/MIGRATION.md](docs/MIGRATION.md).
 
 ---
 

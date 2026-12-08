@@ -14,6 +14,7 @@ Design invariants:
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -25,6 +26,7 @@ from metis.config import ConfigError, VaultConfig
 from metis.privacy import PrivacyGuard
 
 VALID_PROPOSAL_STATUSES = ("pending", "approved", "rejected", "all")
+REJECTED_SECTION_HEADING = "## Rejected"
 
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _TASK_LINE_RE = re.compile(r"^(\s*)([-*])\s+\[([ xX-])\]\s+(.+?)\s*$")
@@ -32,9 +34,23 @@ _PENDING_LINE_RE = re.compile(r"^(\s*)[-*]\s+\[\s\]\s+(.*)$")
 _ACTION_TAG_RE = re.compile(r"\s+_\[(approved|rejected):([^\]]*)\]_?$", re.IGNORECASE)
 _TARGET_PREFIX_RE = re.compile(r"^(?:`\[([^\[\]`]+)\]`|\[([^\[\]]+)\])\s+(.+)$")
 _DATE_META_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:\s*;\s*(.*))?$")
-_META_KEY_HINT_RE = re.compile(r"(?:^|;\s*)(?:rationale|source)\s*:", re.IGNORECASE)
-_META_SPLIT_RE = re.compile(r"\s*;\s*(?=(?:rationale|source)\s*:)", re.IGNORECASE)
+_META_KEY_HINT_RE = re.compile(r"(?:^|;\s*)(?:rationale|source|quote)\s*:", re.IGNORECASE)
+_META_SPLIT_RE = re.compile(r"\s*;\s*(?=(?:rationale|source|quote)\s*:)", re.IGNORECASE)
+_REJECTED_PAYLOAD_RE = re.compile(r"^([^;]+?)(?:\s*;\s*reason\s*:\s*(.*))?$", re.IGNORECASE)
+_REJECTED_HEADING_RE = re.compile(r"^##\s+rejected\s*$", re.IGNORECASE)
+_H2_HEADING_RE = re.compile(r"^##\s+")
+_NORM_NONWORD_RE = re.compile(r"[^\w]+", re.UNICODE)
 _NAMED_TARGETS = ("profile", "decisions", "memory", "state", "rules", "handoff")
+
+
+class RejectedProposalError(ValueError):
+    """Raised when a new proposal duplicates a previously rejected proposal."""
+
+    def __init__(self, message: str, *, existing_id: str = "", rejected_at: str = "", rejected_reason: str = "") -> None:
+        self.existing_id = existing_id
+        self.rejected_at = rejected_at
+        self.rejected_reason = rejected_reason
+        super().__init__(message)
 
 
 @dataclass(frozen=True)
@@ -51,6 +67,9 @@ class Proposal:
     created_date: str
     line_no: int
     raw_line: str
+    quote: str = ""
+    rejected_at: str = ""
+    rejected_reason: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -61,7 +80,10 @@ class Proposal:
             "summary": self.summary,
             "rationale": self.rationale,
             "source": self.source,
+            "quote": self.quote,
             "created_date": self.created_date,
+            "rejected_at": self.rejected_at,
+            "rejected_reason": self.rejected_reason,
             "line_no": self.line_no,
             "raw_line": self.raw_line,
         }
@@ -79,6 +101,7 @@ class ProposalActionResult:
     target_updated: bool = False
     proposals_updated: bool = False
     reason: str = ""
+    rejected_at: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -90,6 +113,8 @@ class ProposalActionResult:
             "target_updated": self.target_updated,
             "proposals_updated": self.proposals_updated,
             "reason": self.reason,
+            "rejected_reason": self.reason,
+            "rejected_at": self.rejected_at,
         }
 
 
@@ -128,30 +153,112 @@ def _mask_non_proposal_regions(lines: list[str]) -> list[str]:
     return comment_masked
 
 
-def _extract_distill_metadata(body: str) -> tuple[str, str, str, str]:
-    """Extract `(core_body, created_date, rationale, source)` from proposal body."""
+def normalize_proposal_summary(text: str) -> str:
+    """Normalize a proposal summary for duplicate / rejected-memory matching."""
+    if not isinstance(text, str):
+        return ""
+    return _NORM_NONWORD_RE.sub(" ", text.casefold()).strip()
+
+
+def canonical_proposal_target(config: VaultConfig, target: str) -> str:
+    """Normalize a proposal target (shorthand or relative path) to a canonical lowercase key."""
+    cleaned = (target or "").strip().replace("\\", "/")
+    if not cleaned:
+        return ""
+    lowered = cleaned.lower()
+    root = config.vault_root.resolve()
+    named_map = {
+        "profile": config.profile_file,
+        "decisions": config.decisions_file,
+        "memory": config.memory_file,
+        "state": config.state_file,
+        "rules": config.rules_file,
+        "handoff": config.handoff_file,
+    }
+    if lowered in named_map:
+        try:
+            return rel_posix(named_map[lowered], root).lower()
+        except ValueError:
+            return lowered
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned.strip("/").lower()
+
+
+def validate_proposal_quote(quote: str) -> str:
+    """Validate and normalize an optional verbatim user quote (fail-closed on secrets)."""
+    if not quote:
+        return ""
+    if not isinstance(quote, str):
+        raise ValueError("Proposal quote must be a string.")
+    if "\x00" in quote:
+        raise ValueError("Proposal quote contains invalid NUL characters.")
+    from metis.checkpoints import redact_secrets
+
+    if redact_secrets(quote)[1] > 0:
+        raise ValueError(
+            "Proposal quote appears to contain a secret or credential and was rejected (fail-closed)."
+        )
+    cleaned = " ".join(quote.strip().split())
+    if not cleaned:
+        return ""
+    if redact_secrets(cleaned)[1] > 0:
+        raise ValueError(
+            "Proposal quote appears to contain a secret or credential and was rejected (fail-closed)."
+        )
+    return cleaned
+
+
+def _unquote_meta_value(raw: str) -> str:
+    stripped = raw.strip()
+    if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':
+        try:
+            decoded = json.loads(stripped)
+            if isinstance(decoded, str):
+                return decoded
+        except (json.JSONDecodeError, ValueError):
+            return stripped[1:-1]
+    return stripped
+
+
+def _extract_distill_metadata(body: str) -> tuple[str, str, str, str, str]:
+    """Extract `(core_body, created_date, rationale, source, quote)` from proposal body."""
     cleaned = body.strip()
     if not cleaned.endswith(")_"):
-        return cleaned, "", "", ""
+        return cleaned, "", "", "", ""
 
-    idx = cleaned.rfind(" _(")
-    if idx == -1:
-        return cleaned, "", "", ""
+    # Scan ` _(` occurrences from left-to-right/right-to-left to find the outermost valid metadata block
+    # (so an embedded ` _(` inside a quoted string never breaks parsing).
+    search_end = len(cleaned)
+    chosen_idx = -1
+    chosen_inner = ""
+    chosen_date_match: re.Match[str] | None = None
+    while True:
+        idx = cleaned.rfind(" _(", 0, search_end)
+        if idx == -1:
+            break
+        inner = cleaned[idx + 3 : -2].strip()
+        date_match = _DATE_META_RE.match(inner)
+        if date_match or _META_KEY_HINT_RE.search(inner):
+            chosen_idx = idx
+            chosen_inner = inner
+            chosen_date_match = date_match
+            break
+        search_end = idx
 
-    inner = cleaned[idx + 3 : -2].strip()
-    date_match = _DATE_META_RE.match(inner)
-    if not date_match and not _META_KEY_HINT_RE.search(inner):
-        return cleaned, "", "", ""
+    if chosen_idx == -1:
+        return cleaned, "", "", "", ""
 
-    core_body = cleaned[:idx].strip()
+    core_body = cleaned[:chosen_idx].strip()
     created_date = ""
-    rest_meta = inner
-    if date_match:
-        created_date = date_match.group(1)
-        rest_meta = (date_match.group(2) or "").strip()
+    rest_meta = chosen_inner
+    if chosen_date_match:
+        created_date = chosen_date_match.group(1)
+        rest_meta = (chosen_date_match.group(2) or "").strip()
 
     rationale = ""
     source = ""
+    quote = ""
     if rest_meta:
         for part in _META_SPLIT_RE.split(rest_meta):
             piece = part.strip()
@@ -162,8 +269,23 @@ def _extract_distill_metadata(body: str) -> tuple[str, str, str, str]:
                 rationale = piece.split(":", 1)[1].strip()
             elif lowered.startswith("source:"):
                 source = piece.split(":", 1)[1].strip()
+            elif lowered.startswith("quote:"):
+                quote = _unquote_meta_value(piece.split(":", 1)[1])
 
-    return core_body, created_date, rationale, source
+    return core_body, created_date, rationale, source, quote
+
+
+def _parse_rejected_action_payload(payload: str) -> tuple[str, str]:
+    """Extract `(rejected_at, rejected_reason)` from `_[rejected: ...]_` payload."""
+    cleaned = (payload or "").strip()
+    if not cleaned:
+        return "", ""
+    match = _REJECTED_PAYLOAD_RE.match(cleaned)
+    if not match:
+        return cleaned, ""
+    rejected_at = match.group(1).strip()
+    rejected_reason = (match.group(2) or "").strip()
+    return rejected_at, rejected_reason
 
 
 def _parse_target_and_summary(core_body: str) -> tuple[str, str]:
@@ -217,9 +339,11 @@ def _parse_proposals_text(raw_text: str) -> list[Proposal]:
         body = match.group(4).strip()
 
         action_kind: str | None = None
+        action_payload = ""
         action_match = _ACTION_TAG_RE.search(body)
         if action_match:
             action_kind = action_match.group(1).lower()
+            action_payload = action_match.group(2).strip()
             body = body[: action_match.start()].strip()
 
         if marker == "-":
@@ -233,7 +357,12 @@ def _parse_proposals_text(raw_text: str) -> list[Proposal]:
         else:
             status = "pending"
 
-        core_body, created_date, rationale, source = _extract_distill_metadata(body)
+        rejected_at = ""
+        rejected_reason = ""
+        if status == "rejected" and action_kind == "rejected":
+            rejected_at, rejected_reason = _parse_rejected_action_payload(action_payload)
+
+        core_body, created_date, rationale, source, quote = _extract_distill_metadata(body)
         target, summary = _parse_target_and_summary(core_body)
         if not summary:
             continue
@@ -257,10 +386,42 @@ def _parse_proposals_text(raw_text: str) -> list[Proposal]:
                 created_date=created_date,
                 line_no=idx + 1,
                 raw_line=raw_lines[idx],
+                quote=quote,
+                rejected_at=rejected_at,
+                rejected_reason=rejected_reason,
             )
         )
 
     return proposals
+
+
+def find_matching_rejected_proposal(
+    config: VaultConfig,
+    *,
+    target: str,
+    summary: str,
+) -> Proposal | None:
+    """Return an existing rejected proposal matching normalized `(target, summary)`, or None."""
+    norm_summary = normalize_proposal_summary(summary)
+    if not norm_summary:
+        return None
+    norm_target = canonical_proposal_target(config, target)
+
+    guard = PrivacyGuard(config)
+    proposals_path = _assert_proposals_file_public(config, guard)
+    if not proposals_path.exists():
+        return None
+
+    raw_text = proposals_path.read_text(encoding="utf-8")
+    for item in _parse_proposals_text(raw_text):
+        if item.status != "rejected":
+            continue
+        if normalize_proposal_summary(item.summary) != norm_summary:
+            continue
+        item_target = canonical_proposal_target(config, item.target)
+        if not norm_target or not item_target or item_target == norm_target:
+            return item
+    return None
 
 
 def list_proposals(config: VaultConfig, *, status: str = "pending") -> list[Proposal]:
@@ -457,6 +618,74 @@ def _update_single_proposal_line(
     return updated
 
 
+def _find_rejected_section_span(lines: list[str]) -> tuple[int, int] | None:
+    """Return `(heading_idx, section_end_idx)` for an unfenced `## Rejected` section, or None."""
+    masked = _mask_non_proposal_regions(lines)
+    start_idx: int | None = None
+    for idx, masked_line in enumerate(masked):
+        if _REJECTED_HEADING_RE.match(masked_line.strip()):
+            start_idx = idx
+            break
+    if start_idx is None:
+        return None
+    end_idx = len(lines)
+    for idx in range(start_idx + 1, len(lines)):
+        if _H2_HEADING_RE.match(masked[idx].strip()):
+            end_idx = idx
+            break
+    return start_idx, end_idx
+
+
+def _move_pending_line_to_rejected_section(
+    proposals_text: str,
+    *,
+    line_no: int,
+    suffix_tag: str,
+) -> str:
+    """Remove pending line `line_no` and append its `- [-]` record under `## Rejected`."""
+    normalized = proposals_text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    lines = normalized.split("\n")
+    if lines and lines[-1] == "":
+        lines = lines[:-1]
+    idx = line_no - 1
+    if idx < 0 or idx >= len(lines):
+        raise ValueError(f"Proposal line number {line_no} is out of range.")
+
+    old_line = lines[idx]
+    match = _PENDING_LINE_RE.match(old_line)
+    if not match:
+        raise ValueError(f"Line {line_no} is not an editable pending proposal item.")
+
+    indent = match.group(1)
+    original_body = match.group(2).rstrip()
+    rejected_line = f"{indent}- [-] {original_body} {suffix_tag}"
+
+    # Remove the original pending line cleanly without leaving extra blank runs.
+    remaining = lines[:idx] + lines[idx + 1 :]
+    if idx < len(remaining) and idx > 0 and not remaining[idx].strip() and not remaining[idx - 1].strip():
+        remaining.pop(idx)
+
+    span = _find_rejected_section_span(remaining)
+    if span is not None:
+        heading_idx, end_idx = span
+        insert_at = end_idx
+        while insert_at > heading_idx + 1 and not remaining[insert_at - 1].strip():
+            insert_at -= 1
+        if insert_at == heading_idx + 1:
+            remaining[insert_at:insert_at] = ["", rejected_line]
+        else:
+            remaining.insert(insert_at, rejected_line)
+    else:
+        while remaining and not remaining[-1].strip():
+            remaining.pop()
+        if remaining:
+            remaining.append("")
+        remaining.extend([REJECTED_SECTION_HEADING, "", rejected_line])
+
+    updated = "\n".join(remaining).rstrip("\n") + "\n"
+    return updated
+
+
 def approve_proposal(
     config: VaultConfig,
     identifier: str,
@@ -496,6 +725,8 @@ def approve_proposal(
         meta_parts.append(f"rationale: {proposal.rationale}")
     if source_attr:
         meta_parts.append(f"source: {source_attr}")
+    if proposal.quote:
+        meta_parts.append(f"quote: {json.dumps(proposal.quote, ensure_ascii=False)}")
 
     marker = f"<!-- metis-proposal:{proposal.id} -->"
     entry_line = f"- {proposal.summary} _({'; '.join(meta_parts)})_ {marker}"
@@ -585,7 +816,8 @@ def reject_proposal(
             already_processed=True,
             target_updated=False,
             proposals_updated=False,
-            reason=clean_reason,
+            reason=proposal.rejected_reason or clean_reason,
+            rejected_at=proposal.rejected_at,
         )
 
     ts = (now if now is not None else datetime.now(timezone.utc)).strftime("%Y-%m-%d")
@@ -594,10 +826,9 @@ def reject_proposal(
         if clean_reason
         else f"_[rejected: {ts}]_"
     )
-    updated_proposals_text = _update_single_proposal_line(
+    updated_proposals_text = _move_pending_line_to_rejected_section(
         proposals_text,
         line_no=proposal.line_no,
-        new_prefix="- [-]",
         suffix_tag=tag,
     )
     atomic_write_text(proposals_path, updated_proposals_text)
@@ -616,6 +847,7 @@ def reject_proposal(
         target_updated=False,
         proposals_updated=True,
         reason=clean_reason,
+        rejected_at=ts,
     )
 
 
@@ -638,6 +870,12 @@ def format_proposals_list(proposals: list[Proposal], *, status: str = "pending")
             details.append(f"rationale={item.rationale}")
         if item.source:
             details.append(f"source={item.source}")
+        if item.quote:
+            details.append(f"quote={json.dumps(item.quote, ensure_ascii=False)}")
+        if item.rejected_at:
+            details.append(f"rejected_at={item.rejected_at}")
+        if item.rejected_reason:
+            details.append(f"rejected_reason={item.rejected_reason}")
         if details:
             lines.append(f"    {' | '.join(details)}")
     return "\n".join(lines)
