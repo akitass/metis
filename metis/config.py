@@ -77,6 +77,13 @@ class PrivacyConfig:
 
 
 @dataclass(frozen=True)
+class ProposalsConfig:
+    """Approval-gate configuration for `mind/proposals.md`."""
+
+    protected_files: tuple[str, ...] | None = None
+
+
+@dataclass(frozen=True)
 class RetrievalConfig:
     """Local search and token budget configuration."""
 
@@ -108,6 +115,7 @@ class VaultConfig:
     mind_files: MindFiles = MindFiles()
     wiki_files: WikiFiles = WikiFiles()
     privacy: PrivacyConfig = PrivacyConfig()
+    proposals: ProposalsConfig = ProposalsConfig()
     retrieval: RetrievalConfig = RetrievalConfig()
     compact: CompactConfig = CompactConfig()
 
@@ -228,6 +236,82 @@ class VaultConfig:
             if resolved not in paths:
                 paths.append(resolved)
         return tuple(paths)
+
+    @property
+    def protected_file_paths(self) -> tuple[Path, ...]:
+        """Resolved paths gated behind `mind/proposals.md` approval."""
+        if self.proposals.protected_files is None:
+            raw_items = (self.profile_file, self.decisions_file)
+            deduped: list[Path] = []
+            for path in raw_items:
+                if path not in deduped:
+                    deduped.append(path)
+            return tuple(deduped)
+
+        root = self.vault_root.resolve()
+        proposals_rel_lower = self.proposals_file.relative_to(root).as_posix().lower()
+        private_prefixes = tuple(
+            p.relative_to(root).as_posix().lower() for p in self.private_paths
+        )
+
+        deduped = []
+        seen_lower: set[str] = set()
+        for rel in self.proposals.protected_files:
+            if any(ch in rel for ch in ("\x00", "\r", "\n", ":")):
+                raise ConfigError(
+                    f"Configuration field 'proposals.protected_files' contains invalid characters: {rel!r}"
+                )
+            cleaned = rel.strip().replace("\\", "/")
+            parts = [part for part in cleaned.split("/") if part and part != "."]
+            if not parts:
+                raise ConfigError(
+                    f"Configuration field 'proposals.protected_files' must name a '.md' file: {rel!r}"
+                )
+            for part in parts:
+                if part.startswith("."):
+                    raise ConfigError(
+                        f"Configuration field 'proposals.protected_files' cannot target hidden paths: {rel!r}"
+                    )
+                if part.endswith((".", " ")):
+                    raise ConfigError(
+                        f"Configuration field 'proposals.protected_files' contains invalid trailing dot/space: {rel!r}"
+                    )
+            if not parts[-1].lower().endswith(".md"):
+                raise ConfigError(
+                    f"Configuration field 'proposals.protected_files' must target a '.md' file: {rel!r}"
+                )
+
+            resolved = _resolve_within_root(
+                self.vault_root,
+                rel,
+                label="proposals.protected_files",
+            )
+            rel_posix_lower = resolved.relative_to(root).as_posix().lower()
+            if rel_posix_lower == proposals_rel_lower:
+                raise ConfigError(
+                    "Configuration field 'proposals.protected_files' cannot include the proposals file itself."
+                )
+            if any(
+                rel_posix_lower == prefix or rel_posix_lower.startswith(f"{prefix}/")
+                for prefix in private_prefixes
+            ):
+                raise ConfigError(
+                    f"Configuration field 'proposals.protected_files' cannot target a private path: {rel!r}"
+                )
+            if resolved.is_dir():
+                raise ConfigError(
+                    f"Configuration field 'proposals.protected_files' points to a directory, expected '.md' file: {rel!r}"
+                )
+            if rel_posix_lower not in seen_lower:
+                seen_lower.add(rel_posix_lower)
+                deduped.append(resolved)
+        return tuple(deduped)
+
+    @property
+    def protected_files(self) -> tuple[str, ...]:
+        """Normalized vault-relative POSIX paths for all configured protected files."""
+        root = self.vault_root.resolve()
+        return tuple(p.relative_to(root).as_posix() for p in self.protected_file_paths)
 
     @property
     def runtime_state_dir(self) -> Path:
@@ -420,6 +504,7 @@ def load_config(
     mind_tbl = _get_table(raw, "mind_files")
     wiki_tbl = _get_table(raw, "wiki_files")
     privacy_tbl = _get_table(raw, "privacy")
+    proposals_tbl = _get_table(raw, "proposals")
     retrieval_tbl = _get_table(raw, "retrieval")
     compact_tbl = _get_table(raw, "compact")
 
@@ -471,6 +556,17 @@ def load_config(
         private_visibility_values=vis_normalized,
     )
 
+    if "protected_files" in proposals_tbl:
+        raw_protected: tuple[str, ...] | None = _get_str_list(
+            proposals_tbl,
+            "protected_files",
+            (),
+            section="proposals",
+        )
+    else:
+        raw_protected = None
+    proposals = ProposalsConfig(protected_files=raw_protected)
+
     retrieval = RetrievalConfig(
         max_tokens=_get_positive_int(
             retrieval_tbl, "max_tokens", DEFAULT_MAX_TOKENS, section="retrieval"
@@ -520,6 +616,7 @@ def load_config(
         mind_files=mind_files,
         wiki_files=wiki_files,
         privacy=privacy,
+        proposals=proposals,
         retrieval=retrieval,
         compact=compact,
     )
@@ -548,6 +645,7 @@ def _validate_all_paths(config: VaultConfig) -> None:
         config.proposals_file,
         config.wiki_index_file,
         config.private_paths,
+        config.protected_file_paths,
     )
 
 
@@ -588,6 +686,10 @@ def render_default_config_toml(
     p = paths or VaultPaths()
     m = MindFiles()
     w = WikiFiles()
+    protected_toml = ", ".join(
+        _toml_quote(item)
+        for item in (f"{p.mind}/{m.profile}", f"{p.mind}/{m.decisions}")
+    )
     return "\n".join(
         [
             "# Metis Vault Configuration",
@@ -624,6 +726,10 @@ def render_default_config_toml(
             "# Extra vault-relative paths excluded from hooks, search, lint, and distillation.",
             "exclude_paths = []",
             'private_visibility_values = ["private"]',
+            "",
+            "[proposals]",
+            "# Vault-relative files gated behind mind/proposals.md approval (blocked from direct writes).",
+            f"protected_files = [{protected_toml}]",
             "",
             "[retrieval]",
             f"max_tokens = {DEFAULT_MAX_TOKENS}",

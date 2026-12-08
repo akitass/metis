@@ -126,22 +126,23 @@ def _rel_posix(path: Path, root: Path) -> str:
 
 
 def is_protected_distill_target(config: VaultConfig, path: str | Path) -> bool:
-    """Return True if `path` is a protected mind file (`profile.md` or `decisions.md`).
+    """Return True if `path` matches any configured protected file (`proposals.protected_files`).
 
-    Automated distillation must never overwrite these files directly; proposed
-    changes must go through `mind/proposals.md`.
+    Automated distillation and default note writes must never overwrite these files
+    directly; proposed changes must go through `mind/proposals.md`.
     """
     raw = Path(path)
-    candidate = (
-        raw.resolve()
-        if raw.is_absolute()
-        else (config.vault_root.resolve() / raw).resolve()
-    )
-    protected = (
-        config.profile_file.resolve(),
-        config.decisions_file.resolve(),
-    )
-    return candidate in protected
+    root = config.vault_root.resolve()
+    candidate = raw.resolve() if raw.is_absolute() else (root / raw).resolve()
+    protected_paths = tuple(p.resolve() for p in config.protected_file_paths)
+    if candidate in protected_paths:
+        return True
+    try:
+        cand_rel = candidate.relative_to(root).as_posix().lower()
+        protected_rels = {p.relative_to(root).as_posix().lower() for p in protected_paths}
+        return cand_rel in protected_rels
+    except (OSError, ValueError):
+        return False
 
 
 def _scan_public_sources(
@@ -292,6 +293,66 @@ def mark_distilled(
     }
 
 
+def _resolve_append_proposal_target(config: VaultConfig, target: str) -> tuple[str, Path]:
+    """Validate and resolve a proposal target against configured `protected_files`."""
+    if not isinstance(target, str) or not target.strip():
+        raise ValueError("Proposal target must be a non-empty string.")
+
+    cleaned = target.strip().replace("\\", "/")
+    lowered = cleaned.lower()
+    named_map = {
+        "profile": config.profile_file,
+        "decisions": config.decisions_file,
+        "memory": config.memory_file,
+        "state": config.state_file,
+    }
+    if lowered in named_map:
+        resolved = named_map[lowered]
+        display_target = lowered
+    else:
+        if any(ch in target for ch in ("\x00", "\r", "\n", ":")):
+            raise ValueError(f"Proposal target contains invalid characters: {target!r}")
+        candidate = Path(cleaned)
+        if candidate.is_absolute() or cleaned.startswith("/") or bool(candidate.anchor):
+            raise ValueError(f"Proposal target must be vault-relative, got: {target!r}")
+        if ".." in candidate.parts:
+            raise ValueError(f"Proposal target must not contain '..': {target!r}")
+        while cleaned.startswith("./"):
+            cleaned = cleaned[2:]
+        parts = [part for part in cleaned.split("/") if part]
+        if not parts or not parts[-1].lower().endswith(".md"):
+            raise ValueError(
+                f"Proposal target must be a protected mind shorthand or vault-relative '.md' path, got: {target!r}"
+            )
+        for part in parts:
+            if part.startswith("."):
+                raise ValueError(f"Proposal target cannot point inside hidden paths: {target!r}")
+            if part.endswith((".", " ")):
+                raise ValueError(f"Proposal target contains invalid trailing dot/space: {target!r}")
+        resolved = config.resolve_vault_path(cleaned)
+        display_target = _rel_posix(resolved, config.vault_root)
+
+    if resolved.resolve() == config.proposals_file.resolve():
+        raise ValueError("Proposal target cannot be the proposals file itself.")
+
+    guard = PrivacyGuard(config)
+    if guard.is_private_path(resolved) or guard.is_hidden_path(resolved):
+        raise ValueError(f"Proposal target resolves inside a private or hidden path: {target!r}")
+    if resolved.exists() or resolved.is_symlink():
+        if resolved.is_dir():
+            raise ValueError(f"Proposal target points to a directory: {target!r}")
+        if guard.is_private_file(resolved):
+            raise ValueError(f"Proposal target is private or unreadable: {target!r}")
+
+    if not is_protected_distill_target(config, resolved):
+        configured = ", ".join(config.protected_files) if config.protected_files else "(none)"
+        raise ValueError(
+            f"Proposal target {target!r} is not in configured protected_files ({configured})."
+        )
+
+    return display_target, resolved
+
+
 def append_proposal(
     config: VaultConfig,
     *,
@@ -303,14 +364,10 @@ def append_proposal(
 ) -> Path:
     """Append a user-approval `- [ ]` proposal into `mind/proposals.md`.
 
-    Enforces the distillation write boundary for protected mind files
-    (`profile` and `decisions`).
+    Enforces the distillation write boundary for configured protected files
+    (`mind/profile.md` and `mind/decisions.md` by default).
     """
-    normalized_target = target.strip().lower()
-    if normalized_target not in ALLOWED_PROPOSAL_TARGETS:
-        raise ValueError(
-            f"Proposal target must be one of {ALLOWED_PROPOSAL_TARGETS}, got: {target!r}"
-        )
+    display_target, _ = _resolve_append_proposal_target(config, target)
 
     cleaned_summary = " ".join(summary.strip().split())
     if not cleaned_summary:
@@ -331,7 +388,7 @@ def append_proposal(
         meta_bits.append(f"source: {' '.join(source.strip().split())}")
     meta_suffix = f" _({'; '.join(meta_bits)})_"
 
-    line = f"- [ ] `[{normalized_target}]` {cleaned_summary}{meta_suffix}\n"
+    line = f"- [ ] `[{display_target}]` {cleaned_summary}{meta_suffix}\n"
     needs_header = not proposals_path.exists() or proposals_path.stat().st_size == 0
     with proposals_path.open("a", encoding="utf-8") as fh:
         if needs_header:
@@ -349,20 +406,37 @@ def render_distill_prompt(bundle: DistillBundle, config: VaultConfig) -> str:
     memory_rel = _rel_posix(config.memory_file, root)
     state_rel = _rel_posix(config.state_file, root)
     archive_rel = _rel_posix(config.archive_dir, root)
-    profile_rel = _rel_posix(config.profile_file, root)
-    decisions_rel = _rel_posix(config.decisions_file, root)
     proposals_rel = _rel_posix(config.proposals_file, root)
+    protected_list = config.protected_files
+
+    allowed_targets = [f"`{wiki_rel}/` pages + `{wiki_index_rel}`"]
+    if not is_protected_distill_target(config, config.memory_file):
+        allowed_targets.append(f"concise `{memory_rel}`")
+    if not is_protected_distill_target(config, config.state_file):
+        allowed_targets.append(f"`{state_rel}`")
+    allowed_writes_str = ", ".join(allowed_targets)
+
+    if protected_list:
+        protected_md = ", ".join(f"`{rel}`" for rel in protected_list)
+        write_boundary_line = (
+            f"- **Write boundary:** NEVER edit protected files ({protected_md}) directly. "
+            f"Queue any proposed updates as `- [ ]` items in `{proposals_rel}` "
+            "(or run `metis distill propose --target <target> --summary ...`)."
+        )
+    else:
+        write_boundary_line = (
+            f"- **Write boundary:** No `protected_files` are configured; "
+            f"you may still queue uncertain updates in `{proposals_rel}`."
+        )
 
     lines = [
         f"# Metis Distill Packet — {config.vault_name}",
         "",
         "## Rules (Invariants)",
         f"- Write note bodies in the vault's natural language (`{config.language}`); keep system/file names English.",
-        f"- Allowed writes: `{wiki_rel}/` pages + `{wiki_index_rel}`, concise `{memory_rel}`, and `{state_rel}`.",
+        f"- Allowed writes: {allowed_writes_str}.",
         f"- Never permanently delete user notes; move processed inbox items to `{archive_rel}/`.",
-        f"- **Write boundary:** NEVER edit `{profile_rel}` or `{decisions_rel}` directly. "
-        f"Queue any proposed profile/decision updates as `- [ ]` items in `{proposals_rel}` "
-        "(or run `metis distill propose --target profile|decisions --summary ...`).",
+        write_boundary_line,
         "- **Privacy boundary:** Never read, reference, or copy anything from private paths or `visibility: private` notes.",
         "- After distilling, run `metis distill mark-done`, `metis index`, and `metis doctor`.",
         "",

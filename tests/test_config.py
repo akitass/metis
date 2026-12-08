@@ -212,6 +212,10 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(parsed["vault"]["language"], "tr")
         self.assertEqual(parsed["assistant"]["name"], "Atlas")
         self.assertEqual(parsed["paths"]["inbox"], "00-inbox")
+        self.assertEqual(
+            parsed["proposals"]["protected_files"],
+            ["mind/profile.md", "mind/decisions.md"],
+        )
         self.assertEqual(parsed["retrieval"]["max_tokens"], DEFAULT_MAX_TOKENS)
         self.assertEqual(
             parsed["retrieval"]["pre_invocation_max_tokens"],
@@ -281,6 +285,91 @@ class TestConfig(unittest.TestCase):
                 )
                 with self.assertRaises(ConfigError):
                     load_config(vault)
+
+    def test_protected_files_defaults_custom_overrides_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            vault.mkdir()
+
+            # 1) Missing config.toml -> defaults to mind/profile.md and mind/decisions.md.
+            cfg_default = load_config(vault)
+            self.assertEqual(cfg_default.protected_files, ("mind/profile.md", "mind/decisions.md"))
+            self.assertEqual(
+                cfg_default.protected_file_paths,
+                (cfg_default.profile_file, cfg_default.decisions_file),
+            )
+
+            # 2) Legacy v0.3.0 config with custom mind paths and no [proposals] table stays compatible.
+            (vault / CONFIG_FILENAME).write_text(
+                '[paths]\nmind = "brain"\n[mind_files]\nprofile = "me.md"\ndecisions = "adr.md"\n',
+                encoding="utf-8",
+            )
+            cfg_legacy = load_config(vault, require_file=True)
+            self.assertEqual(cfg_legacy.protected_files, ("brain/me.md", "brain/adr.md"))
+
+            # 3) Explicit custom protected_files including mind/memory.md and arbitrary relative path.
+            (vault / CONFIG_FILENAME).write_text(
+                "\n".join(
+                    [
+                        "[proposals]",
+                        'protected_files = ["mind/profile.md", "mind/decisions.md", "mind/memory.md", "wiki/charter.md", "./mind/memory.md"]',
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            cfg_custom = load_config(vault, require_file=True)
+            self.assertEqual(
+                cfg_custom.protected_files,
+                ("mind/profile.md", "mind/decisions.md", "mind/memory.md", "wiki/charter.md"),
+            )
+
+            # 4) Explicit empty protected_files = [] is honored (not replaced with defaults).
+            (vault / CONFIG_FILENAME).write_text("[proposals]\nprotected_files = []\n", encoding="utf-8")
+            cfg_empty = load_config(vault, require_file=True)
+            self.assertEqual(cfg_empty.protected_files, ())
+            self.assertEqual(cfg_empty.protected_file_paths, ())
+
+            # 5) Invalid traversal, absolute paths, directories, self-protection, private/hidden,
+            #    non-.md, NTFS ADS, empty strings, or non-list values raise ConfigError.
+            (vault / "wiki").mkdir(exist_ok=True)
+            (vault / "wiki" / "dir.md").mkdir(exist_ok=True)
+            abs_file = (Path(tmp) / "outside.md").resolve().as_posix()
+            for bad_toml in (
+                '[proposals]\nprotected_files = ["../outside.md"]\n',
+                f'[proposals]\nprotected_files = ["{abs_file}"]\n',
+                '[proposals]\nprotected_files = [""]\n',
+                '[proposals]\nprotected_files = "mind/profile.md"\n',
+                '[proposals]\nprotected_files = ["wiki"]\n',
+                '[proposals]\nprotected_files = ["wiki/dir.md"]\n',
+                '[proposals]\nprotected_files = ["mind/proposals.md"]\n',
+                '[proposals]\nprotected_files = ["private/secret.md"]\n',
+                '[proposals]\nprotected_files = [".obsidian/app.md"]\n',
+                '[proposals]\nprotected_files = ["config.toml"]\n',
+                '[proposals]\nprotected_files = ["wiki/a.md:stream.md"]\n',
+            ):
+                (vault / CONFIG_FILENAME).write_text(bad_toml, encoding="utf-8")
+                with self.assertRaises(ConfigError, msg=f"Should reject: {bad_toml}"):
+                    load_config(vault, require_file=True)
+
+            # 6) `metis config` CLI JSON exposes configured `protected_files`.
+            import io
+            import json
+            from contextlib import redirect_stdout
+            from metis.__main__ import main as cli_main
+
+            (vault / CONFIG_FILENAME).write_text(
+                '[proposals]\nprotected_files = ["mind/profile.md", "mind/memory.md"]\n',
+                encoding="utf-8",
+            )
+            out_cfg = io.StringIO()
+            with redirect_stdout(out_cfg):
+                rc_cfg = cli_main(["config", "--vault", str(vault), "--strict"])
+            self.assertEqual(rc_cfg, 0)
+            self.assertEqual(
+                json.loads(out_cfg.getvalue())["protected_files"],
+                ["mind/profile.md", "mind/memory.md"],
+            )
 
 
 if __name__ == "__main__":

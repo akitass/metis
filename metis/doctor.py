@@ -264,6 +264,7 @@ def _audit_config(config: VaultConfig) -> tuple[ConfigAudit, list[str]]:
             config.proposals_file,
             config.wiki_index_file,
             config.private_paths,
+            config.protected_file_paths,
         )
     except ConfigError as exc:
         issues.append(str(exc))

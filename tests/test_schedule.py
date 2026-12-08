@@ -308,6 +308,27 @@ class TestScheduleReadOnlyGenerator(unittest.TestCase):
                 parsed = plistlib.loads(ld_warn.template.encode("utf-8"))
                 self.assertNotIn("StandardOutPath", parsed)
 
+            # 6. Hermes schedule honors custom `[proposals] protected_files` (e.g. mind/memory.md).
+            v4 = Path(tmp) / "custom_protected"
+            _write(
+                v4 / CONFIG_FILENAME,
+                "\n".join(
+                    [
+                        "[proposals]",
+                        'protected_files = ["mind/profile.md", "mind/decisions.md", "mind/memory.md", "wiki/charter.md"]',
+                    ]
+                )
+                + "\n",
+            )
+            cfg4 = load_config(v4, require_file=True)
+            h4 = generate_schedule_template(cfg4, fmt="hermes", python_cmd="python3")
+            self.assertIn(
+                "NEVER edit `mind/profile.md`, `mind/decisions.md`, `mind/memory.md`, or `wiki/charter.md` directly.",
+                h4.template,
+            )
+            self.assertNotIn("(+ `wiki/index.md`), `mind/memory.md`", h4.template)
+            self.assertIn("--target <target>", h4.template)
+
 
 if __name__ == "__main__":
     unittest.main()

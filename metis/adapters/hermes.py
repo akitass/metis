@@ -195,7 +195,7 @@ def build_hermes_skill_markdown(*, python_cmd: str | None = None) -> str:
             f"   {py} -m metis note read <relative-path> --json",
             f"   {py} -m metis note edit <relative-path> --expected-sha256 <sha256> --old \"...\" --new \"...\"",
             "   ```",
-            "   Never edit protected `profile.md` or `decisions.md` directly; queue proposals instead:",
+            "   Never edit protected files (`profile.md` and `decisions.md` by default) directly; queue proposals instead:",
             "   ```bash",
             f"   {py} -m metis distill propose --target decisions --summary \"...\" --rationale \"...\"",
             "   ```",

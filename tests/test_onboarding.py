@@ -4,15 +4,25 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 from metis.__main__ import main as cli_main
-from metis.config import DEFAULT_PRE_INVOCATION_MAX_TOKENS, VaultPaths, load_config
-from metis.hooks import ANTIGRAVITY_HOOK_KEY, build_session_context
+from metis.compact import compact_vault
+from metis.config import (
+    DEFAULT_PRE_INVOCATION_MAX_TOKENS,
+    STATE_DIR_ENV_VAR,
+    VaultPaths,
+    load_config,
+)
+from metis.doctor import run_doctor
+from metis.hooks import ANTIGRAVITY_HOOK_KEY, build_session_context, handle_pre_invocation, handle_stop
 from metis.lint import run_lint
+from metis.maintain import run_maintain
 from metis.onboarding import (
     VAULT_AGENTS_TEMPLATE_PATH,
     VAULT_CLAUDE_TEMPLATE_PATH,
@@ -20,6 +30,8 @@ from metis.onboarding import (
     collect_interactive_answers,
     initialize_vault,
 )
+from metis.search import retrieve
+from metis.writer import create_note
 
 
 class TestOnboarding(unittest.TestCase):
@@ -133,10 +145,11 @@ class TestOnboarding(unittest.TestCase):
             )
             initialize_vault(vault, answers)
 
+            # Lazy default: only core/ (+ mind starter files), config.toml, AGENTS.md, CLAUDE.md exist.
             self.assertTrue((vault / "core" / "profile.md").is_file())
-            self.assertTrue((vault / "kb" / "index.md").is_file())
-            self.assertTrue((vault / "drop").is_dir())
-            self.assertTrue((vault / "secret").is_dir())
+            self.assertFalse((vault / "kb").exists())
+            self.assertFalse((vault / "drop").exists())
+            self.assertFalse((vault / "secret").exists())
             self.assertFalse((vault / "01-inbox").exists())
 
             agents_text = (vault / "AGENTS.md").read_text(encoding="utf-8")
@@ -148,6 +161,13 @@ class TestOnboarding(unittest.TestCase):
             self.assertEqual((vault / "CLAUDE.md").read_text(encoding="utf-8"), "@AGENTS.md\n")
             # Bare init leaves profile.md empty for agent's first-run onboarding chat.
             self.assertEqual((vault / "core" / "profile.md").read_text(encoding="utf-8"), "")
+
+            # Opt-in `--scaffold` creates all configured custom optional folders and wiki index.
+            initialize_vault(vault, answers, scaffold=True)
+            self.assertTrue((vault / "kb" / "index.md").is_file())
+            self.assertTrue((vault / "drop").is_dir())
+            self.assertTrue((vault / "secret").is_dir())
+            self.assertFalse((vault / "01-inbox").exists())
 
     def test_optional_git_init(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -380,6 +400,149 @@ class TestOnboarding(unittest.TestCase):
                 print_fn=lambda _msg: None,
             )
             self.assertEqual(answers.adapters, ("codex", "hermes"))
+
+    def test_lazy_init_on_demand_creation_scaffold_and_tool_tolerance(self) -> None:
+        optional_folders = (
+            "01-inbox",
+            "02-projects",
+            "03-areas",
+            "04-archive",
+            "stream",
+            "wiki",
+            "private",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            lazy_vault = Path(tmp) / "lazy-vault"
+
+            with mock.patch.dict(
+                os.environ,
+                {STATE_DIR_ENV_VAR: str(state_dir), "METIS_DEVICE_ID": "laptop"},
+            ):
+                # 1) Default `metis init` creates ONLY core files + `mind/` (no empty optional dirs).
+                out_init = io.StringIO()
+                with redirect_stdout(out_init):
+                    rc_init = cli_main(
+                        [
+                            "init",
+                            "--vault",
+                            str(lazy_vault),
+                            "--non-interactive",
+                            "--name",
+                            "LazyBrain",
+                            "--adapter",
+                            "all",
+                            "--json",
+                        ]
+                    )
+                self.assertEqual(rc_init, 0)
+                init_data = json.loads(out_init.getvalue())
+                self.assertFalse(init_data["scaffold"])
+                self.assertEqual(init_data["created_dirs"], ["mind"])
+                self.assertTrue((lazy_vault / "config.toml").is_file())
+                self.assertTrue((lazy_vault / "AGENTS.md").is_file())
+                self.assertTrue((lazy_vault / "CLAUDE.md").is_file())
+                self.assertTrue((lazy_vault / "mind").is_dir())
+                for name in ("profile.md", "memory.md", "decisions.md", "state.md", "proposals.md"):
+                    self.assertTrue((lazy_vault / "mind" / name).is_file())
+                for folder in optional_folders:
+                    self.assertFalse((lazy_vault / folder).exists(), f"Should not pre-create {folder}")
+
+                # Numbered defaults remain preserved in config.toml.
+                cfg = load_config(lazy_vault, require_file=True)
+                self.assertEqual(cfg.paths.inbox, "01-inbox")
+                self.assertEqual(cfg.paths.projects, "02-projects")
+                self.assertEqual(cfg.paths.areas, "03-areas")
+                self.assertEqual(cfg.paths.archive, "04-archive")
+
+                # 2) doctor, lint, compact, search, maintain, and hooks tolerate missing optional dirs cleanly.
+                lint_report = run_lint(cfg)
+                self.assertFalse(lint_report.has_issues)
+                self.assertFalse(lint_report.has_pending)
+
+                compact_report = compact_vault(cfg, dry_run=False)
+                self.assertEqual(compact_report.total_archived_entries, 0)
+                self.assertEqual(compact_report.total_moved_streams, 0)
+                self.assertFalse((lazy_vault / "04-archive").exists())
+
+                search_idx = retrieve(cfg, mode="index")
+                self.assertEqual(search_idx.total_matches, 0)
+                search_fts = retrieve(cfg, "LazyBrain", mode="fts")
+                self.assertGreaterEqual(search_fts.total_matches, 0)
+
+                doc_report = run_doctor(cfg, probe_python=False)
+                self.assertFalse(doc_report.has_issues, doc_report.errors)
+                self.assertTrue(doc_report.to_dict()["ok"], doc_report.errors)
+                self.assertEqual(doc_report.errors, ())
+                self.assertEqual(doc_report.warnings, ())
+
+                maint_report = run_maintain(cfg, probe_python=False)
+                self.assertTrue(maint_report.ok, maint_report.to_dict())
+                self.assertFalse(maint_report.doctor.has_issues)
+
+                ctx = build_session_context(cfg)
+                self.assertIn("LazyBrain", ctx)
+                pre_out = handle_pre_invocation(
+                    {"cwd": str(lazy_vault), "prompt": "LazyBrain"},
+                    adapter="claude",
+                )
+                self.assertIsInstance(pre_out, dict)
+
+                # Still zero empty optional folders created by read/maintenance/search/hooks.
+                for folder in optional_folders:
+                    self.assertFalse((lazy_vault / folder).exists())
+
+                # 3) Optional folders are created on-demand on first real write.
+                handle_stop(
+                    {"cwd": str(lazy_vault), "session_id": "s1", "summary": "First checkpoint"},
+                    adapter="claude",
+                )
+                self.assertTrue((lazy_vault / "stream").is_dir())
+                self.assertEqual(len(list((lazy_vault / "stream").glob("*-laptop.md"))), 1)
+
+                create_note(cfg, "02-projects/alpha.md", "# Alpha\nProject note.\n")
+                self.assertTrue((lazy_vault / "02-projects" / "alpha.md").is_file())
+
+                create_note(cfg, "wiki/topic.md", "# Topic\nKnowledge note.\n")
+                self.assertTrue((lazy_vault / "wiki" / "topic.md").is_file())
+
+                # 4) `metis init --scaffold` creates all 8 folders + wiki/index.md up front.
+                scaffold_vault = Path(tmp) / "scaffold-vault"
+                out_scaf = io.StringIO()
+                with redirect_stdout(out_scaf):
+                    rc_scaf = cli_main(
+                        [
+                            "init",
+                            "--vault",
+                            str(scaffold_vault),
+                            "--non-interactive",
+                            "--name",
+                            "ScaffoldBrain",
+                            "--adapter",
+                            "none",
+                            "--scaffold",
+                            "--json",
+                        ]
+                    )
+                self.assertEqual(rc_scaf, 0)
+                scaf_data = json.loads(out_scaf.getvalue())
+                self.assertTrue(scaf_data["scaffold"])
+                self.assertTrue((scaffold_vault / "mind").is_dir())
+                self.assertTrue((scaffold_vault / "wiki" / "index.md").is_file())
+                for folder in optional_folders:
+                    self.assertTrue((scaffold_vault / folder).is_dir(), f"--scaffold should create {folder}")
+
+                # 5) `--scaffold --dry-run` plans all dirs without writing a single byte.
+                dry_vault = Path(tmp) / "dry-scaffold"
+                res_dry = initialize_vault(
+                    dry_vault,
+                    OnboardingAnswers(vault_name="DryScaffold", adapters=()),
+                    scaffold=True,
+                    dry_run=True,
+                )
+                self.assertTrue(res_dry.scaffold)
+                self.assertEqual(len(res_dry.created_dirs), 8)
+                self.assertFalse(dry_vault.exists())
 
 
 if __name__ == "__main__":

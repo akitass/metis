@@ -25,7 +25,7 @@ All commands accept `--vault <path>`. Most commands auto-discover the vault root
 
 | Command | Purpose | Key Flags |
 | --- | --- | --- |
-| `metis init` | Bootstrap a new vault or adopt an existing Obsidian vault (`--adopt`, `--dry-run`) | `--vault`, `--non-interactive`, `--name`, `--assistant`, `--language`, `--user`, `--focus`, `--style`, `--adapter {antigravity,claude,codex,hermes,all,none}`, `--python`, `--adopt`, `--dry-run`, `--git`, `--force`, `--json` |
+| `metis init` | Bootstrap a new vault (core files + `mind/` by default; `--scaffold` for all folders) or adopt an existing Obsidian vault (`--adopt`, `--dry-run`) | `--vault`, `--non-interactive`, `--name`, `--assistant`, `--language`, `--user`, `--focus`, `--style`, `--adapter {antigravity,claude,codex,hermes,all,none}`, `--python`, `--adopt`, `--dry-run`, `--scaffold`, `--git`, `--force`, `--json` |
 | `metis setup` | Install harness adapter configs, warm FTS5 index, and probe Python `import metis` | `--vault`, `--adapter {antigravity,claude,codex,hermes,all}`, `--python`, `--no-index`, `--strict`, `--json` |
 | `metis maintain` | Deterministic zero-LLM maintenance (`index` -> `compact` -> `doctor` -> distill queue summary) | `--vault`, `--dry-run`, `--no-python-probe`, `--strict`, `--json` |
 | `metis schedule` | Read-only copy-paste scheduler templates (never modifies OS schedulers or `~/.hermes/`) | `--format {hermes,cron,windows,launchd}`, `--time`, `--vault`, `--python`, `--strict`, `--json` |
@@ -39,7 +39,7 @@ All commands accept `--vault <path>`. Most commands auto-discover the vault root
 | `metis proposals approve <id>` | Approve a pending proposal (`p-xxxxxxxx` or 1-based index), updating target before marking `[x]` | `--vault`, `--strict`, `--json` |
 | `metis proposals reject <id>` | Reject a pending proposal without touching the target note | `--reason`, `--vault`, `--strict`, `--json` |
 | `metis compact` | Losslessly archive overflowing `mind/` entries and old `stream/` logs to `04-archive/compacted/` | `--vault`, `--dry-run`, `--strict`, `--json` |
-| `metis distill` (`compile`) | Emit token-budgeted distillation packet, advance cursor (`mark-done`), or queue proposals (`propose`) | `prepare` (`--all`, `--max-tokens`), `mark-done` (`--no-index`), `propose` (`--target {profile,decisions}`, `--summary`, `--rationale`, `--source`), `--vault`, `--strict`, `--json` |
+| `metis distill` (`compile`) | Emit token-budgeted distillation packet, advance cursor (`mark-done`), or queue proposals (`propose`) | `prepare` (`--all`, `--max-tokens`), `mark-done` (`--no-index`), `propose` (`--target <shorthand|rel-path>`, `--summary`, `--rationale`, `--source`), `--vault`, `--strict`, `--json` |
 | `metis lint` | 0-token structural check (inbox queue, proposals, broken `[[wikilinks]]`, `wiki/index.md` drift) | `--vault`, `--strict`, `--json`, `--fail-on-pending` |
 | `metis doctor` | Read-only health audit (config boundary, adapters, FTS5 privacy audit, compaction hygiene, lint) | `--vault`, `--strict`, `--json`, `--fail-on-pending`, `--no-python-probe` |
 | `metis hook session-start` | Emit `SessionStart` hot-context JSON (`stdin` payload -> `stdout` JSON, fail-open) | `--adapter {antigravity,claude,codex,hermes,plain}`, `--vault`, `--max-tokens` |
@@ -127,6 +127,12 @@ exclude_paths = []
 # "private" is always enforced as a hard privacy floor and cannot be disabled.
 private_visibility_values = ["private"]
 
+[proposals]
+# Vault-relative files gated behind mind/proposals.md approval (blocked from direct writes).
+# Defaults to ["mind/profile.md", "mind/decisions.md"] (or configured mind_files equivalents).
+# Add "mind/memory.md" or any other vault-relative .md path to route its edits through proposals.
+protected_files = ["mind/profile.md", "mind/decisions.md"]
+
 [retrieval]
 max_tokens = 2000
 pre_invocation_max_tokens = 800
@@ -151,7 +157,7 @@ archive_subdir = "compacted"
 ## Security & Data Integrity Model
 
 - **Fail-Closed Privacy Boundary (`PrivacyGuard`):** Rejects paths escaping the vault, symlinks/junctions pointing outside the vault or into private/hidden paths, unreadable non-UTF-8 files, configured private folders, and private frontmatter visibility (`"private"` can never be disabled via `config.toml`). `metis doctor` opens SQLite databases strictly with `?mode=ro` URI mode and audits both `documents` and `documents_fts` for leaked private, hidden, or escaped paths.
-- **Protected Core Notes & Proposals Workflow:** Core files (`mind/profile.md` and `mind/decisions.md`, or configured equivalents) are protected against direct writes by automated distillation and `metis note create|edit` unless explicitly overridden with `--allow-protected`. Updates queue in `mind/proposals.md` and apply crash-safely via `metis proposals approve` (updating the target file before marking the proposal `[x]`).
+- **Protected Files & Proposals Workflow (`[proposals].protected_files`):** Files listed under `[proposals] protected_files` in `config.toml` (defaulting to `["mind/profile.md", "mind/decisions.md"]`, or configured `mind_files` equivalents) are blocked from direct writes by automated distillation and `metis note create|edit` unless explicitly overridden with `--allow-protected`. Users can add `"mind/memory.md"` or any other vault-relative `.md` path to enforce approval gating. Updates queue in `mind/proposals.md` via `metis distill propose` and apply crash-safely via `metis proposals approve` (updating the target file before marking the proposal `[x]`).
 - **Raw-Byte SHA-256 Optimistic Locking (`metis/writer.py`):** `metis note edit` verifies raw-byte SHA-256 before writing, preserves CRLF/LF on targeted edits, and rejects stale writes with `ConflictError`.
 - **Atomic File Operations (`metis/_io.py`):** Writes go through same-directory temporary files, `os.fsync`, and atomic `os.replace`; new note creation uses exclusive semantics so existing files are never clobbered.
 - **Zero-Destructive Adoption (`metis init --adopt`):** Discovers existing folders without touching `.obsidian/` or `.git/`, never overwrites existing notes, and integrates existing `AGENTS.md` / `CLAUDE.md` idempotently using `<!-- metis:start --> ... <!-- metis:end -->` markers.

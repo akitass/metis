@@ -16,7 +16,6 @@ from metis.adapters import (
 from metis.compact import compact_vault, format_compact_report
 from metis.config import ConfigError, DEFAULT_ASSISTANT_NAME, find_vault_root, load_config
 from metis.distill import (
-    ALLOWED_PROPOSAL_TARGETS,
     append_proposal,
     collect_distill_bundle,
     mark_distilled,
@@ -86,10 +85,11 @@ def _cmd_config(args: argparse.Namespace) -> int:
             "archive": str(cfg.archive_dir),
             "private": str(cfg.private_dir),
         },
+        "protected_files": list(cfg.protected_files),
         "runtime_state_dir": str(cfg.runtime_state_dir),
         "search_db_path": str(cfg.search_db_path),
     }
-    print(json.dumps(payload, indent=2, ensure_ascii=False))
+    _print_json_safe(payload)
     return 0
 
 
@@ -161,10 +161,17 @@ def _cmd_search(args: argparse.Namespace) -> int:
 
 
 def _read_stdin_json() -> dict[str, object]:
-    if sys.stdin is None or sys.stdin.isatty():
+    if sys.stdin is None:
         return {}
     try:
-        raw = sys.stdin.read().strip()
+        isatty_fn = getattr(sys.stdin, "isatty", None)
+        if callable(isatty_fn) and isatty_fn():
+            return {}
+        raw_buffer = getattr(sys.stdin, "buffer", None)
+        if raw_buffer is not None:
+            raw = raw_buffer.read().decode("utf-8", errors="replace").lstrip("\ufeff").strip()
+        else:
+            raw = sys.stdin.read().lstrip("\ufeff").strip()
     except (OSError, UnicodeDecodeError, ValueError):
         return {}
     if not raw:
@@ -177,8 +184,8 @@ def _read_stdin_json() -> dict[str, object]:
 
 
 def _configure_hook_stdio() -> None:
-    """Reconfigure stdout/stderr to UTF-8 with replace fallback when supported."""
-    for stream in (sys.stdout, sys.stderr):
+    """Reconfigure stdin/stdout/stderr to UTF-8 with replace fallback when supported."""
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
         if callable(reconfigure):
             try:
@@ -412,7 +419,7 @@ def _read_note_stdin() -> str:
     if raw_buffer is not None:
         try:
             raw_bytes = raw_buffer.read()
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             raise ValueError(f"Failed to read note content from stdin: {exc}") from exc
         try:
             return raw_bytes.decode("utf-8")
@@ -420,6 +427,8 @@ def _read_note_stdin() -> str:
             raise ValueError(f"Stdin content is not valid UTF-8: {exc}") from exc
     try:
         return sys.stdin.read()
+    except OSError as exc:
+        raise ValueError(f"Failed to read note content from stdin: {exc}") from exc
     except UnicodeDecodeError as exc:
         raise ValueError(f"Stdin content is not valid UTF-8: {exc}") from exc
 
@@ -583,6 +592,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
             init_git=args.git,
             python_cmd=args.python,
             adopt=bool(args.adopt),
+            scaffold=bool(args.scaffold),
         )
     else:
         explicit_adapters = (
@@ -594,6 +604,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
             vault_root,
             explicit_adapters=explicit_adapters,
             adopt=bool(args.adopt),
+            scaffold=bool(args.scaffold),
             python_cmd=args.python,
             init_git_default=bool(args.git),
             default_vault_name=args.name,
@@ -610,6 +621,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
         force=bool(args.force),
         adopt=bool(args.adopt),
         dry_run=bool(args.dry_run),
+        scaffold=bool(args.scaffold),
     )
     if args.json:
         _print_json_safe(result.to_dict())
@@ -889,8 +901,12 @@ def build_parser() -> argparse.ArgumentParser:
     dp_done.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     dp_done.set_defaults(func=_cmd_distill_mark_done)
 
-    dp_prop = distill_sub.add_parser("propose", help="Queue a profile/decisions update into mind/proposals.md.")
-    dp_prop.add_argument("--target", required=True, choices=ALLOWED_PROPOSAL_TARGETS)
+    dp_prop = distill_sub.add_parser("propose", help="Queue a protected-file update into mind/proposals.md.")
+    dp_prop.add_argument(
+        "--target",
+        required=True,
+        help="Target shorthand (profile, decisions, memory, state) or vault-relative .md path listed in protected_files.",
+    )
     dp_prop.add_argument("--summary", required=True, help="Concise description of the proposed update.")
     dp_prop.add_argument("--rationale", default="", help="Optional reason for the update.")
     dp_prop.add_argument("--source", default="", help="Optional source note path.")
@@ -1004,6 +1020,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run",
         action="store_true",
         help="Preview planned init/adopt actions without writing a single byte to disk.",
+    )
+    init_parser.add_argument(
+        "--scaffold",
+        action="store_true",
+        help="Pre-create all optional folders (01-inbox, 02-projects, 03-areas, 04-archive, stream, wiki, private) and wiki/index.md during init.",
     )
     init_parser.add_argument(
         "--git",
@@ -1167,7 +1188,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-protected",
         action="store_true",
         default=False,
-        help="Allow creating protected core mind files (profile/decisions).",
+        help="Allow creating protected files configured in config.toml protected_files.",
     )
     note_create.add_argument("--vault", default=argparse.SUPPRESS)
     note_create.add_argument("--strict", action="store_true", default=argparse.SUPPRESS)
@@ -1192,7 +1213,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-protected",
         action="store_true",
         default=False,
-        help="Allow editing protected core mind files (profile/decisions).",
+        help="Allow editing protected files configured in config.toml protected_files.",
     )
     note_edit.add_argument("--vault", default=argparse.SUPPRESS)
     note_edit.add_argument("--strict", action="store_true", default=argparse.SUPPRESS)

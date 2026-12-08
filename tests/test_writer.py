@@ -6,6 +6,8 @@ import hashlib
 import io
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -866,6 +868,118 @@ class TestNoteReaderWriter(unittest.TestCase):
                 atomic_create_bytes(fb_target, b"# Fallback\n")
             self.assertEqual(fb_target.read_bytes(), b"# Fallback\n")
             self.assertEqual(list((vault / "wiki").glob("*.tmp")), [])
+
+    def test_cli_note_create_and_edit_stdin_under_non_utf8_subprocess_encoding(self) -> None:
+        """Subprocess regression: note create/edit --stdin preserve Turkish UTF-8 under cp1252/cp1254."""
+        repo_root = str(Path(__file__).resolve().parents[1])
+        initial_text = "# Türkçe Not — ğşüöçıĞŞÜÖÇİ\r\nİlk satır.\r\n"
+        updated_text = "# Güncel Türkçe Not — ğşüöçıĞŞÜÖÇİ\r\nİkinci satır.\r\n"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            _write_text(vault / CONFIG_FILENAME, "[vault]\nname = 'StdinVault'\n")
+
+            env = os.environ.copy()
+            env["PYTHONUTF8"] = "0"
+            env["PYTHONIOENCODING"] = "cp1254"
+            env["PYTHONPATH"] = (
+                f"{repo_root}{os.pathsep}{env['PYTHONPATH']}"
+                if env.get("PYTHONPATH")
+                else repo_root
+            )
+
+            proc_create = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "metis",
+                    "note",
+                    "create",
+                    "wiki/turkce.md",
+                    "--stdin",
+                    "--vault",
+                    str(vault),
+                    "--json",
+                ],
+                input=initial_text.encode("utf-8"),
+                capture_output=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(proc_create.returncode, 0, proc_create.stderr.decode("utf-8", errors="replace"))
+            created = json.loads(proc_create.stdout.decode("utf-8"))
+            self.assertEqual((vault / "wiki" / "turkce.md").read_bytes(), initial_text.encode("utf-8"))
+
+            proc_edit = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "metis",
+                    "note",
+                    "edit",
+                    "wiki/turkce.md",
+                    "--expected-sha256",
+                    created["sha256"],
+                    "--stdin",
+                    "--vault",
+                    str(vault),
+                    "--json",
+                ],
+                input=updated_text.encode("utf-8"),
+                capture_output=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(proc_edit.returncode, 0, proc_edit.stderr.decode("utf-8", errors="replace"))
+            self.assertEqual((vault / "wiki" / "turkce.md").read_bytes(), updated_text.encode("utf-8"))
+
+    def test_custom_protected_files_blocks_memory_and_custom_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            _write_text(
+                vault / CONFIG_FILENAME,
+                "\n".join(
+                    [
+                        "[proposals]",
+                        'protected_files = ["mind/profile.md", "mind/decisions.md", "mind/memory.md", "wiki/charter.md"]',
+                    ]
+                )
+                + "\n",
+            )
+            cfg = load_config(vault, require_file=True)
+
+            # Direct create/edit on mind/memory.md and wiki/charter.md are blocked by default.
+            for rel in ("mind/memory.md", "MIND/MEMORY.MD", "wiki/charter.md"):
+                with self.assertRaises(ProtectedNoteError):
+                    create_note(cfg, rel, "# Blocked\n")
+
+            created_mem = create_note(cfg, "mind/memory.md", "# Memory\n- Initial\n", allow_protected=True)
+            created_charter = create_note(cfg, "wiki/charter.md", "# Charter\n- Rule 1\n", allow_protected=True)
+
+            with self.assertRaises(ProtectedNoteError):
+                edit_note(
+                    cfg,
+                    "mind/memory.md",
+                    expected_sha256=created_mem.sha256,
+                    content="# Hacked\n",
+                )
+            with self.assertRaises(ProtectedNoteError):
+                edit_note(
+                    cfg,
+                    "wiki/charter.md",
+                    expected_sha256=created_charter.sha256,
+                    content="# Hacked\n",
+                )
+
+            # Non-protected files (mind/state.md, wiki/other.md) remain directly writable.
+            create_note(cfg, "mind/state.md", "# State\n")
+            create_note(cfg, "wiki/other.md", "# Other\n")
+
+            # Empty protected_files allows direct writes to profile.md too.
+            _write_text(vault / CONFIG_FILENAME, "[proposals]\nprotected_files = []\n")
+            cfg_open = load_config(vault, require_file=True)
+            create_note(cfg_open, "mind/profile.md", "# Open Profile\n")
+            self.assertEqual(read_note(cfg_open, "mind/profile.md").content, "# Open Profile\n")
 
 
 if __name__ == "__main__":

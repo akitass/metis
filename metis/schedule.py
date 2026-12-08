@@ -27,6 +27,7 @@ from xml.sax.saxutils import escape as xml_escape
 from metis._io import rel_posix
 from metis.adapters import format_python_command_for_shell
 from metis.config import ConfigError, VaultConfig
+from metis.distill import is_protected_distill_target
 
 VALID_SCHEDULE_FORMATS: tuple[str, ...] = ("hermes", "cron", "windows", "launchd")
 DEFAULT_SCHEDULE_TIME = "03:00"
@@ -184,10 +185,6 @@ def _build_hermes_schedule(
 
     maintain_cmd = f"{py_posix} -m metis maintain --vault {vault_posix} --json"
     distill_prepare_cmd = f"{py_posix} -m metis distill prepare --vault {vault_posix}"
-    distill_propose_cmd = (
-        f'{py_posix} -m metis distill propose --vault {vault_posix} '
-        '--target profile|decisions --summary "<concise summary>" --rationale "<reason>"'
-    )
     distill_done_cmd = f"{py_posix} -m metis distill mark-done --vault {vault_posix}"
     note_cmd = f"{py_posix} -m metis note read|create|edit --vault {vault_posix}"
     proposals_list_cmd = f"{py_posix} -m metis proposals list --vault {vault_posix}"
@@ -201,6 +198,45 @@ def _build_hermes_schedule(
     profile_rel = rel_posix(config.profile_file, vault_root)
     decisions_rel = rel_posix(config.decisions_file, vault_root)
     proposals_rel = rel_posix(config.proposals_file, vault_root)
+
+    direct_targets = [f"`{wiki_rel}/` (+ `{wiki_index_rel}`)"]
+    if not is_protected_distill_target(config, config.memory_file):
+        direct_targets.append(f"`{memory_rel}`")
+    if not is_protected_distill_target(config, config.state_file):
+        direct_targets.append(f"`{state_rel}`")
+    if len(direct_targets) == 1:
+        direct_targets_desc = direct_targets[0]
+    elif len(direct_targets) == 2:
+        direct_targets_desc = f"{direct_targets[0]} and {direct_targets[1]}"
+    else:
+        direct_targets_desc = f"{', '.join(direct_targets[:-1])}, and {direct_targets[-1]}"
+
+    protected_rels = config.protected_files
+    is_default_protected = protected_rels == (profile_rel, decisions_rel)
+    target_placeholder = "profile|decisions" if is_default_protected else "<target>"
+    distill_propose_cmd = (
+        f'{py_posix} -m metis distill propose --vault {vault_posix} '
+        f'--target {target_placeholder} --summary "<concise summary>" --rationale "<reason>"'
+    )
+
+    if protected_rels:
+        quoted_protected = [f"`{p}`" for p in protected_rels]
+        if len(quoted_protected) == 1:
+            protected_desc = quoted_protected[0]
+        elif len(quoted_protected) == 2:
+            protected_desc = f"{quoted_protected[0]} or {quoted_protected[1]}"
+        else:
+            protected_desc = f"{', '.join(quoted_protected[:-1])}, or {quoted_protected[-1]}"
+        write_boundary_lines = [
+            f"   - HARD WRITE BOUNDARY: NEVER edit {protected_desc} directly. "
+            f"Queue any proposed updates into `{proposals_rel}` for human approval via:",
+            f"     {distill_propose_cmd}",
+        ]
+    else:
+        write_boundary_lines = [
+            f"   - WRITE BOUNDARY: No `protected_files` are configured; "
+            f"queue uncertain updates into `{proposals_rel}` if needed.",
+        ]
 
     private_rels = [rel_posix(p, vault_root) for p in config.private_paths]
     private_paths_desc = ", ".join(f"`{p}/`" for p in private_rels)
@@ -220,11 +256,9 @@ def _build_hermes_schedule(
             "5. ONLY if `summary.distill_needed` is true:",
             f"   - Run: {distill_prepare_cmd}",
             f"   - Synthesize pending public `{inbox_rel}/` and `{stream_rel}/` material into "
-            f"`{wiki_rel}/` (+ `{wiki_index_rel}`), `{memory_rel}`, and `{state_rel}` using "
+            f"{direct_targets_desc} using "
             f"`{note_cmd}` with `--expected-sha256`.",
-            f"   - HARD WRITE BOUNDARY: NEVER edit `{profile_rel}` or `{decisions_rel}` directly. "
-            f"Queue any proposed profile/decision changes into `{proposals_rel}` for human approval via:",
-            f"     {distill_propose_cmd}",
+            *write_boundary_lines,
             f"   - PRIVACY HARD BOUNDARY: NEVER read, quote, or transmit anything under {private_paths_desc} "
             f"or any note with frontmatter {vis_values_desc}.",
             f"   - Finish with: {distill_done_cmd}",

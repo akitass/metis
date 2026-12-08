@@ -1,8 +1,9 @@
 """Guided vault onboarding, existing-vault adoption, and non-destructive bootstrap (`metis init`).
 
 Creates `config.toml`, resolves all directories strictly from config, writes
-minimal starter files for `mind/`, `wiki/index.md`, and vault-level
-`AGENTS.md` / `CLAUDE.md` (loaded from `metis/templates/vault_agents.md`),
+minimal starter files for `mind/` (plus optional folders and `wiki/index.md`
+when `--scaffold` is requested), and vault-level `AGENTS.md` / `CLAUDE.md`
+(loaded from `metis/templates/vault_agents.md`),
 supports zero-destructive adoption of existing Obsidian vaults (`--adopt`) with
 idempotent marked-block integration (`<!-- metis:start --> ... <!-- metis:end -->`),
 supports zero-write `--dry-run` previews, optionally installs harness adapters,
@@ -119,6 +120,7 @@ class OnboardingAnswers:
     paths: VaultPaths | None = None
     python_cmd: str | None = None
     adopt: bool = False
+    scaffold: bool = False
 
 
 @dataclass(frozen=True)
@@ -136,6 +138,7 @@ class InitResult:
     warnings: tuple[str, ...] = field(default_factory=tuple)
     dry_run: bool = False
     adopt: bool = False
+    scaffold: bool = False
     discovered_paths: dict[str, str] = field(default_factory=dict)
     has_obsidian: bool = False
 
@@ -145,6 +148,7 @@ class InitResult:
             "config_path": self.config_path,
             "dry_run": self.dry_run,
             "adopt": self.adopt,
+            "scaffold": self.scaffold,
             "has_obsidian": self.has_obsidian,
             "discovered_paths": dict(self.discovered_paths),
             "created_dirs": list(self.created_dirs),
@@ -491,21 +495,24 @@ def _render_starter_files(
     config: VaultConfig,
     answers: OnboardingAnswers,
     *,
+    scaffold: bool = False,
     agents_template_path: Path | None = None,
 ) -> dict[Path, str]:
     agents_md = render_vault_agents_markdown(config, template_path=agents_template_path)
     claude_md = render_vault_claude_markdown()
     root = config.vault_root.resolve()
-    return {
+    starters: dict[Path, str] = {
         config.profile_file: _render_profile_markdown(answers),
         config.memory_file: "# Long-Term Memory\n\n<!-- Distilled, token-bounded facts live here. -->\n",
         config.decisions_file: "# Decisions\n\n<!-- Durable architectural, project, and personal decisions. -->\n",
         config.state_file: "# Active State\n\n<!-- Rolling cross-session handoff and current focus. -->\n",
-        config.proposals_file: "# Pending Proposals\n\n<!-- Proposed updates to profile.md or decisions.md awaiting user approval. -->\n",
-        config.wiki_index_file: "# Wiki Index\n\n<!-- Catalog of compiled wiki pages. -->\n",
+        config.proposals_file: "# Pending Proposals\n\n<!-- Proposed updates to protected files awaiting user approval. -->\n",
         root / "AGENTS.md": agents_md,
         root / "CLAUDE.md": claude_md,
     }
+    if scaffold:
+        starters[config.wiki_index_file] = "# Wiki Index\n\n<!-- Catalog of compiled wiki pages. -->\n"
+    return starters
 
 
 def _render_vault_gitignore() -> str:
@@ -648,9 +655,17 @@ def initialize_vault(
     force: bool = False,
     adopt: bool = False,
     dry_run: bool = False,
+    scaffold: bool = False,
     agents_template_path: Path | None = None,
 ) -> InitResult:
     """Create, adopt, or preview-bootstrap a Metis vault non-destructively.
+
+    By default (`scaffold=False`), only core structure and files (`config.toml`,
+    `AGENTS.md`, `CLAUDE.md`, and `mind/`) are created on disk while optional
+    vault folders (`01-inbox`, `02-projects`, `03-areas`, `04-archive`,
+    `stream`, `wiki`, `private`) remain configured in `config.toml` and are
+    created on demand when first written. Pass `scaffold=True` (`--scaffold`)
+    to pre-create all optional folders and `wiki/index.md` up front.
 
     When `dry_run=True`, performs ZERO filesystem writes (neither directories,
     files, hooks, nor Git initialization).
@@ -659,6 +674,7 @@ def initialize_vault(
     if root.exists() and not root.is_dir():
         raise ValueError(f"Vault root path exists and is not a directory: {root}")
     use_adopt = bool(adopt or answers.adopt)
+    use_scaffold = bool(scaffold or answers.scaffold)
 
     config_path = root / CONFIG_FILENAME
     preserving_existing_config = config_path.is_file() and not force
@@ -721,15 +737,19 @@ def initialize_vault(
             paths=chosen_paths or VaultPaths(),
         )
 
-    vault_dirs = (
-        cfg.mind_dir,
-        cfg.stream_dir,
-        cfg.wiki_dir,
-        cfg.inbox_dir,
-        cfg.projects_dir,
-        cfg.areas_dir,
-        cfg.archive_dir,
-        cfg.private_dir,
+    vault_dirs: tuple[Path, ...] = (
+        (
+            cfg.mind_dir,
+            cfg.stream_dir,
+            cfg.wiki_dir,
+            cfg.inbox_dir,
+            cfg.projects_dir,
+            cfg.areas_dir,
+            cfg.archive_dir,
+            cfg.private_dir,
+        )
+        if use_scaffold
+        else (cfg.mind_dir,)
     )
     for directory in vault_dirs:
         if directory.exists():
@@ -745,6 +765,7 @@ def initialize_vault(
     starters = _render_starter_files(
         cfg,
         answers,
+        scaffold=use_scaffold,
         agents_template_path=agents_template_path,
     )
     rule_targets = {(root / "AGENTS.md").resolve(), (root / "CLAUDE.md").resolve()}
@@ -816,6 +837,7 @@ def initialize_vault(
         warnings=tuple(warnings),
         dry_run=dry_run,
         adopt=use_adopt,
+        scaffold=use_scaffold,
         discovered_paths=discovered_paths,
         has_obsidian=has_obsidian,
     )
@@ -913,6 +935,7 @@ def collect_interactive_answers(
     print_fn: Callable[[str], None] = print,
     explicit_adapters: tuple[str, ...] | None = None,
     adopt: bool = False,
+    scaffold: bool = False,
     python_cmd: str | None = None,
     init_git_default: bool = False,
     default_vault_name: str | None = None,
@@ -985,4 +1008,5 @@ def collect_interactive_answers(
         paths=discovery.suggested_paths if discovery is not None else None,
         python_cmd=python_cmd,
         adopt=adopt,
+        scaffold=scaffold,
     )

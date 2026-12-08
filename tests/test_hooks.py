@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -839,9 +840,16 @@ class TestHooks(unittest.TestCase):
             def reconfigure(self, *, encoding: str | None = None, errors: str | None = None) -> None:
                 calls.append((encoding, errors))
 
-        with mock.patch("sys.stdout", _FakeStream()), mock.patch("sys.stderr", _FakeStream()):
+        with (
+            mock.patch("sys.stdin", _FakeStream()),
+            mock.patch("sys.stdout", _FakeStream()),
+            mock.patch("sys.stderr", _FakeStream()),
+        ):
             _configure_hook_stdio()
-        self.assertEqual(calls, [("utf-8", "replace"), ("utf-8", "replace")])
+        self.assertEqual(
+            calls,
+            [("utf-8", "replace"), ("utf-8", "replace"), ("utf-8", "replace")],
+        )
 
     def test_default_python_prefers_sys_executable_for_isolated_pipx_uv_installs(self) -> None:
         # Active interpreter (`sys.executable`) is used by default so isolated pipx/uv/venv installs work.
@@ -874,6 +882,157 @@ class TestHooks(unittest.TestCase):
             expected_fallback = "python" if sys.platform == "win32" else "python3"
             self.assertEqual(default_python_command(), expected_fallback)
             self.assertEqual(format_python_command_for_shell(None), expected_fallback)
+
+    def test_non_utf8_stdin_encoding_preserves_turkish_utf8_in_stop_and_pre_invocation(self) -> None:
+        """Regression test: Windows cp1252/cp1254 stdin must never mojibake UTF-8 hook payloads."""
+        turkish_phrase = "Öğrenme günlüğü: Türkçe karakterler ğşüöçıĞŞÜÖÇİ şifre politikası"
+        repo_root = str(Path(__file__).resolve().parents[1])
+
+        class _NoReconfigureWrapper:
+            """Simulates a non-UTF-8 stdin wrapper whose `reconfigure` is unavailable."""
+
+            def __init__(self, raw_bytes: bytes, encoding: str) -> None:
+                self._inner = io.TextIOWrapper(io.BytesIO(raw_bytes), encoding=encoding)
+                self.buffer = self._inner.buffer
+
+            def isatty(self) -> bool:
+                return False
+
+            def read(self) -> str:
+                return self._inner.read()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            state_dir = Path(tmp) / "state"
+            _write(vault / CONFIG_FILENAME, "[vault]\nname = 'Türkçe Kasa'\n")
+            _write(
+                vault / "wiki" / "guvenlik.md",
+                f"# Güvenlik — Şifre Politikası\n{turkish_phrase}\n",
+            )
+
+            with mock.patch.dict(
+                os.environ,
+                {STATE_DIR_ENV_VAR: str(state_dir), "METIS_DEVICE_ID": "winbox"},
+            ):
+                # 1) In-process: even when reconfigure is absent on cp1252 & cp1254 wrappers,
+                #    hook stdin decodes raw UTF-8 bytes without mojibake (with and without BOM).
+                for enc, prefix in (("cp1252", b""), ("cp1254", b"\xef\xbb\xbf")):
+                    stop_payload = json.dumps(
+                        {
+                            "cwd": str(vault),
+                            "session_id": f"sess-{enc}",
+                            "last_assistant_message": f"[{enc}] {turkish_phrase}",
+                        },
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+                    out_stop = io.StringIO()
+                    with (
+                        mock.patch("sys.stdin", _NoReconfigureWrapper(prefix + stop_payload, enc)),
+                        redirect_stdout(out_stop),
+                    ):
+                        rc_stop = cli_main(["hook", "stop", "--adapter", "claude", "--vault", str(vault)])
+                    self.assertEqual(rc_stop, 0)
+                    self.assertEqual(json.loads(out_stop.getvalue()), {})
+
+                    pre_payload = json.dumps(
+                        {"cwd": str(vault), "prompt": "şifre öğrenme ğşüöçı"},
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+                    out_pre = io.StringIO()
+                    with (
+                        mock.patch("sys.stdin", _NoReconfigureWrapper(prefix + pre_payload, enc)),
+                        redirect_stdout(out_pre),
+                    ):
+                        rc_pre = cli_main(
+                            ["hook", "pre-invocation", "--adapter", "claude", "--vault", str(vault)]
+                        )
+                    self.assertEqual(rc_pre, 0)
+                    parsed_pre = json.loads(out_pre.getvalue())
+                    ctx_text = parsed_pre["hookSpecificOutput"]["additionalContext"]
+                    self.assertIn("Şifre Politikası", ctx_text)
+                    self.assertIn("ğşüöçıĞŞÜÖÇİ", ctx_text)
+
+                stream_files = list((vault / "stream").glob("*-winbox.md"))
+                self.assertEqual(len(stream_files), 1)
+                stream_text = stream_files[0].read_text(encoding="utf-8")
+                self.assertIn(f"[cp1252] {turkish_phrase}", stream_text)
+                self.assertIn(f"[cp1254] {turkish_phrase}", stream_text)
+
+                # 2) Subprocess: real Python process started with non-UTF-8 default encoding
+                #    (PYTHONUTF8=0, PYTHONIOENCODING=cp1252 and cp1254).
+                for enc in ("cp1252", "cp1254"):
+                    env = os.environ.copy()
+                    env["PYTHONUTF8"] = "0"
+                    env["PYTHONIOENCODING"] = enc
+                    env["PYTHONPATH"] = (
+                        f"{repo_root}{os.pathsep}{env['PYTHONPATH']}"
+                        if env.get("PYTHONPATH")
+                        else repo_root
+                    )
+                    env[STATE_DIR_ENV_VAR] = str(state_dir)
+                    env["METIS_DEVICE_ID"] = f"sub-{enc}"
+
+                    stop_bytes = json.dumps(
+                        {
+                            "cwd": str(vault),
+                            "session_id": f"sub-{enc}",
+                            "summary": f"[sub-{enc}] {turkish_phrase}",
+                        },
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+                    proc_stop = subprocess.run(
+                        [sys.executable, "-m", "metis", "hook", "stop", "--adapter", "plain", "--vault", str(vault)],
+                        input=stop_bytes,
+                        capture_output=True,
+                        env=env,
+                        check=False,
+                    )
+                    self.assertEqual(proc_stop.returncode, 0, proc_stop.stderr.decode("utf-8", errors="replace"))
+                    sub_stream = list((vault / "stream").glob(f"*-sub-{enc}.md"))
+                    self.assertEqual(len(sub_stream), 1)
+                    self.assertIn(f"[sub-{enc}] {turkish_phrase}", sub_stream[0].read_text(encoding="utf-8"))
+
+                    pre_bytes = json.dumps(
+                        {"cwd": str(vault), "lastUserInput": "şifre öğrenme günlüğü", "invocationNum": 1},
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+                    proc_pre = subprocess.run(
+                        [
+                            sys.executable,
+                            "-m",
+                            "metis",
+                            "hook",
+                            "pre-invocation",
+                            "--adapter",
+                            "antigravity",
+                            "--vault",
+                            str(vault),
+                        ],
+                        input=pre_bytes,
+                        capture_output=True,
+                        env=env,
+                        check=False,
+                    )
+                    self.assertEqual(proc_pre.returncode, 0, proc_pre.stderr.decode("utf-8", errors="replace"))
+                    parsed_sub = json.loads(proc_pre.stdout.decode("ascii"))
+                    injected = parsed_sub["injectSteps"][0]["systemMessage"]["systemMessage"]
+                    self.assertIn("Şifre Politikası", injected)
+                    self.assertIn("ğşüöçıĞŞÜÖÇİ", injected)
+
+                # 3) Closed stdin fails open silently with exit 0, `{}` JSON, and empty stderr.
+                closed_in = io.TextIOWrapper(io.BytesIO(b"{}"), encoding="utf-8")
+                closed_in.close()
+                out_closed = io.StringIO()
+                err_closed = io.StringIO()
+                with (
+                    mock.patch("sys.stdin", closed_in),
+                    redirect_stdout(out_closed),
+                    redirect_stderr(err_closed),
+                ):
+                    rc_closed = cli_main(["hook", "stop", "--adapter", "claude", "--vault", str(vault)])
+                self.assertEqual(rc_closed, 0)
+                self.assertEqual(json.loads(out_closed.getvalue()), {})
+                self.assertEqual(err_closed.getvalue(), "")
 
 
 if __name__ == "__main__":

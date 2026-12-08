@@ -2,6 +2,19 @@
 
 All notable changes to Metis are documented in this file.
 
+## [0.3.1] - 2026-12-08
+
+### Fixed
+- **Windows `stdin` UTF-8 / mojibake fix (`metis/__main__.py`):** Reconfigured `sys.stdin` alongside `stdout`/`stderr` to UTF-8 and switched hook JSON input parsing (`_read_stdin_json`) to raw `sys.stdin.buffer.read().decode("utf-8", errors="replace")` with UTF-8 BOM trimming and fail-open handling for closed/non-TTY streams, eliminating mojibake for non-ASCII (e.g. Turkish) characters in `Stop` (`stream/`) traces and `PreInvocation` FTS5 queries under Windows `cp1252`/`cp1254`. Verified `note create --stdin` and `note edit --stdin` raw UTF-8 + CRLF preservation under non-UTF-8 defaults.
+
+### Added
+- **Configurable `[proposals].protected_files` (`metis/config.py`, `metis/writer.py`, `metis/distill.py`, `metis/schedule.py`, `metis/doctor.py`, `docs/REFERENCE.md`):** Approval-gated files are now configurable in `config.toml` under `[proposals] protected_files` (defaulting to `["mind/profile.md", "mind/decisions.md"]`, or configured `mind_files` equivalents, for full backward compatibility with v0.3.0 vaults). Users can add `"mind/memory.md"` or other vault-relative `.md` paths to block direct writes and route updates through `mind/proposals.md`.
+- **Optional `metis init --scaffold` flag (`metis/onboarding.py`, `metis/__main__.py`):** Pre-creates all configured optional folders (`01-inbox`, `02-projects`, `03-areas`, `04-archive`, `stream`, `wiki`, `private`) and `wiki/index.md` up front when desired.
+
+### Changed
+- **Thinking-partner `vault_agents.md` template (`metis/templates/vault_agents.md`):** Rewrote the vault instruction template into two distinct layers — conversational thinking-partner behavior on top (peer tone, no unsolicited file/diff/tool dumps, reasoned pushback, cross-note linking, clear separation of preferences/state/raw notes) and low-jargon background memory & safety mechanics below — while preserving `init --adopt` marker and section compatibility.
+- **Lazy / on-demand folder creation in `metis init` (`metis/onboarding.py`):** Default `metis init` now creates only core structure and files (`config.toml`, `AGENTS.md`, `CLAUDE.md`, and `mind/`). Numbered default folder names (`01-inbox`, `02-projects`, `03-areas`, `04-archive`) and `stream`, `wiki`, `private` remain configured in `config.toml` and are created automatically on first write; `doctor`, `lint`, `compact`, `search`, `maintain`, and hooks cleanly tolerate missing optional folders.
+
 ## [0.3.0] - 2026-12-07
 
 ### Added

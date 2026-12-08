@@ -212,6 +212,94 @@ class TestDistill(unittest.TestCase):
                 self.assertEqual(d3["tracked_files"], 1)
                 self.assertIn("index_stats", d3)
 
+    def test_custom_protected_files_distill_propose_and_approve_roundtrip(self) -> None:
+        from metis.proposals import approve_proposal, list_proposals
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            state_dir = Path(tmp) / "state"
+            _write(
+                vault / CONFIG_FILENAME,
+                "\n".join(
+                    [
+                        "[proposals]",
+                        'protected_files = ["mind/profile.md", "mind/decisions.md", "mind/memory.md", "wiki/charter.md"]',
+                    ]
+                )
+                + "\n",
+            )
+            cfg = load_config(vault, require_file=True)
+
+            self.assertTrue(is_protected_distill_target(cfg, "mind/memory.md"))
+            self.assertTrue(is_protected_distill_target(cfg, "wiki/charter.md"))
+            self.assertFalse(is_protected_distill_target(cfg, "mind/state.md"))
+
+            # Distill prompt excludes protected mind/memory.md from direct allowed writes and lists it in write boundary.
+            with mock.patch.dict(os.environ, {STATE_DIR_ENV_VAR: str(state_dir)}):
+                bundle = collect_distill_bundle(cfg)
+            prompt = render_distill_prompt(bundle, cfg)
+            self.assertIn("`mind/memory.md`", prompt)
+            self.assertIn("`wiki/charter.md`", prompt)
+            self.assertNotIn("concise `mind/memory.md`", prompt)
+
+            # Queue proposals via CLI for both shorthand (`memory`) and relative path (`wiki/charter.md`).
+            out1 = io.StringIO()
+            with redirect_stdout(out1):
+                rc1 = cli_main(
+                    [
+                        "distill",
+                        "propose",
+                        "--vault",
+                        str(vault),
+                        "--target",
+                        "memory",
+                        "--summary",
+                        "Prefers local-first workflows",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc1, 0)
+
+            out2 = io.StringIO()
+            with redirect_stdout(out2):
+                rc2 = cli_main(
+                    [
+                        "distill",
+                        "propose",
+                        "--vault",
+                        str(vault),
+                        "--target",
+                        "wiki/charter.md",
+                        "--summary",
+                        "Never add external API dependencies",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc2, 0)
+
+            # Unprotected target still fails cleanly.
+            with self.assertRaises(ValueError):
+                append_proposal(cfg, target="state", summary="Not protected")
+
+            pending = list_proposals(cfg, status="pending")
+            self.assertEqual(len(pending), 2)
+            approve_proposal(cfg, "1")
+            approve_proposal(cfg, "1")
+
+            self.assertIn("Prefers local-first workflows", cfg.memory_file.read_text(encoding="utf-8"))
+            self.assertIn(
+                "Never add external API dependencies",
+                (vault / "wiki" / "charter.md").read_text(encoding="utf-8"),
+            )
+
+            # A protected file with `visibility: private` frontmatter is rejected fail-closed.
+            _write(
+                vault / "wiki" / "charter.md",
+                "---\nvisibility: private\n---\n# Secret Charter\n",
+            )
+            with self.assertRaises(ValueError):
+                append_proposal(cfg, target="wiki/charter.md", summary="Should fail closed")
+
 
 if __name__ == "__main__":
     unittest.main()

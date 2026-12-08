@@ -31,6 +31,7 @@ from metis.config import (
     ConfigError,
     MindFiles,
     PrivacyConfig,
+    ProposalsConfig,
     RetrievalConfig,
     VaultConfig,
     VaultPaths,
@@ -139,7 +140,7 @@ from metis.writer import (
     resolve_note_path,
 )
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 __all__ = [
     "ALLOWED_PROPOSAL_TARGETS",
@@ -184,6 +185,7 @@ __all__ = [
     "PrivacyGuard",
     "Proposal",
     "ProposalActionResult",
+    "ProposalsConfig",
     "ProtectedNoteError",
     "RetrievalConfig",
     "ScheduleTemplate",

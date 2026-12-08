@@ -51,12 +51,12 @@ class ConflictError(ValueError):
 
 
 class ProtectedNoteError(ValueError):
-    """Raised when attempting to write a protected core mind file without approval."""
+    """Raised when attempting to write a protected file without approval."""
 
     def __init__(self, path: str, message: str | None = None) -> None:
         self.path = path
         detail = message or (
-            f"Note '{path}' is a protected core mind file (profile/decisions). "
+            f"Note '{path}' is a protected file (configured in config.toml protected_files). "
             "Queue updates via 'metis distill propose' and approve with "
             "'metis proposals approve', or pass allow_protected=True / --allow-protected."
         )
@@ -280,10 +280,10 @@ def _is_protected_note(config: VaultConfig, target: Path) -> bool:
     try:
         root = config.vault_root.resolve()
         target_rel = target.resolve().relative_to(root).as_posix().lower()
-        protected_rels = (
-            config.profile_file.resolve().relative_to(root).as_posix().lower(),
-            config.decisions_file.resolve().relative_to(root).as_posix().lower(),
-        )
+        protected_rels = {
+            p.resolve().relative_to(root).as_posix().lower()
+            for p in config.protected_file_paths
+        }
         return target_rel in protected_rels
     except (OSError, ValueError):
         return False
