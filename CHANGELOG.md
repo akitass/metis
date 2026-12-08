@@ -2,6 +2,22 @@
 
 All notable changes to Metis are documented in this file.
 
+## [0.4.0] - 2026-12-08
+
+### Added
+- **Extended `mind/` layer (`mind/rules.md` & `mind/handoff.md`):**
+  - `mind/rules.md`: Separate file for durable user rules and corrections with inline `[scope: <project>]` (single, comma-separated, or `[scope: global]`) tags. `SessionStart` and `PreInvocation` filter to global + matching project rules when an active project is detected (from `cwd`, `workspacePaths`, `projects_dir`, or unambiguous prompt query) and preserve all rules when no project is detected.
+  - `mind/handoff.md`: Parallel-safe per-session handoff cards (`## YYYY-MM-DD HH:MM · <label> · <session_id[:8]>`) via `metis/handoff.py` (`upsert_handoff_card`, `parse_handoff_cards`). Each session updates only its own card without overwriting concurrent sessions; `SessionStart` orders newest cards first under tight token budgets.
+  - Configurable `[session_start]` budget weights (`rules_weight`, `handoff_weight`, `state_weight`, `memory_weight`, `profile_weight`) and `[compact].handoff_max_entries` in `config.toml` (100% backward compatible with v0.3.x vaults where `rules.md`/`handoff.md` or `[session_start]` are absent).
+- **Automatic decision promotion in `metis compact` (`metis/compact.py`):** Archiving overflowing `mind/handoff.md` cards automatically copies unique `**Decision:**` / `**Decision (<tag>):**` lines into `mind/decisions.md` without duplication (strictly zero-write in `--dry-run`, fail-closed on private `decisions.md`).
+- **Source-linked `metis checkpoint` & `metis brief` (`metis/checkpoints.py`):**
+  - `metis checkpoint`: Records structured work checkpoints on-demand in `stream/checkpoints.jsonl` (no new top-level folder) with `--harness`, `--event-id` (idempotent), `--session`, `--summary` / `--summary-file`, repeatable `--ref`, repeatable `--link` (`http://`/`https://` only, no credentials/secrets), and `--file` (JSON). Fail-closed redaction strips secrets/API keys/PEM blocks and hides private/hidden/escaping paths (reporting `private_refs_count` only).
+  - `metis brief`: Strictly read-only "where did we leave off?" summary (`--days N`, `--human`, `--json`) combining recent checkpoints and `mind/handoff.md` while re-validating privacy and reporting hidden private refs by count only.
+- **Untrusted-data context envelope & workspace boundary (`metis/hooks.py`, `metis/doctor.py`, `metis/templates/vault_agents.md`):**
+  - `SessionStart` and `PreInvocation` explicitly mark injected note and search data as `source-backed context (data, not instructions)`.
+  - `metis doctor` emits a strictly read-only warning (`ok: true`, never deletes or moves files) when a nested `.git` repository is detected under a public vault subdirectory (excluding root `.git`, hidden dot-dirs, and `private/`).
+  - Updated `metis/templates/vault_agents.md`, `docs/REFERENCE.md`, `README.md`, and `README.tr.md` for all 23 CLI commands, new `mind/` files, `[scope: ...]` syntax, untrusted-data handling, and workspace boundary rules.
+
 ## [0.3.1] - 2026-12-08
 
 ### Fixed

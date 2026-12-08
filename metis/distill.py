@@ -305,6 +305,8 @@ def _resolve_append_proposal_target(config: VaultConfig, target: str) -> tuple[s
         "decisions": config.decisions_file,
         "memory": config.memory_file,
         "state": config.state_file,
+        "rules": config.rules_file,
+        "handoff": config.handoff_file,
     }
     if lowered in named_map:
         resolved = named_map[lowered]

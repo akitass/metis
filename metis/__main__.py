@@ -13,6 +13,16 @@ from metis.adapters import (
     INSTALLABLE_ADAPTERS,
     resolve_install_adapters,
 )
+from metis.checkpoints import (
+    DEFAULT_BRIEF_DAYS,
+    DEFAULT_HARNESS_NAME,
+    build_brief,
+    format_brief_human,
+    format_checkpoint_result,
+    load_checkpoint_input_file,
+    read_summary_file,
+    record_checkpoint,
+)
 from metis.compact import compact_vault, format_compact_report
 from metis.config import ConfigError, DEFAULT_ASSISTANT_NAME, find_vault_root, load_config
 from metis.distill import (
@@ -565,6 +575,94 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_checkpoint(args: argparse.Namespace) -> int:
+    if args.summary is not None and args.summary_file is not None:
+        raise ValueError("Specify either --summary or --summary-file, not both.")
+
+    vault_root = _resolve_vault_arg(args.vault)
+    cfg = load_config(vault_root, require_file=args.strict)
+
+    file_data: dict[str, object] = {}
+    if args.file:
+        file_data = load_checkpoint_input_file(cfg, args.file)
+
+    summary = ""
+    if args.summary is not None:
+        summary = args.summary
+    elif args.summary_file is not None:
+        summary = read_summary_file(cfg, args.summary_file)
+    elif "summary" in file_data and file_data["summary"] is not None:
+        if not isinstance(file_data["summary"], str):
+            raise ValueError("Checkpoint JSON field 'summary' must be a string.")
+        summary = file_data["summary"]
+
+    harness = args.harness
+    if not harness:
+        raw_h = file_data.get("harness")
+        if raw_h is not None and not isinstance(raw_h, str):
+            raise ValueError("Checkpoint JSON field 'harness' must be a string.")
+        harness = raw_h if (isinstance(raw_h, str) and raw_h.strip()) else DEFAULT_HARNESS_NAME
+
+    event_id = args.event_id
+    if event_id is None and "event_id" in file_data and file_data["event_id"] is not None:
+        if not isinstance(file_data["event_id"], str):
+            raise ValueError("Checkpoint JSON field 'event_id' must be a string.")
+        event_id = file_data["event_id"]
+
+    session = args.session
+    if session is None:
+        raw_s = file_data.get("session")
+        if raw_s is not None and not isinstance(raw_s, str):
+            raise ValueError("Checkpoint JSON field 'session' must be a string.")
+        session = raw_s or ""
+
+    file_refs_raw = file_data.get("refs")
+    if file_refs_raw is not None:
+        if not isinstance(file_refs_raw, list) or not all(isinstance(item, str) for item in file_refs_raw):
+            raise ValueError("Checkpoint JSON field 'refs' must be a list of strings.")
+    combined_refs = [*(file_refs_raw or []), *(args.refs or [])]
+
+    file_links_raw = file_data.get("links")
+    if file_links_raw is not None:
+        if not isinstance(file_links_raw, list) or not all(isinstance(item, str) for item in file_links_raw):
+            raise ValueError("Checkpoint JSON field 'links' must be a list of URL strings.")
+    combined_links = [*(file_links_raw or []), *(args.links or [])]
+
+    raw_ts = file_data.get("timestamp")
+    if raw_ts is not None and not isinstance(raw_ts, str):
+        raise ValueError("Checkpoint JSON field 'timestamp' must be an ISO-8601 string.")
+    timestamp = raw_ts.strip() if isinstance(raw_ts, str) and raw_ts.strip() else None
+
+    result = record_checkpoint(
+        cfg,
+        summary=summary,
+        harness=harness,
+        event_id=event_id,
+        session=session,
+        refs=combined_refs,
+        links=combined_links,
+        timestamp=timestamp,
+    )
+    if args.json:
+        _print_json_safe(result.to_dict())
+    else:
+        _print_text_safe(format_checkpoint_result(result))
+    return 0
+
+
+def _cmd_brief(args: argparse.Namespace) -> int:
+    if args.human and args.json:
+        raise ValueError("Specify either --human or --json, not both.")
+    vault_root = _resolve_vault_arg(args.vault)
+    cfg = load_config(vault_root, require_file=args.strict)
+    report = build_brief(cfg, days=args.days)
+    if args.json:
+        _print_json_safe(report.to_dict())
+    else:
+        _print_text_safe(format_brief_human(report))
+    return 0
+
+
 def _cmd_init(args: argparse.Namespace) -> int:
     vault_root = (
         Path(args.vault).expanduser().resolve()
@@ -905,7 +1003,7 @@ def build_parser() -> argparse.ArgumentParser:
     dp_prop.add_argument(
         "--target",
         required=True,
-        help="Target shorthand (profile, decisions, memory, state) or vault-relative .md path listed in protected_files.",
+        help="Target shorthand (profile, decisions, memory, state, rules, handoff) or vault-relative .md path listed in protected_files.",
     )
     dp_prop.add_argument("--summary", required=True, help="Concise description of the proposed update.")
     dp_prop.add_argument("--rationale", default="", help="Optional reason for the update.")
@@ -1219,6 +1317,74 @@ def build_parser() -> argparse.ArgumentParser:
     note_edit.add_argument("--strict", action="store_true", default=argparse.SUPPRESS)
     note_edit.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     note_edit.set_defaults(func=_cmd_note_edit)
+
+    checkpoint_parser = subparsers.add_parser(
+        "checkpoint",
+        help="Record a source-linked, secret-redacted work checkpoint into stream/checkpoints.jsonl.",
+    )
+    checkpoint_parser.add_argument("--vault", default=None, help="Path to vault root.")
+    checkpoint_parser.add_argument("--strict", action="store_true", default=False, help="Require config.toml.")
+    checkpoint_parser.add_argument(
+        "--harness",
+        default=None,
+        help="Harness or client name (e.g. claude, codex, antigravity, hermes, manual).",
+    )
+    checkpoint_parser.add_argument(
+        "--event-id",
+        dest="event_id",
+        default=None,
+        help="Stable idempotency key (re-sending the same event-id is a no-op).",
+    )
+    checkpoint_parser.add_argument("--session", default=None, help="Optional session identifier.")
+    checkpoint_parser.add_argument("--summary", default=None, help="Concise summary of the completed work.")
+    checkpoint_parser.add_argument(
+        "--summary-file",
+        dest="summary_file",
+        default=None,
+        help="Read UTF-8 summary text from a file.",
+    )
+    checkpoint_parser.add_argument(
+        "--ref",
+        dest="refs",
+        action="append",
+        default=[],
+        help="Vault-relative note/file reference (repeatable; private refs are hidden and counted only).",
+    )
+    checkpoint_parser.add_argument(
+        "--link",
+        dest="links",
+        action="append",
+        default=[],
+        help="External reference URL (repeatable; http:// or https:// only).",
+    )
+    checkpoint_parser.add_argument(
+        "--file",
+        default=None,
+        help="Load checkpoint fields from a JSON file (CLI flags override scalar values).",
+    )
+    checkpoint_parser.add_argument("--json", action="store_true", default=False, help="Output result as JSON.")
+    checkpoint_parser.set_defaults(func=_cmd_checkpoint)
+
+    brief_parser = subparsers.add_parser(
+        "brief",
+        help="Read-only 'where did we leave off?' summary combining recent checkpoints and mind/handoff.md.",
+    )
+    brief_parser.add_argument("--vault", default=None, help="Path to vault root.")
+    brief_parser.add_argument("--strict", action="store_true", default=False, help="Require config.toml.")
+    brief_parser.add_argument(
+        "--days",
+        type=int,
+        default=DEFAULT_BRIEF_DAYS,
+        help=f"Lookback window in days for checkpoints (default: {DEFAULT_BRIEF_DAYS}).",
+    )
+    brief_parser.add_argument(
+        "--human",
+        action="store_true",
+        default=False,
+        help="Render human-readable summary (default unless --json is passed).",
+    )
+    brief_parser.add_argument("--json", action="store_true", default=False, help="Output structured JSON.")
+    brief_parser.set_defaults(func=_cmd_brief)
 
     return parser
 

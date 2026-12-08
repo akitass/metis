@@ -9,6 +9,7 @@ stored outside the vault directory.
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import re
 import sys
@@ -26,10 +27,18 @@ DEFAULT_ASSISTANT_NAME = ""
 DEFAULT_MAX_TOKENS = 2000
 DEFAULT_PRE_INVOCATION_MAX_TOKENS = 800
 DEFAULT_STATE_MAX_ENTRIES = 20
+DEFAULT_HANDOFF_MAX_ENTRIES = 10
 DEFAULT_MEMORY_MAX_ENTRIES = 50
 DEFAULT_DECISIONS_MAX_ENTRIES = 50
 DEFAULT_STREAM_KEEP_DAYS = 14
 DEFAULT_COMPACT_ARCHIVE_SUBDIR = "compacted"
+DEFAULT_CHECKPOINTS_FILENAME = "checkpoints.jsonl"
+
+DEFAULT_SESSION_START_RULES_WEIGHT = 0.20
+DEFAULT_SESSION_START_HANDOFF_WEIGHT = 0.20
+DEFAULT_SESSION_START_STATE_WEIGHT = 0.20
+DEFAULT_SESSION_START_MEMORY_WEIGHT = 0.25
+DEFAULT_SESSION_START_PROFILE_WEIGHT = 0.15
 
 
 class ConfigError(ValueError):
@@ -59,6 +68,8 @@ class MindFiles:
     decisions: str = "decisions.md"
     state: str = "state.md"
     proposals: str = "proposals.md"
+    rules: str = "rules.md"
+    handoff: str = "handoff.md"
 
 
 @dataclass(frozen=True)
@@ -92,10 +103,22 @@ class RetrievalConfig:
 
 
 @dataclass(frozen=True)
+class SessionStartConfig:
+    """Relative token-budget weights for `SessionStart` context injection."""
+
+    rules_weight: float = DEFAULT_SESSION_START_RULES_WEIGHT
+    handoff_weight: float = DEFAULT_SESSION_START_HANDOFF_WEIGHT
+    state_weight: float = DEFAULT_SESSION_START_STATE_WEIGHT
+    memory_weight: float = DEFAULT_SESSION_START_MEMORY_WEIGHT
+    profile_weight: float = DEFAULT_SESSION_START_PROFILE_WEIGHT
+
+
+@dataclass(frozen=True)
 class CompactConfig:
     """Lossless compaction thresholds and archive destination settings."""
 
     state_max_entries: int = DEFAULT_STATE_MAX_ENTRIES
+    handoff_max_entries: int = DEFAULT_HANDOFF_MAX_ENTRIES
     memory_max_entries: int = DEFAULT_MEMORY_MAX_ENTRIES
     decisions_max_entries: int = DEFAULT_DECISIONS_MAX_ENTRIES
     stream_keep_days: int = DEFAULT_STREAM_KEEP_DAYS
@@ -117,6 +140,7 @@ class VaultConfig:
     privacy: PrivacyConfig = PrivacyConfig()
     proposals: ProposalsConfig = ProposalsConfig()
     retrieval: RetrievalConfig = RetrievalConfig()
+    session_start: SessionStartConfig = SessionStartConfig()
     compact: CompactConfig = CompactConfig()
 
     def resolve_vault_path(self, relative_path: str) -> Path:
@@ -217,6 +241,30 @@ class VaultConfig:
             self.vault_root,
             f"{self.paths.mind}/{self.mind_files.proposals}",
             label="mind_files.proposals",
+        )
+
+    @property
+    def rules_file(self) -> Path:
+        return _resolve_within_root(
+            self.vault_root,
+            f"{self.paths.mind}/{self.mind_files.rules}",
+            label="mind_files.rules",
+        )
+
+    @property
+    def handoff_file(self) -> Path:
+        return _resolve_within_root(
+            self.vault_root,
+            f"{self.paths.mind}/{self.mind_files.handoff}",
+            label="mind_files.handoff",
+        )
+
+    @property
+    def checkpoints_file(self) -> Path:
+        return _resolve_within_root(
+            self.vault_root,
+            f"{self.paths.stream}/{DEFAULT_CHECKPOINTS_FILENAME}",
+            label="paths.stream",
         )
 
     @property
@@ -414,6 +462,18 @@ def _get_positive_int(table: dict[str, Any], key: str, default: int, *, section:
     return val
 
 
+def _get_non_negative_float(
+    table: dict[str, Any], key: str, default: float, *, section: str
+) -> float:
+    val = table.get(key, default)
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ConfigError(f"'{section}.{key}' must be a non-negative number.")
+    fval = float(val)
+    if not math.isfinite(fval) or fval < 0.0:
+        raise ConfigError(f"'{section}.{key}' must be a finite non-negative number.")
+    return fval
+
+
 def _slugify(name: str) -> str:
     slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", name).strip("-").lower()
     return slug or "vault"
@@ -506,6 +566,7 @@ def load_config(
     privacy_tbl = _get_table(raw, "privacy")
     proposals_tbl = _get_table(raw, "proposals")
     retrieval_tbl = _get_table(raw, "retrieval")
+    session_start_tbl = _get_table(raw, "session_start")
     compact_tbl = _get_table(raw, "compact")
 
     vault_name = _get_str(vault_tbl, "name", DEFAULT_VAULT_NAME, section="vault")
@@ -533,6 +594,8 @@ def load_config(
         decisions=_get_str(mind_tbl, "decisions", defaults_mind.decisions, section="mind_files"),
         state=_get_str(mind_tbl, "state", defaults_mind.state, section="mind_files"),
         proposals=_get_str(mind_tbl, "proposals", defaults_mind.proposals, section="mind_files"),
+        rules=_get_str(mind_tbl, "rules", defaults_mind.rules, section="mind_files"),
+        handoff=_get_str(mind_tbl, "handoff", defaults_mind.handoff, section="mind_files"),
     )
 
     defaults_wiki = WikiFiles()
@@ -579,9 +642,45 @@ def load_config(
         ),
     )
 
+    session_start = SessionStartConfig(
+        rules_weight=_get_non_negative_float(
+            session_start_tbl,
+            "rules_weight",
+            DEFAULT_SESSION_START_RULES_WEIGHT,
+            section="session_start",
+        ),
+        handoff_weight=_get_non_negative_float(
+            session_start_tbl,
+            "handoff_weight",
+            DEFAULT_SESSION_START_HANDOFF_WEIGHT,
+            section="session_start",
+        ),
+        state_weight=_get_non_negative_float(
+            session_start_tbl,
+            "state_weight",
+            DEFAULT_SESSION_START_STATE_WEIGHT,
+            section="session_start",
+        ),
+        memory_weight=_get_non_negative_float(
+            session_start_tbl,
+            "memory_weight",
+            DEFAULT_SESSION_START_MEMORY_WEIGHT,
+            section="session_start",
+        ),
+        profile_weight=_get_non_negative_float(
+            session_start_tbl,
+            "profile_weight",
+            DEFAULT_SESSION_START_PROFILE_WEIGHT,
+            section="session_start",
+        ),
+    )
+
     compact = CompactConfig(
         state_max_entries=_get_positive_int(
             compact_tbl, "state_max_entries", DEFAULT_STATE_MAX_ENTRIES, section="compact"
+        ),
+        handoff_max_entries=_get_positive_int(
+            compact_tbl, "handoff_max_entries", DEFAULT_HANDOFF_MAX_ENTRIES, section="compact"
         ),
         memory_max_entries=_get_positive_int(
             compact_tbl, "memory_max_entries", DEFAULT_MEMORY_MAX_ENTRIES, section="compact"
@@ -618,6 +717,7 @@ def load_config(
         privacy=privacy,
         proposals=proposals,
         retrieval=retrieval,
+        session_start=session_start,
         compact=compact,
     )
 
@@ -643,6 +743,9 @@ def _validate_all_paths(config: VaultConfig) -> None:
         config.decisions_file,
         config.state_file,
         config.proposals_file,
+        config.rules_file,
+        config.handoff_file,
+        config.checkpoints_file,
         config.wiki_index_file,
         config.private_paths,
         config.protected_file_paths,
@@ -718,6 +821,8 @@ def render_default_config_toml(
             f"decisions = {_toml_quote(m.decisions)}",
             f"state = {_toml_quote(m.state)}",
             f"proposals = {_toml_quote(m.proposals)}",
+            f"rules = {_toml_quote(m.rules)}",
+            f"handoff = {_toml_quote(m.handoff)}",
             "",
             "[wiki_files]",
             f"index = {_toml_quote(w.index)}",
@@ -735,8 +840,17 @@ def render_default_config_toml(
             f"max_tokens = {DEFAULT_MAX_TOKENS}",
             f"pre_invocation_max_tokens = {DEFAULT_PRE_INVOCATION_MAX_TOKENS}",
             "",
+            "[session_start]",
+            "# Relative token-budget weights for SessionStart mind injection (redistributed when a file is empty/missing).",
+            f"rules_weight = {DEFAULT_SESSION_START_RULES_WEIGHT:.2f}",
+            f"handoff_weight = {DEFAULT_SESSION_START_HANDOFF_WEIGHT:.2f}",
+            f"state_weight = {DEFAULT_SESSION_START_STATE_WEIGHT:.2f}",
+            f"memory_weight = {DEFAULT_SESSION_START_MEMORY_WEIGHT:.2f}",
+            f"profile_weight = {DEFAULT_SESSION_START_PROFILE_WEIGHT:.2f}",
+            "",
             "[compact]",
             f"state_max_entries = {DEFAULT_STATE_MAX_ENTRIES}",
+            f"handoff_max_entries = {DEFAULT_HANDOFF_MAX_ENTRIES}",
             f"memory_max_entries = {DEFAULT_MEMORY_MAX_ENTRIES}",
             f"decisions_max_entries = {DEFAULT_DECISIONS_MAX_ENTRIES}",
             f"stream_keep_days = {DEFAULT_STREAM_KEEP_DAYS}",

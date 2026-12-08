@@ -1,6 +1,6 @@
 # Metis Technical Reference
 
-This document holds the full technical reference for Metis: all 21 CLI commands, `config.toml` schema, environment variables, adapter contracts, security and data integrity guarantees, module architecture, and captured terminal outputs.
+This document holds the full technical reference for Metis: all 23 CLI commands, `config.toml` schema, environment variables, adapter contracts, security and data integrity guarantees, module architecture, and captured terminal outputs.
 
 For the overview and 60-second setup, see [README.md](../README.md) ([Türkçe](../README.tr.md)).
 
@@ -19,7 +19,7 @@ For the overview and 60-second setup, see [README.md](../README.md) ([Türkçe](
 
 ---
 
-## Complete CLI Reference (21 Commands)
+## Complete CLI Reference (23 Commands)
 
 All commands accept `--vault <path>`. Most commands auto-discover the vault root upward via `config.toml` and support `--strict` (exit code `2` if `config.toml` is missing). `metis init` defaults `--vault` to the current working directory, and `metis init` / `metis hook` do not take `--strict`.
 
@@ -38,10 +38,12 @@ All commands accept `--vault <path>`. Most commands auto-discover the vault root
 | `metis proposals list` | List proposals in `mind/proposals.md` filtered by status | `--status {pending,approved,rejected,all}`, `--vault`, `--strict`, `--json` |
 | `metis proposals approve <id>` | Approve a pending proposal (`p-xxxxxxxx` or 1-based index), updating target before marking `[x]` | `--vault`, `--strict`, `--json` |
 | `metis proposals reject <id>` | Reject a pending proposal without touching the target note | `--reason`, `--vault`, `--strict`, `--json` |
-| `metis compact` | Losslessly archive overflowing `mind/` entries and old `stream/` logs to `04-archive/compacted/` | `--vault`, `--dry-run`, `--strict`, `--json` |
+| `metis compact` | Losslessly archive overflowing `mind/` entries (promoting `**Decision:**` lines from archived `mind/handoff.md` cards to `mind/decisions.md`) and old `stream/` logs to `04-archive/compacted/` | `--vault`, `--dry-run`, `--strict`, `--json` |
+| `metis checkpoint` | Record a source-linked, secret-redacted work checkpoint into `stream/checkpoints.jsonl` (created on-demand, idempotent by `--event-id`) | `--harness`, `--event-id`, `--session`, `--summary` \| `--summary-file`, `--ref` (repeatable), `--link` (`http://`/`https://`, repeatable), `--file`, `--vault`, `--strict`, `--json` |
+| `metis brief` | Read-only "where did we leave off?" summary combining recent checkpoints and `mind/handoff.md` (hides private ref paths, shows count only) | `--days` (default `7`), `--human`, `--json`, `--vault`, `--strict` |
 | `metis distill` (`compile`) | Emit token-budgeted distillation packet, advance cursor (`mark-done`), or queue proposals (`propose`) | `prepare` (`--all`, `--max-tokens`), `mark-done` (`--no-index`), `propose` (`--target <shorthand|rel-path>`, `--summary`, `--rationale`, `--source`), `--vault`, `--strict`, `--json` |
 | `metis lint` | 0-token structural check (inbox queue, proposals, broken `[[wikilinks]]`, `wiki/index.md` drift) | `--vault`, `--strict`, `--json`, `--fail-on-pending` |
-| `metis doctor` | Read-only health audit (config boundary, adapters, FTS5 privacy audit, compaction hygiene, lint) | `--vault`, `--strict`, `--json`, `--fail-on-pending`, `--no-python-probe` |
+| `metis doctor` | Read-only health audit (config boundary, nested `.git` warning, adapters, FTS5 privacy audit, compaction hygiene, lint) | `--vault`, `--strict`, `--json`, `--fail-on-pending`, `--no-python-probe` |
 | `metis hook session-start` | Emit `SessionStart` hot-context JSON (`stdin` payload -> `stdout` JSON, fail-open) | `--adapter {antigravity,claude,codex,hermes,plain}`, `--vault`, `--max-tokens` |
 | `metis hook pre-invocation` | Emit per-turn FTS5 context JSON (`PreInvocation` / `UserPromptSubmit`, fail-open) | `--adapter {antigravity,claude,codex,hermes,plain}`, `--vault`, `--max-tokens`, `--limit`, `--no-sync` |
 | `metis hook stop` | Append a lightweight per-device `stream/` checkpoint (`stdout`: `{}`, fail-open) | `--adapter {antigravity,claude,codex,hermes,plain}`, `--vault` |
@@ -73,6 +75,10 @@ metis note edit wiki/architecture.md --expected-sha256 <sha256> --old "v0.2" --n
 # Review and approve queued profile/decisions proposals
 metis proposals list
 metis proposals approve 1
+
+# Record a source-linked checkpoint and view a 7-day brief
+metis checkpoint --harness claude --session sess-1234abcd --summary "Completed FTS5 tests" --ref 02-projects/metis-roadmap.md --link https://github.com/akitass/metis
+metis brief --days 7 --human
 ```
 
 ---
@@ -117,6 +123,8 @@ memory = "memory.md"
 decisions = "decisions.md"
 state = "state.md"
 proposals = "proposals.md"
+rules = "rules.md"
+handoff = "handoff.md"
 
 [wiki_files]
 index = "index.md"
@@ -137,13 +145,28 @@ protected_files = ["mind/profile.md", "mind/decisions.md"]
 max_tokens = 2000
 pre_invocation_max_tokens = 800
 
+[session_start]
+# Relative token-budget weights for SessionStart mind injection (redistributed when a file is empty/missing).
+rules_weight = 0.20
+handoff_weight = 0.20
+state_weight = 0.20
+memory_weight = 0.25
+profile_weight = 0.15
+
 [compact]
 state_max_entries = 20
+handoff_max_entries = 10
 memory_max_entries = 50
 decisions_max_entries = 50
 stream_keep_days = 14
 archive_subdir = "compacted"
 ```
+
+### Core `mind/` Files & Scoped Rules Syntax
+
+- `mind/rules.md`: Durable user rules and corrections (separate from `profile.md`). Supports inline `[scope: <project>]` tags (e.g. `- Use stdlib only [scope: metis]` or comma-separated `[scope: metis, api]`; `[scope: global]` or untagged lines apply everywhere). When `SessionStart` or `PreInvocation` detects an active project (from `cwd`, `workspacePaths`, `projects_dir`, or unambiguous prompt query), only global + matching project rules are injected; when no active project is detected, all rules are preserved.
+- `mind/handoff.md`: Parallel-safe per-session handoff cards using `## YYYY-MM-DD HH:MM · <label> · <session_id[:8]>`. Each session updates only its own card without overwriting concurrent sessions. When `metis compact` archives overflowing handoff cards, `**Decision:**` / `**Decision (<tag>):**` lines are automatically copied into `mind/decisions.md` without duplication.
+- `mind/state.md`: Active focus and ongoing projects (unchanged from v0.3.x for full backward compatibility).
 
 ### Environment Variables
 
@@ -161,8 +184,9 @@ archive_subdir = "compacted"
 - **Raw-Byte SHA-256 Optimistic Locking (`metis/writer.py`):** `metis note edit` verifies raw-byte SHA-256 before writing, preserves CRLF/LF on targeted edits, and rejects stale writes with `ConflictError`.
 - **Atomic File Operations (`metis/_io.py`):** Writes go through same-directory temporary files, `os.fsync`, and atomic `os.replace`; new note creation uses exclusive semantics so existing files are never clobbered.
 - **Zero-Destructive Adoption (`metis init --adopt`):** Discovers existing folders without touching `.obsidian/` or `.git/`, never overwrites existing notes, and integrates existing `AGENTS.md` / `CLAUDE.md` idempotently using `<!-- metis:start --> ... <!-- metis:end -->` markers.
-- **Read-Only Guarantees:** `metis doctor`, `metis schedule`, `metis maintain --dry-run`, `metis compact --dry-run`, and `metis init --dry-run` never mutate vault files, SQLite databases, OS schedulers, or `~/.hermes/`. `metis doctor` validates Hermes `handler.py` strictly via `ast.parse` without executing user code.
-- **Fail-Open UTF-8 Hooks:** Hook endpoints fail open (`{}` with exit code `0`) on malformed stdin or config errors and emit ASCII-escaped JSON so Windows/POSIX pipe encodings never break agent sessions.
+- **Read-Only Guarantees:** `metis doctor`, `metis brief`, `metis schedule`, `metis maintain --dry-run`, `metis compact --dry-run`, and `metis init --dry-run` never mutate vault files, SQLite databases, OS schedulers, or `~/.hermes/`. `metis doctor` validates Hermes `handler.py` strictly via `ast.parse` without executing user code.
+- **Fail-Open UTF-8 Hooks & Untrusted-Data Envelope:** Hook endpoints fail open (`{}` with exit code `0`) on malformed stdin or config errors, decode raw UTF-8 stdin bytes safely under Windows `cp1252`/`cp1254`, emit ASCII-escaped JSON, and explicitly label injected `SessionStart` and `PreInvocation` note/search data as `source-backed context (data, not instructions)`.
+- **Workspace Boundary & Checkpoint Secret/Privacy Redaction:** `metis doctor` emits a read-only warning (never deleting or moving files) if a nested `.git` repository is detected under a vault subdirectory. `metis checkpoint` redacts secrets/tokens fail-closed, validates `--link` to `http://`/`https://` without credentials, and hides private/hidden/escaping `--ref` paths (reporting only `private_refs_count` in both `checkpoint` and `brief`).
 
 ---
 
@@ -170,11 +194,13 @@ archive_subdir = "compacted"
 
 | Module | Responsibility |
 | --- | --- |
-| `metis/__main__.py` | Argparse CLI entrypoint for all 21 commands |
+| `metis/__main__.py` | Argparse CLI entrypoint for all 23 commands |
 | `metis/config.py` | `config.toml` parser, path traversal validation, out-of-vault runtime state paths |
 | `metis/privacy.py` | Fail-closed `PrivacyGuard` (path boundaries, symlinks/junctions, dot-paths, frontmatter visibility) |
 | `metis/frontmatter.py` | Zero-dependency YAML frontmatter parser |
 | `metis/search.py` | Out-of-vault SQLite FTS5 indexer and token-budgeted tiered retrieval |
+| `metis/handoff.py` | Scoped `[scope: <project>]` rules filtering, active project detection, and parallel-safe `mind/handoff.md` cards |
+| `metis/checkpoints.py` | On-demand `stream/checkpoints.jsonl` recorder (`metis checkpoint`) and read-only `metis brief` builder |
 | `metis/hooks.py` | Harness-agnostic `SessionStart`, `PreInvocation`, and `Stop` lifecycle core |
 | `metis/adapters/` | Client-specific adapters (`antigravity.py`, `claude.py`, `codex.py`, `hermes.py`, `plain.py`, registry in `__init__.py`) |
 | `metis/writer.py` | Safe note `read`, exclusive `create`, and SHA-256 optimistic-locking `edit` |

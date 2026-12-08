@@ -32,11 +32,13 @@ from metis._io import (
     split_frontmatter_lines,
 )
 from metis.config import VaultConfig
+from metis.handoff import extract_handoff_decisions, parse_handoff_cards
 from metis.privacy import PrivacyGuard
 
 _H2_RE = re.compile(r"^##\s+")
 _TOP_BULLET_RE = re.compile(r"^(?:-|\*)\s+")
 _ENTRY_MARKER_RE = re.compile(r"<!--\s*metis-entry:([0-9a-f]{12}(?:#\d+)?)\s*-->")
+_DECISION_MARKER_RE = re.compile(r"<!--\s*metis-decision:([0-9a-f]{12})\s*-->")
 _STREAM_CHUNK_MARKER_RE = re.compile(r"<!--\s*metis-stream-chunk:([0-9a-f]{12})\s*-->")
 _STREAM_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})(?=$|[-_. ])")
 
@@ -52,6 +54,7 @@ class MindCompactResult:
     kept_entries: int
     already_archived: int
     changed: bool
+    promoted_decisions: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -62,6 +65,7 @@ class MindCompactResult:
             "kept_entries": self.kept_entries,
             "already_archived": self.already_archived,
             "changed": self.changed,
+            "promoted_decisions": self.promoted_decisions,
         }
 
 
@@ -84,6 +88,10 @@ class CompactReport:
     def total_moved_streams(self) -> int:
         return len(self.moved_files)
 
+    @property
+    def total_promoted_decisions(self) -> int:
+        return sum(item.promoted_decisions for item in self.mind_results)
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "vault_root": self.vault_root,
@@ -94,6 +102,7 @@ class CompactReport:
             "kept_files": list(self.kept_files),
             "total_archived_entries": self.total_archived_entries,
             "total_moved_streams": self.total_moved_streams,
+            "total_promoted_decisions": self.total_promoted_decisions,
         }
 
 
@@ -258,6 +267,89 @@ def _entry_fingerprint(entry: str, occurrence: int = 1) -> str:
     return base if occurrence <= 1 else f"{base}#{occurrence}"
 
 
+def _decision_fingerprint(tag: str, text: str) -> str:
+    norm_tag = " ".join(tag.strip().split()).lower()
+    norm_text = " ".join(text.strip().split()).lower()
+    return hashlib.sha256(f"{norm_tag}|{norm_text}".encode("utf-8")).hexdigest()[:12]
+
+
+def _promote_handoff_decisions(
+    config: VaultConfig,
+    guard: PrivacyGuard,
+    overflow_entries: list[str],
+    *,
+    dry_run: bool,
+    today: date,
+) -> int:
+    """Copy unique `**Decision:**` / `**Decision (...):**` lines from archived handoff cards into `mind/decisions.md`."""
+    candidates: list[tuple[str, str, str, str]] = []
+    for entry in overflow_entries:
+        cards = parse_handoff_cards(entry)
+        card_date = cards[0].timestamp.split(" ", 1)[0] if cards else today.isoformat()
+        sess_id = cards[0].session_id if cards else ""
+        for tag, dec_text in extract_handoff_decisions(entry):
+            candidates.append((card_date, sess_id, tag, dec_text))
+
+    if not candidates:
+        return 0
+
+    decisions_path = config.decisions_file
+    if guard.is_private_path(decisions_path) or guard.is_hidden_path(decisions_path):
+        return 0
+    if decisions_path.exists() or decisions_path.is_symlink():
+        if decisions_path.is_dir() or guard.is_private_file(decisions_path):
+            return 0
+        existing_text = (
+            decisions_path.read_text(encoding="utf-8")
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
+        )
+    else:
+        existing_text = ""
+
+    existing_fps = set(_DECISION_MARKER_RE.findall(existing_text))
+    existing_norm_texts = {
+        " ".join(t.strip().split()).lower()
+        for _, t in extract_handoff_decisions(existing_text)
+    }
+    # Normalize existing non-fenced bullet/prose statements without doing raw substring matching.
+    existing_lines = existing_text.splitlines()
+    existing_fences = fence_indent_mask(existing_lines)
+    for idx, raw_line in enumerate(existing_lines):
+        if existing_fences[idx] >= 0:
+            continue
+        cleaned_line = re.sub(r"<!--.*?-->", "", raw_line).strip()
+        if not cleaned_line or cleaned_line.startswith("#"):
+            continue
+        cleaned_line = re.sub(r"^(?:[-*]\s+)", "", cleaned_line)
+        cleaned_line = re.sub(r"^\[[^\]]+\]\s*", "", cleaned_line)
+        cleaned_line = re.sub(r"\s+_\(from handoff[^)]*\)_\s*$", "", cleaned_line, flags=re.IGNORECASE)
+        norm_stmt = " ".join(cleaned_line.strip().split()).lower()
+        if norm_stmt:
+            existing_norm_texts.add(norm_stmt)
+
+    new_lines: list[str] = []
+    for card_date, sess_id, tag, dec_text in candidates:
+        fp = _decision_fingerprint(tag, dec_text)
+        norm_text = " ".join(dec_text.strip().split()).lower()
+        if fp in existing_fps or norm_text in existing_norm_texts:
+            continue
+        existing_fps.add(fp)
+        existing_norm_texts.add(norm_text)
+        prefix = f"**Decision ({tag}):**" if tag else "**Decision:**"
+        origin = f" _(from handoff {sess_id})_" if sess_id else " _(from handoff)_"
+        new_lines.append(f"- [{card_date}] {prefix} {dec_text}{origin} <!-- metis-decision:{fp} -->")
+
+    if new_lines and not dry_run:
+        if existing_text.strip():
+            updated = existing_text.rstrip("\n") + "\n" + "\n".join(new_lines) + "\n"
+        else:
+            updated = "# Decisions\n\n" + "\n".join(new_lines) + "\n"
+        atomic_write_text(decisions_path, updated)
+
+    return len(new_lines)
+
+
 def _compact_single_mind_file(
     config: VaultConfig,
     guard: PrivacyGuard,
@@ -265,6 +357,8 @@ def _compact_single_mind_file(
     max_entries: int,
     *,
     dry_run: bool,
+    promote_decisions: bool = False,
+    today: date | None = None,
 ) -> MindCompactResult | None:
     if guard.is_private_path(source_file) or guard.is_hidden_path(source_file):
         return None
@@ -330,6 +424,17 @@ def _compact_single_mind_file(
         new_fingerprints.append(fp)
         new_blocks.append(f"<!-- metis-entry:{fp} -->\n{entry}")
 
+    promoted_decisions = 0
+    if promote_decisions and overflow:
+        if dry_run:
+            promoted_decisions = _promote_handoff_decisions(
+                config,
+                guard,
+                overflow,
+                dry_run=True,
+                today=today or datetime.now(timezone.utc).date(),
+            )
+
     if not dry_run:
         # Step 1 (crash-safe): write and verify archive file FIRST.
         if new_blocks:
@@ -353,7 +458,17 @@ def _compact_single_mind_file(
             if missing:
                 raise OSError(f"Failed to verify archived entries in {archive_file}: {missing}")
 
-        # Step 2: only after archive succeeds, rewrite trimmed main file atomically.
+        # Step 1b: promote unique decisions from archived handoff cards before trimming handoff.md.
+        if promote_decisions and overflow:
+            promoted_decisions = _promote_handoff_decisions(
+                config,
+                guard,
+                overflow,
+                dry_run=False,
+                today=today or datetime.now(timezone.utc).date(),
+            )
+
+        # Step 2: only after archive (and decision promotion) succeeds, rewrite trimmed main file atomically.
         updated_main = _render_mind_document(parsed, overflow_count)
         atomic_write_text(source_file, updated_main)
 
@@ -365,6 +480,7 @@ def _compact_single_mind_file(
         kept_entries=kept_count,
         already_archived=already_archived,
         changed=True,
+        promoted_decisions=promoted_decisions,
     )
 
 
@@ -511,19 +627,22 @@ def compact_vault(
     today = (now if now is not None else datetime.now(timezone.utc)).date()
 
     mind_specs = (
-        (config.state_file, config.compact.state_max_entries),
-        (config.memory_file, config.compact.memory_max_entries),
-        (config.decisions_file, config.compact.decisions_max_entries),
+        (config.handoff_file, config.compact.handoff_max_entries, True),
+        (config.state_file, config.compact.state_max_entries, False),
+        (config.memory_file, config.compact.memory_max_entries, False),
+        (config.decisions_file, config.compact.decisions_max_entries, False),
     )
 
     mind_results: list[MindCompactResult] = []
-    for file_path, threshold in mind_specs:
+    for file_path, threshold, promote_dec in mind_specs:
         res = _compact_single_mind_file(
             config,
             guard,
             file_path,
             threshold,
             dry_run=dry_run,
+            promote_decisions=promote_dec,
+            today=today,
         )
         if res is not None:
             mind_results.append(res)
@@ -557,10 +676,15 @@ def format_compact_report(report: CompactReport) -> str:
     ]
     for item in report.mind_results:
         state_label = "compact" if item.changed else "ok"
+        promoted_suffix = (
+            f", promoted_decisions={item.promoted_decisions}"
+            if item.promoted_decisions
+            else ""
+        )
         lines.append(
             f"  - {item.file} [{state_label}]: "
             f"total={item.total_entries}, archived={item.archived_entries}, "
-            f"already_archived={item.already_archived}, kept={item.kept_entries}"
+            f"already_archived={item.already_archived}, kept={item.kept_entries}{promoted_suffix}"
         )
 
     lines.append(

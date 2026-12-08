@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sqlite3
 from dataclasses import dataclass, field
@@ -22,7 +23,7 @@ from datetime import datetime
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
-from metis._io import rel_posix
+from metis._io import _is_link_or_junction, rel_posix
 from metis.adapters.antigravity import (
     ANTIGRAVITY_EXPECTED_EVENTS,
     ANTIGRAVITY_HOOK_KEY,
@@ -57,6 +58,7 @@ class ConfigAudit:
     config_path: str
     runtime_state_dir: str
     runtime_state_outside_vault: bool
+    nested_git_repos: tuple[str, ...] = ()
     issues: tuple[str, ...] = ()
 
     @property
@@ -69,6 +71,7 @@ class ConfigAudit:
             "config_path": self.config_path,
             "runtime_state_dir": self.runtime_state_dir,
             "runtime_state_outside_vault": self.runtime_state_outside_vault,
+            "nested_git_repos": list(self.nested_git_repos),
             "issues": list(self.issues),
         }
 
@@ -227,6 +230,51 @@ class DoctorReport:
         return payload
 
 
+def _find_nested_git_repos(config: VaultConfig) -> tuple[str, ...]:
+    """Read-only scan for nested `.git` directories/files inside vault subdirectories.
+
+    Excludes the vault root `.git` itself, skips symlinks/junctions, and prunes
+    private paths to uphold the hard privacy boundary. Never mutates disk.
+    """
+    vault_root = config.vault_root.resolve()
+    if not vault_root.is_dir():
+        return ()
+
+    guard = PrivacyGuard(config)
+    nested: list[str] = []
+
+    for dirpath, dirnames, filenames in os.walk(
+        vault_root,
+        topdown=True,
+        followlinks=False,
+        onerror=lambda _err: None,
+    ):
+        current = Path(dirpath)
+        is_root = current.resolve() == vault_root
+
+        if not is_root:
+            if ".git" in dirnames or ".git" in filenames:
+                try:
+                    rel_repo = (current / ".git").relative_to(vault_root).as_posix()
+                except ValueError:
+                    rel_repo = rel_posix(current / ".git", vault_root)
+                nested.append(rel_repo)
+
+        kept_dirs: list[str] = []
+        for dname in sorted(dirnames):
+            if dname.startswith("."):
+                continue
+            sub = current / dname
+            if _is_link_or_junction(sub):
+                continue
+            if guard.is_private_path(sub):
+                continue
+            kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+
+    return tuple(sorted(dict.fromkeys(nested)))
+
+
 def _audit_config(config: VaultConfig) -> tuple[ConfigAudit, list[str]]:
     warnings: list[str] = []
     issues: list[str] = []
@@ -262,6 +310,9 @@ def _audit_config(config: VaultConfig) -> tuple[ConfigAudit, list[str]]:
             config.decisions_file,
             config.state_file,
             config.proposals_file,
+            config.rules_file,
+            config.handoff_file,
+            config.checkpoints_file,
             config.wiki_index_file,
             config.private_paths,
             config.protected_file_paths,
@@ -269,12 +320,25 @@ def _audit_config(config: VaultConfig) -> tuple[ConfigAudit, list[str]]:
     except ConfigError as exc:
         issues.append(str(exc))
 
+    nested_git_repos = _find_nested_git_repos(config)
+    if nested_git_repos:
+        preview = ", ".join(nested_git_repos[:5])
+        if len(nested_git_repos) > 5:
+            preview += f", ... (+{len(nested_git_repos) - 5} more)"
+        noun = "repository" if len(nested_git_repos) == 1 else "repositories"
+        warnings.append(
+            f"Workspace boundary warning: found {len(nested_git_repos)} nested Git {noun} "
+            f"inside the vault ({preview}). Keep external code repositories outside the vault "
+            "(read-only warning; Metis never deletes or moves files)."
+        )
+
     return (
         ConfigAudit(
             config_exists=config_exists,
             config_path=str(config.config_path),
             runtime_state_dir=runtime_dir,
             runtime_state_outside_vault=runtime_outside,
+            nested_git_repos=nested_git_repos,
             issues=tuple(issues),
         ),
         warnings,
@@ -1430,6 +1494,10 @@ def format_doctor_report(report: DoctorReport) -> str:
         lines.append(f"   - runtime_state_dir: {cfg.runtime_state_dir} (outside vault: yes)")
     else:
         lines.append(f"   - runtime_state_dir: INVALID (inside vault) - {cfg.runtime_state_dir}")
+    if cfg.nested_git_repos:
+        lines.append(
+            f"   - nested_git_repos: {len(cfg.nested_git_repos)} warning(s) ({', '.join(cfg.nested_git_repos[:5])})"
+        )
 
     # 2. Harness hooks
     any_hook_issues = any(h.has_issues for h in report.hooks.values())

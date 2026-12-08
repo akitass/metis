@@ -34,7 +34,7 @@ _TARGET_PREFIX_RE = re.compile(r"^(?:`\[([^\[\]`]+)\]`|\[([^\[\]]+)\])\s+(.+)$")
 _DATE_META_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:\s*;\s*(.*))?$")
 _META_KEY_HINT_RE = re.compile(r"(?:^|;\s*)(?:rationale|source)\s*:", re.IGNORECASE)
 _META_SPLIT_RE = re.compile(r"\s*;\s*(?=(?:rationale|source)\s*:)", re.IGNORECASE)
-_NAMED_TARGETS = ("profile", "decisions", "memory", "state")
+_NAMED_TARGETS = ("profile", "decisions", "memory", "state", "rules", "handoff")
 
 
 @dataclass(frozen=True)
@@ -300,6 +300,10 @@ def resolve_proposal_target(config: VaultConfig, target: str) -> Path:
         target_path = config.memory_file
     elif lowered == "state":
         target_path = config.state_file
+    elif lowered == "rules":
+        target_path = config.rules_file
+    elif lowered == "handoff":
+        target_path = config.handoff_file
     else:
         candidate = Path(cleaned)
         if candidate.is_absolute() or cleaned.startswith("/") or bool(candidate.anchor):
@@ -311,7 +315,7 @@ def resolve_proposal_target(config: VaultConfig, target: str) -> Path:
         if not cleaned or not cleaned.lower().endswith(".md"):
             raise ValueError(
                 f"Unknown proposal target {target!r}; expected 'profile', 'decisions', "
-                "'memory', 'state', or a vault-relative '.md' path."
+                "'memory', 'state', 'rules', 'handoff', or a vault-relative '.md' path."
             )
         if any(part.startswith(".") for part in Path(cleaned).parts):
             raise ValueError(f"Proposal target cannot point inside hidden paths: {target!r}")
@@ -400,6 +404,10 @@ def _default_heading_for_target(config: VaultConfig, target_path: Path) -> str:
         return "# Long-Term Memory"
     if resolved == config.state_file.resolve():
         return "# Active State"
+    if resolved == config.rules_file.resolve():
+        return "# User Rules"
+    if resolved == config.handoff_file.resolve():
+        return "# Session Handoff"
     return f"# {target_path.stem}"
 
 

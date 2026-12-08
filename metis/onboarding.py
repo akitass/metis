@@ -454,6 +454,8 @@ def render_vault_agents_markdown(
         decisions_file=config.mind_files.decisions,
         state_file=config.mind_files.state,
         proposals_file=config.mind_files.proposals,
+        rules_file=config.mind_files.rules,
+        handoff_file=config.mind_files.handoff,
         wiki_index_file=f"{config.paths.wiki}/{config.wiki_files.index}",
     )
 
@@ -507,6 +509,8 @@ def _render_starter_files(
         config.decisions_file: "# Decisions\n\n<!-- Durable architectural, project, and personal decisions. -->\n",
         config.state_file: "# Active State\n\n<!-- Rolling cross-session handoff and current focus. -->\n",
         config.proposals_file: "# Pending Proposals\n\n<!-- Proposed updates to protected files awaiting user approval. -->\n",
+        config.rules_file: "# User Rules\n\n<!-- Durable user rules and corrections. Optional inline scope: [scope: project-name] -->\n",
+        config.handoff_file: "# Session Handoff\n\n<!-- One card per session: ## YYYY-MM-DD HH:MM · <label> · <session_id[:8]> -->\n",
         root / "AGENTS.md": agents_md,
         root / "CLAUDE.md": claude_md,
     }
