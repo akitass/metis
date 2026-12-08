@@ -22,6 +22,7 @@ class NormalizedSessionStartEvent:
     """Harness-agnostic `SessionStart` input."""
 
     vault_candidates: tuple[str, ...] = ()
+    session_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -42,6 +43,10 @@ class NormalizedStopEvent:
     reason: str = ""
     is_continuation: bool = False
     vault_candidates: tuple[str, ...] = ()
+    edited_files: tuple[str, ...] = ()
+    has_edits: bool = False
+    last_edit_at: str = ""
+    transcript_path: str = ""
 
 
 class HookAdapter(Protocol):
@@ -58,6 +63,8 @@ class HookAdapter(Protocol):
     def format_pre_invocation(self, context: str) -> dict[str, Any]: ...
 
     def parse_stop(self, payload: dict[str, Any]) -> NormalizedStopEvent: ...
+
+    def format_stop_block(self, reason: str) -> dict[str, Any]: ...
 
 
 def default_python_command() -> str:
@@ -152,6 +159,113 @@ def clean_prompt_query(raw: Any) -> str:
     if len(cleaned) < 2:
         return ""
     return cleaned
+
+
+_WRITE_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "edit",
+        "write",
+        "multiedit",
+        "notebookedit",
+        "edit_file",
+        "write_file",
+        "write_to_file",
+        "create_file",
+        "save_file",
+        "patch_file",
+        "apply_patch",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "str_replace_editor",
+        "str_replace_based_edit_tool",
+        "file_edit",
+        "file_write",
+    }
+)
+
+
+def _is_write_tool_name(name: Any) -> bool:
+    if not isinstance(name, str) or not name.strip():
+        return False
+    lowered = name.strip().lower()
+    if lowered in _WRITE_TOOL_NAMES:
+        return True
+    base = lowered.rsplit(".", 1)[-1].rsplit("/", 1)[-1]
+    return base in _WRITE_TOOL_NAMES
+
+
+def _extract_paths_from_tool_obj(obj: dict[str, Any]) -> list[str]:
+    paths: list[str] = []
+    sources: list[dict[str, Any]] = [obj]
+    for nested_key in ("input", "arguments", "args", "params"):
+        nested = obj.get(nested_key)
+        if isinstance(nested, dict):
+            sources.append(nested)
+    for src in sources:
+        for path_key in ("file_path", "path", "TargetFile", "target_file", "Path", "filename"):
+            val = src.get(path_key)
+            if isinstance(val, str) and val.strip():
+                paths.append(val.strip())
+    return paths
+
+
+def extract_stop_edit_hints(payload: dict[str, Any]) -> tuple[tuple[str, ...], bool, str, str]:
+    """Extract `(edited_files, has_edits, last_edit_at, transcript_path)` from a raw Stop payload."""
+    if not isinstance(payload, dict):
+        return (), False, "", ""
+
+    edited_files: list[str] = []
+    has_edits = False
+    last_edit_at = ""
+
+    for bool_key in ("has_edits", "edited", "files_modified", "vault_edited"):
+        if payload.get(bool_key) is True:
+            has_edits = True
+
+    for ts_key in ("last_edit_at", "edited_at"):
+        val = payload.get(ts_key)
+        if isinstance(val, str) and val.strip():
+            last_edit_at = val.strip()
+            break
+
+    for list_key in ("edited_files", "modified_files", "changed_files", "files_edited", "vault_edits"):
+        raw = payload.get(list_key)
+        if isinstance(raw, str) and raw.strip():
+            if raw.strip() not in edited_files:
+                edited_files.append(raw.strip())
+        elif isinstance(raw, list):
+            for item in raw:
+                if isinstance(item, str) and item.strip() and item.strip() not in edited_files:
+                    edited_files.append(item.strip())
+
+    for tools_key in ("tool_calls", "tools_used", "tool_uses"):
+        raw_tools = payload.get(tools_key)
+        if not isinstance(raw_tools, list):
+            continue
+        for entry in raw_tools:
+            if isinstance(entry, str):
+                if _is_write_tool_name(entry):
+                    has_edits = True
+                continue
+            if not isinstance(entry, dict):
+                continue
+            tool_name = entry.get("name") or entry.get("tool") or entry.get("tool_name") or ""
+            if not _is_write_tool_name(tool_name):
+                continue
+            has_edits = True
+            for p in _extract_paths_from_tool_obj(entry):
+                if p not in edited_files:
+                    edited_files.append(p)
+            ts_val = entry.get("timestamp") or entry.get("at")
+            if isinstance(ts_val, str) and ts_val.strip():
+                last_edit_at = ts_val.strip()
+
+    if edited_files:
+        has_edits = True
+
+    raw_transcript = payload.get("transcript_path")
+    transcript_path = raw_transcript.strip() if isinstance(raw_transcript, str) and raw_transcript.strip() else ""
+    return tuple(edited_files), has_edits, last_edit_at, transcript_path
 
 
 from metis.adapters.antigravity import (
@@ -281,6 +395,7 @@ __all__ = [
     "PlainAdapter",
     "clean_prompt_query",
     "default_python_command",
+    "extract_stop_edit_hints",
     "format_python_command_for_shell",
     "get_adapter",
     "get_adapter_events",

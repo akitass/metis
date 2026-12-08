@@ -35,6 +35,7 @@ DEFAULT_COMPACT_ARCHIVE_SUBDIR = "compacted"
 DEFAULT_CHECKPOINTS_FILENAME = "checkpoints.jsonl"
 DEFAULT_LEARNINGS_FILENAME = "learnings.jsonl"
 DEFAULT_VERIFY_STALE_DAYS = 14
+DEFAULT_REQUIRE_CHECKPOINT_ON_EDIT = False
 
 DEFAULT_SESSION_START_RULES_WEIGHT = 0.20
 DEFAULT_SESSION_START_HANDOFF_WEIGHT = 0.20
@@ -136,6 +137,13 @@ class VerifyConfig:
 
 
 @dataclass(frozen=True)
+class HooksConfig:
+    """Lifecycle hook policy configuration (`[hooks]`)."""
+
+    require_checkpoint_on_edit: bool = DEFAULT_REQUIRE_CHECKPOINT_ON_EDIT
+
+
+@dataclass(frozen=True)
 class VaultConfig:
     """Resolved, validated configuration for a Metis vault."""
 
@@ -154,6 +162,7 @@ class VaultConfig:
     session_start: SessionStartConfig = SessionStartConfig()
     compact: CompactConfig = CompactConfig()
     verify: VerifyConfig = VerifyConfig()
+    hooks: HooksConfig = HooksConfig()
 
     @property
     def effective_note_language(self) -> str:
@@ -491,6 +500,13 @@ def _get_positive_int(table: dict[str, Any], key: str, default: int, *, section:
     return val
 
 
+def _get_bool(table: dict[str, Any], key: str, default: bool, *, section: str) -> bool:
+    val = table.get(key, default)
+    if not isinstance(val, bool):
+        raise ConfigError(f"'{section}.{key}' must be a boolean (true or false).")
+    return val
+
+
 def _get_non_negative_float(
     table: dict[str, Any], key: str, default: float, *, section: str
 ) -> float:
@@ -598,6 +614,7 @@ def load_config(
     session_start_tbl = _get_table(raw, "session_start")
     compact_tbl = _get_table(raw, "compact")
     verify_tbl = _get_table(raw, "verify")
+    hooks_tbl = _get_table(raw, "hooks")
 
     vault_name = _get_str(vault_tbl, "name", DEFAULT_VAULT_NAME, section="vault")
     language = _get_str(vault_tbl, "language", DEFAULT_LANGUAGE, section="vault")
@@ -745,6 +762,15 @@ def load_config(
         ),
     )
 
+    hooks = HooksConfig(
+        require_checkpoint_on_edit=_get_bool(
+            hooks_tbl,
+            "require_checkpoint_on_edit",
+            DEFAULT_REQUIRE_CHECKPOINT_ON_EDIT,
+            section="hooks",
+        ),
+    )
+
     config = VaultConfig(
         vault_root=root,
         config_path=config_path,
@@ -761,6 +787,7 @@ def load_config(
         session_start=session_start,
         compact=compact,
         verify=verify,
+        hooks=hooks,
     )
 
     # Eagerly validate every configured path stays inside vault_root.
@@ -904,6 +931,9 @@ def render_default_config_toml(
             "",
             "[verify]",
             f"stale_days = {DEFAULT_VERIFY_STALE_DAYS}",
+            "",
+            "[hooks]",
+            "require_checkpoint_on_edit = false",
             "",
         ]
     )

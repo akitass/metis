@@ -9,6 +9,7 @@ from metis.adapters import (
     NormalizedSessionStartEvent,
     NormalizedStopEvent,
     clean_prompt_query,
+    extract_stop_edit_hints,
 )
 
 
@@ -33,7 +34,13 @@ class PlainAdapter:
     name = "plain"
 
     def parse_session_start(self, payload: dict[str, Any]) -> NormalizedSessionStartEvent:
-        return NormalizedSessionStartEvent(vault_candidates=_extract_candidates(payload))
+        session_id = ""
+        if isinstance(payload, dict):
+            session_id = str(payload.get("session_id") or payload.get("conversationId") or "").strip()
+        return NormalizedSessionStartEvent(
+            vault_candidates=_extract_candidates(payload),
+            session_id=session_id,
+        )
 
     def format_session_start(self, context: str) -> dict[str, Any]:
         return {"context": context} if context.strip() else {}
@@ -58,6 +65,7 @@ class PlainAdapter:
     def parse_stop(self, payload: dict[str, Any]) -> NormalizedStopEvent:
         if not isinstance(payload, dict):
             return NormalizedStopEvent()
+        edited_files, has_edits, last_edit_at, transcript_path = extract_stop_edit_hints(payload)
         return NormalizedStopEvent(
             session_id=str(payload.get("session_id") or payload.get("conversationId") or "").strip(),
             summary=str(
@@ -73,4 +81,16 @@ class PlainAdapter:
                 or payload.get("stop_hook_active")
             ),
             vault_candidates=_extract_candidates(payload),
+            edited_files=edited_files,
+            has_edits=has_edits,
+            last_edit_at=last_edit_at,
+            transcript_path=transcript_path,
         )
+
+    def format_stop_block(self, reason: str) -> dict[str, Any]:
+        if not reason.strip():
+            return {}
+        return {
+            "decision": "block",
+            "reason": reason,
+        }

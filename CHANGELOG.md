@@ -2,6 +2,16 @@
 
 All notable changes to Metis are documented in this file.
 
+## [0.6.2] - 2026-12-08
+
+### Added
+- **Optional `Stop` hook checkpoint gate (`[hooks].require_checkpoint_on_edit`):**
+  - Added `[hooks]` configuration section in `config.toml` (`HooksConfig` in `metis/config.py`) with `require_checkpoint_on_edit = false` by default (100% backward compatible with existing silent `Stop` behavior).
+  - When `require_checkpoint_on_edit = true`, `metis hook stop` still appends the normal per-device `stream/` trace and then checks whether vault files (excluding `stream/` and hidden dot-paths) were edited during the session (via payload `edited_files`/`tool_calls`, optional JSONL `transcript_path`, or out-of-vault `SessionStart` mtime watermark) without a subsequent matching checkpoint in `stream/checkpoints.jsonl`.
+  - Blocks once across all adapters (`claude`, `codex`, `antigravity`, `hermes`, `plain`) with a concise `metis checkpoint --session <id> --harness <harness> --summary "..." --ref <path>` reminder while strictly hiding private paths (`PrivacyGuard`).
+  - Dual anti-loop protection: always allows stop when `stop_hook_active` / `continuationActive` / `is_continuation` is set, plus a single-turn out-of-vault block fingerprint guard in `stop-gate-state.json`.
+  - Documented `[hooks].require_checkpoint_on_edit` in `docs/REFERENCE.md`, `README.md`, and `README.tr.md`, and added unit + Windows UTF-8 subprocess tests in `tests/test_hooks.py`.
+
 ## [0.6.1] - 2026-12-08
 
 ### Fixed

@@ -29,6 +29,7 @@ from metis.adapters import (
     NormalizedStopEvent,
     clean_prompt_query,
     default_python_command,
+    extract_stop_edit_hints,
     format_python_command_for_shell,
 )
 from metis.frontmatter import parse_frontmatter
@@ -79,7 +80,18 @@ class HermesAdapter:
     name = "hermes"
 
     def parse_session_start(self, payload: dict[str, Any]) -> NormalizedSessionStartEvent:
-        return NormalizedSessionStartEvent(vault_candidates=_extract_candidates(payload))
+        session_id = ""
+        if isinstance(payload, dict):
+            session_id = _sanitize_meta(
+                payload.get("session_id")
+                or payload.get("conversationId")
+                or payload.get("chat_id")
+                or ""
+            )
+        return NormalizedSessionStartEvent(
+            vault_candidates=_extract_candidates(payload),
+            session_id=session_id,
+        )
 
     def format_session_start(self, context: str) -> dict[str, Any]:
         if not context.strip():
@@ -139,6 +151,7 @@ class HermesAdapter:
         else:
             reason = raw_reason or platform
 
+        edited_files, has_edits, last_edit_at, transcript_path = extract_stop_edit_hints(payload)
         return NormalizedStopEvent(
             session_id=session_id,
             summary=summary,
@@ -149,7 +162,21 @@ class HermesAdapter:
                 or payload.get("continuationActive") is True
             ),
             vault_candidates=_extract_candidates(payload),
+            edited_files=edited_files,
+            has_edits=has_edits,
+            last_edit_at=last_edit_at,
+            transcript_path=transcript_path,
         )
+
+    def format_stop_block(self, reason: str) -> dict[str, Any]:
+        if not reason.strip():
+            return {}
+        return {
+            "adapter": "hermes",
+            "event": "stop",
+            "decision": "block",
+            "reason": reason,
+        }
 
 
 def build_hermes_skill_markdown(*, python_cmd: str | None = None) -> str:

@@ -12,6 +12,7 @@ from metis.adapters import (
     NormalizedSessionStartEvent,
     NormalizedStopEvent,
     clean_prompt_query,
+    extract_stop_edit_hints,
     format_python_command_for_shell,
 )
 
@@ -61,7 +62,13 @@ class AntigravityAdapter:
     name = "antigravity"
 
     def parse_session_start(self, payload: dict[str, Any]) -> NormalizedSessionStartEvent:
-        return NormalizedSessionStartEvent(vault_candidates=_extract_candidates(payload))
+        session_id = ""
+        if isinstance(payload, dict):
+            session_id = str(payload.get("conversationId") or payload.get("session_id") or "").strip()
+        return NormalizedSessionStartEvent(
+            vault_candidates=_extract_candidates(payload),
+            session_id=session_id,
+        )
 
     def format_session_start(self, context: str) -> dict[str, Any]:
         if not context.strip():
@@ -105,6 +112,7 @@ class AntigravityAdapter:
     def parse_stop(self, payload: dict[str, Any]) -> NormalizedStopEvent:
         if not isinstance(payload, dict):
             return NormalizedStopEvent()
+        edited_files, has_edits, last_edit_at, transcript_path = extract_stop_edit_hints(payload)
         return NormalizedStopEvent(
             session_id=str(payload.get("conversationId") or payload.get("session_id") or "").strip(),
             summary=str(
@@ -116,7 +124,26 @@ class AntigravityAdapter:
                 or payload.get("stop_hook_active") is True
             ),
             vault_candidates=_extract_candidates(payload),
+            edited_files=edited_files,
+            has_edits=has_edits,
+            last_edit_at=last_edit_at,
+            transcript_path=transcript_path,
         )
+
+    def format_stop_block(self, reason: str) -> dict[str, Any]:
+        if not reason.strip():
+            return {}
+        return {
+            "decision": "block",
+            "reason": reason,
+            "injectSteps": [
+                {
+                    "systemMessage": {
+                        "systemMessage": reason,
+                    }
+                }
+            ],
+        }
 
 
 def build_antigravity_hooks_config(

@@ -1034,6 +1034,283 @@ class TestHooks(unittest.TestCase):
                 self.assertEqual(json.loads(out_closed.getvalue()), {})
                 self.assertEqual(err_closed.getvalue(), "")
 
+    def test_stop_require_checkpoint_on_edit_default_false_and_validation(self) -> None:
+        from metis.config import ConfigError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            state_dir = Path(tmp) / "state"
+            _write(vault / CONFIG_FILENAME, "[vault]\nname = 'DefaultOff'\n")
+            edited = _write(vault / "wiki" / "note.md", "# Note\nUpdated.\n")
+
+            with mock.patch.dict(os.environ, {STATE_DIR_ENV_VAR: str(state_dir)}):
+                cfg = load_config(vault, require_file=True)
+                self.assertFalse(cfg.hooks.require_checkpoint_on_edit)
+
+                # Even with explicit edit hints and no checkpoint, default false stays completely silent.
+                out = handle_stop(
+                    {
+                        "cwd": str(vault),
+                        "session_id": "sess-off-1",
+                        "last_assistant_message": "Edited wiki/note.md",
+                        "edited_files": [str(edited)],
+                    },
+                    adapter="claude",
+                    device_slug="dev1",
+                )
+                self.assertEqual(out, {})
+                stream_files = list((vault / "stream").glob("*-dev1.md"))
+                self.assertEqual(len(stream_files), 1)
+                self.assertIn("Edited wiki/note.md", stream_files[0].read_text(encoding="utf-8"))
+
+            # Non-boolean value must fail config validation.
+            _write(vault / CONFIG_FILENAME, '[hooks]\nrequire_checkpoint_on_edit = "yes"\n')
+            with self.assertRaises(ConfigError):
+                load_config(vault, require_file=True)
+
+    def test_stop_require_checkpoint_on_edit_gate_lifecycle_adapters_and_anti_loop(self) -> None:
+        from datetime import timedelta
+        from metis.checkpoints import record_checkpoint
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            state_dir = Path(tmp) / "state"
+            outside = Path(tmp) / "outside.md"
+            _write(outside, "# External\n")
+            _write(
+                vault / CONFIG_FILENAME,
+                "[vault]\nname = 'GateVault'\n[hooks]\nrequire_checkpoint_on_edit = true\n",
+            )
+            note_path = _write(vault / "wiki" / "plan.md", "# Plan\nInitial.\n")
+            priv_path = _write(vault / "private" / "secret.md", "# Secret\nHidden.\n")
+
+            t0 = datetime(2026, 12, 8, 10, 0, 0, tzinfo=timezone.utc)
+            t_edit = t0 + timedelta(seconds=30)
+            t_cp_before = t0 + timedelta(seconds=10)
+            t_cp_after = t0 + timedelta(seconds=60)
+
+            os.utime(note_path, (t0.timestamp() - 60, t0.timestamp() - 60))
+            os.utime(priv_path, (t0.timestamp() - 60, t0.timestamp() - 60))
+
+            with mock.patch.dict(os.environ, {STATE_DIR_ENV_VAR: str(state_dir)}):
+                cfg = load_config(vault, require_file=True)
+                self.assertTrue(cfg.hooks.require_checkpoint_on_edit)
+
+                # 1) No edits in session (and external edits outside vault) -> allow silently.
+                handle_session_start(
+                    {"cwd": str(vault), "session_id": "sess-noedit"},
+                    adapter="claude",
+                    now=t0,
+                )
+                out_noedit = handle_stop(
+                    {
+                        "cwd": str(vault),
+                        "session_id": "sess-noedit",
+                        "last_assistant_message": "Just answered a question.",
+                        "edited_files": [str(outside)],
+                    },
+                    adapter="claude",
+                    now=t_edit,
+                    device_slug="dev2",
+                )
+                self.assertEqual(out_noedit, {})
+
+                # 2) Edit occurred (tool_calls) + no checkpoint -> blocks & still records stream trace!
+                os.utime(note_path, (t_edit.timestamp(), t_edit.timestamp()))
+                out_block_claude = handle_stop(
+                    {
+                        "cwd": str(vault),
+                        "session_id": "sess-edit-1",
+                        "last_assistant_message": "Updated wiki/plan.md",
+                        "tool_calls": [
+                            {"name": "Edit", "input": {"file_path": str(note_path)}},
+                        ],
+                    },
+                    adapter="claude",
+                    now=t_edit,
+                    device_slug="dev2",
+                )
+                self.assertEqual(out_block_claude.get("decision"), "block")
+                reason = out_block_claude.get("reason", "")
+                self.assertIn("metis checkpoint --session sess-edit-1 --harness claude", reason)
+                self.assertIn("--ref wiki/plan.md", reason)
+                # Normal stream trace must still have been written.
+                stream_txt = (vault / "stream" / "2026-12-08-dev2.md").read_text(encoding="utf-8")
+                self.assertIn("Updated wiki/plan.md", stream_txt)
+
+                # 3) Infinite-loop protection Layer 1 (`stop_hook_active: true`) -> allows immediately.
+                out_cont = handle_stop(
+                    {
+                        "cwd": str(vault),
+                        "session_id": "sess-edit-1",
+                        "stop_hook_active": True,
+                        "edited_files": [str(note_path)],
+                    },
+                    adapter="claude",
+                    now=t_edit,
+                    device_slug="dev2",
+                )
+                self.assertEqual(out_cont, {})
+
+                # 4) Infinite-loop protection Layer 2 (single-turn guard even without stop_hook_active) -> allows!
+                out_retry = handle_stop(
+                    {
+                        "cwd": str(vault),
+                        "session_id": "sess-edit-1",
+                        "edited_files": [str(note_path)],
+                    },
+                    adapter="claude",
+                    now=t_edit,
+                    device_slug="dev2",
+                )
+                self.assertEqual(out_retry, {})
+
+                # 5) Stale checkpoint BEFORE edit still blocks; checkpoint AFTER edit allows!
+                record_checkpoint(
+                    cfg,
+                    summary="Earlier work before edit",
+                    harness="codex",
+                    session="sess-edit-2",
+                    now=t_cp_before,
+                )
+                out_stale_cp = handle_stop(
+                    {
+                        "cwd": str(vault),
+                        "session_id": "sess-edit-2",
+                        "edited_files": ["wiki/plan.md"],
+                        "last_edit_at": t_edit.isoformat(),
+                    },
+                    adapter="codex",
+                    now=t_edit,
+                    device_slug="dev2",
+                )
+                self.assertEqual(out_stale_cp.get("decision"), "block")
+                self.assertIn("--harness codex", out_stale_cp.get("reason", ""))
+
+                record_checkpoint(
+                    cfg,
+                    summary="Updated wiki/plan.md after edit",
+                    harness="codex",
+                    session="sess-edit-2",
+                    refs=("wiki/plan.md",),
+                    now=t_cp_after,
+                )
+                out_after_cp = handle_stop(
+                    {
+                        "cwd": str(vault),
+                        "session_id": "sess-edit-2",
+                        "edited_files": ["wiki/plan.md"],
+                        "last_edit_at": t_edit.isoformat(),
+                    },
+                    adapter="codex",
+                    now=t_cp_after,
+                    device_slug="dev2",
+                )
+                self.assertEqual(out_after_cp, {})
+
+                # 6) Automatic mtime detection via SessionStart watermark + Antigravity/Hermes/Plain block formats.
+                t_s3 = t_cp_after + timedelta(seconds=30)
+                t_s3_edit = t_s3 + timedelta(seconds=10)
+                handle_session_start(
+                    {"cwd": str(vault), "conversationId": "agy-sess-3"},
+                    adapter="antigravity",
+                    now=t_s3,
+                )
+                os.utime(note_path, (t_s3_edit.timestamp(), t_s3_edit.timestamp()))
+                out_agy = handle_stop(
+                    {
+                        "cwd": str(vault),
+                        "conversationId": "agy-sess-3",
+                        "lastUserInput": "Save architecture notes",
+                    },
+                    adapter="antigravity",
+                    now=t_s3_edit,
+                    device_slug="dev2",
+                )
+                self.assertEqual(out_agy.get("decision"), "block")
+                self.assertIn("injectSteps", out_agy)
+                self.assertIn("--harness antigravity", out_agy["reason"])
+
+                # Hermes block format + transcript_path detection + private path never leaked in --ref!
+                transcript_file = Path(tmp) / "transcript.jsonl"
+                _write(
+                    transcript_file,
+                    json.dumps(
+                        {
+                            "timestamp": t_s3_edit.isoformat(),
+                            "message": {
+                                "content": [
+                                    {
+                                        "type": "tool_use",
+                                        "name": "write_file",
+                                        "input": {"file_path": str(priv_path)},
+                                    }
+                                ]
+                            },
+                        }
+                    )
+                    + "\n",
+                )
+                out_hermes = handle_stop(
+                    {
+                        "cwd": str(vault),
+                        "session_id": "hermes-priv-4",
+                        "transcript_path": str(transcript_file),
+                    },
+                    adapter="hermes",
+                    now=t_s3_edit,
+                    device_slug="dev2",
+                )
+                self.assertEqual(out_hermes.get("adapter"), "hermes")
+                self.assertEqual(out_hermes.get("decision"), "block")
+                self.assertNotIn("private/secret.md", out_hermes.get("reason", ""))
+                self.assertNotIn("secret.md", out_hermes.get("reason", ""))
+
+    def test_stop_require_checkpoint_on_edit_windows_utf8_subprocess(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            state_dir = Path(tmp) / "state"
+            _write(
+                vault / CONFIG_FILENAME,
+                "[vault]\nname = 'WinGate'\n[hooks]\nrequire_checkpoint_on_edit = true\n",
+            )
+            tr_note = _write(vault / "wiki" / "öğrenme-notu.md", "# Öğrenme Notu\nTürkçe içerik.\n")
+
+            env = os.environ.copy()
+            env["PYTHONUTF8"] = "0"
+            env["PYTHONIOENCODING"] = "cp1254"
+            repo_root = str(Path(__file__).resolve().parent.parent)
+            env["PYTHONPATH"] = (
+                f"{repo_root}{os.pathsep}{env['PYTHONPATH']}"
+                if env.get("PYTHONPATH")
+                else repo_root
+            )
+            env[STATE_DIR_ENV_VAR] = str(state_dir)
+            env["METIS_DEVICE_ID"] = "win-gate"
+
+            payload_bytes = json.dumps(
+                {
+                    "cwd": str(vault),
+                    "session_id": "win-sess-99",
+                    "last_assistant_message": "Türkçe güncelleme: ğşüöçıĞŞÜÖÇİ",
+                    "edited_files": [str(tr_note)],
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
+
+            proc = subprocess.run(
+                [sys.executable, "-m", "metis", "hook", "stop", "--adapter", "claude", "--vault", str(vault)],
+                input=payload_bytes,
+                capture_output=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
+            parsed = json.loads(proc.stdout.decode("ascii"))
+            self.assertEqual(parsed.get("decision"), "block")
+            self.assertIn("wiki/öğrenme-notu.md", parsed.get("reason", ""))
+            self.assertIn("--session win-sess-99 --harness claude", parsed.get("reason", ""))
+
 
 if __name__ == "__main__":
     unittest.main()

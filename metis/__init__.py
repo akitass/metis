@@ -40,6 +40,7 @@ from metis.config import (
     DEFAULT_MAX_TOKENS,
     DEFAULT_MEMORY_MAX_ENTRIES,
     DEFAULT_PRE_INVOCATION_MAX_TOKENS,
+    DEFAULT_REQUIRE_CHECKPOINT_ON_EDIT,
     DEFAULT_SESSION_START_HANDOFF_WEIGHT,
     DEFAULT_SESSION_START_MEMORY_WEIGHT,
     DEFAULT_SESSION_START_PROFILE_WEIGHT,
@@ -50,6 +51,7 @@ from metis.config import (
     DEFAULT_VERIFY_STALE_DAYS,
     CompactConfig,
     ConfigError,
+    HooksConfig,
     MindFiles,
     PrivacyConfig,
     ProposalsConfig,
@@ -96,13 +98,16 @@ from metis.handoff import (
 from metis.hooks import (
     DEFAULT_PRE_INVOCATION_LIMIT,
     PRE_INVOCATION_HEADER,
+    STOP_GATE_STATE_FILENAME,
     UNTRUSTED_CONTEXT_LABEL,
     build_antigravity_hooks_config,
     build_claude_hooks_config,
     build_pre_invocation_context,
     build_session_context,
+    evaluate_stop_checkpoint_gate,
     format_pre_invocation_output,
     format_session_start_output,
+    format_stop_block_output,
     handle_pre_invocation,
     handle_session_start,
     handle_stop,
@@ -221,7 +226,7 @@ from metis.writer import (
     resolve_note_path,
 )
 
-__version__ = "0.6.1"
+__version__ = "0.6.2"
 
 __all__ = [
     "ALLOWED_PROPOSAL_TARGETS",
@@ -249,6 +254,7 @@ __all__ = [
     "DEFAULT_MEMORY_MAX_ENTRIES",
     "DEFAULT_PRE_INVOCATION_LIMIT",
     "DEFAULT_PRE_INVOCATION_MAX_TOKENS",
+    "DEFAULT_REQUIRE_CHECKPOINT_ON_EDIT",
     "DEFAULT_SCHEDULE_TIME",
     "DEFAULT_SESSION_START_HANDOFF_WEIGHT",
     "DEFAULT_SESSION_START_MEMORY_WEIGHT",
@@ -264,6 +270,7 @@ __all__ = [
     "HandoffCard",
     "HermesAdapter",
     "HookAdapterAudit",
+    "HooksConfig",
     "IndexStats",
     "InitResult",
     "LearningRecord",
@@ -290,6 +297,7 @@ __all__ = [
     "REJECTED_SECTION_HEADING",
     "RejectedProposalError",
     "RetrievalConfig",
+    "STOP_GATE_STATE_FILENAME",
     "ScheduleTemplate",
     "SearchHit",
     "SearchIndexAudit",
@@ -340,6 +348,7 @@ __all__ = [
     "edit_note",
     "ensure_codex_config_toml",
     "estimate_tokens",
+    "evaluate_stop_checkpoint_gate",
     "extract_handoff_decisions",
     "extract_rule_scopes",
     "filter_rules_for_project",
@@ -360,6 +369,7 @@ __all__ = [
     "format_schedule_output",
     "format_search_response",
     "format_session_start_output",
+    "format_stop_block_output",
     "format_task_human",
     "format_tasks_list_human",
     "format_verify_report",
