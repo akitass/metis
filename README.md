@@ -40,6 +40,7 @@ Paste this into Claude Code, Codex, Antigravity, or Hermes:
    `metis init --vault <path> --adopt --dry-run --non-interactive --adapter <client>`
    Show the preview and ask for confirmation before running without `--dry-run`. (For a brand-new vault, omit `--adopt`.)
 4. **Verify** with `metis doctor --vault <path> --strict --json` and make sure `"ok"` is `true`.
+5. **Sandboxed installs:** If the sandbox blocks writing `search.db` outside the vault during `init`/`setup`, Metis logs a non-fatal warning and auto-builds the index on the next `SessionStart` hook (or when the user runs `metis index --vault <path>` from their terminal).
 
 </details>
 

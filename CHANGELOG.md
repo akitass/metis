@@ -2,6 +2,17 @@
 
 All notable changes to Metis are documented in this file.
 
+## [0.6.3] - 2026-12-09
+
+### Fixed
+- **Sandbox-friendly FTS5 index bootstrap (`metis/hooks.py`, `metis/onboarding.py`, `README.md`, `README.tr.md`):**
+  - `handle_session_start` (and `handle_stop`) now silently bootstrap `search.db` via `index_vault(cfg)` when missing, skip rebuilds when `search.db` already exists, stay non-fatal on `OSError`/`sqlite3.Error`, and preserve all `PrivacyGuard` exclusions.
+  - `setup_vault_hooks` and `initialize_vault` now catch `PermissionError`/`OSError`/`sqlite3.Error` when warming `search.db` outside the vault and emit a clear non-fatal warning pointing to automatic `SessionStart` bootstrap or `metis index --vault <path>` from the user's terminal (`metis doctor` remains strictly read-only).
+  - Documented this sandbox behavior under the AI agent install instructions in `README.md` and `README.tr.md`.
+- **Direct default tone in `metis/templates/vault_agents.md`:**
+  - Tightened `## 1. Identity & Language` and `## 2. Thinking Partner Behavior` so the default voice is explicitly direct, concise, and grounded — avoiding forced warmth, sycophancy, cheerleading, or multi-question coach/therapist intros.
+  - Updated empty-profile guidance so agents answer the user's first message directly and learn profile details naturally over conversation (or with at most one short, concrete question when needed) instead of running an interview.
+
 ## [0.6.2] - 2026-12-08
 
 ### Added

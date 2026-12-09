@@ -15,6 +15,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -35,6 +36,7 @@ from metis.config import (
     render_default_config_toml,
 )
 from metis.hooks import install_hooks
+from metis.search import index_vault
 
 TEMPLATE_DIR = Path(__file__).resolve().parent / "templates"
 VAULT_AGENTS_TEMPLATE_PATH = TEMPLATE_DIR / "vault_agents.md"
@@ -834,6 +836,16 @@ def initialize_vault(
             git_initialized, git_warn = _maybe_init_git(root)
             if git_warn:
                 warnings.append(git_warn)
+
+    if not dry_run:
+        try:
+            index_vault(cfg)
+        except (PermissionError, OSError, sqlite3.Error) as exc:
+            warnings.append(
+                f"Could not build search index at {cfg.search_db_path} ({exc}). "
+                f"The index will auto-build on the next SessionStart hook, or run "
+                f"'metis index --vault {root}' from your terminal."
+            )
 
     return InitResult(
         vault_root=str(root),

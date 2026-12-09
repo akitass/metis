@@ -17,6 +17,7 @@ import re
 import shlex
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -812,6 +813,22 @@ def evaluate_stop_checkpoint_gate(
     )
 
 
+def _bootstrap_search_index_if_missing(config: VaultConfig) -> None:
+    """Silently build the out-of-vault FTS5 index on first hook run if missing.
+
+    Non-fatal: catches filesystem and SQLite errors (e.g. sandboxed runs) so
+    hooks never fail or block user sessions. Skips work when `search.db`
+    already exists, and delegates to `index_vault` so `PrivacyGuard`
+    boundaries remain strictly enforced.
+    """
+    try:
+        if config.search_db_path.is_file():
+            return
+        index_vault(config)
+    except (OSError, sqlite3.Error):
+        pass
+
+
 def handle_session_start(
     payload: dict[str, Any],
     *,
@@ -832,6 +849,7 @@ def handle_session_start(
     if vault_root is None:
         return {}
     cfg = load_config(vault_root)
+    _bootstrap_search_index_if_missing(cfg)
     _record_session_start_watermark(cfg, session_id=event.session_id, now=now)
     explicit_proj = payload.get("project") if isinstance(payload, dict) else ""
     active_project = detect_active_project(
@@ -916,6 +934,7 @@ def handle_stop(
     )
     if vault_root is not None:
         cfg = load_config(vault_root)
+        _bootstrap_search_index_if_missing(cfg)
         record_stop_event(
             cfg,
             event,
@@ -1048,9 +1067,18 @@ def setup_vault_hooks(
         adapter: get_adapter_events(adapter) for adapter in adapters_tuple
     }
 
-    index_stats = index_vault(cfg) if sync_index else None
-
     warnings: list[str] = []
+    index_stats = None
+    if sync_index:
+        try:
+            index_stats = index_vault(cfg)
+        except (PermissionError, OSError, sqlite3.Error) as exc:
+            warnings.append(
+                f"Could not build search index at {cfg.search_db_path} ({exc}). "
+                f"The index will auto-build on the next SessionStart hook, or run "
+                f"'metis index --vault {cfg.vault_root}' from your terminal."
+            )
+
     if not cfg.config_path.is_file():
         warnings.append(
             f"No config.toml found in {cfg.vault_root}. "

@@ -40,6 +40,7 @@ Claude Code, Codex, Antigravity veya Hermes'e şunu yapıştırman yeterli:
    `metis init --vault <yol> --adopt --dry-run --non-interactive --adapter <istemci>`
    Önizlemeyi kullanıcıya göster, onay aldıktan sonra `--dry-run` olmadan çalıştır. (Sıfırdan yeni kasa için `--adopt` kullanma.)
 4. **`metis doctor --vault <yol> --strict --json`** çalıştırıp `"ok": true` olduğunu doğrula.
+5. **Sandbox kurulumları:** Sandbox, `init`/`setup` sırasında kasa dışına `search.db` yazılmasını engellerse Metis ölümcül olmayan bir uyarı yazar; indeks bir sonraki `SessionStart` hook'unda (veya kullanıcı kendi terminalinden `metis index --vault <yol>` çalıştırdığında) otomatik oluşturulur.
 
 </details>
 

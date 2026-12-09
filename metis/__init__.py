@@ -226,7 +226,7 @@ from metis.writer import (
     resolve_note_path,
 )
 
-__version__ = "0.6.2"
+__version__ = "0.6.3"
 
 __all__ = [
     "ALLOWED_PROPOSAL_TARGETS",

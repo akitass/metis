@@ -545,6 +545,52 @@ class TestOnboarding(unittest.TestCase):
                 self.assertEqual(len(res_dry.created_dirs), 9)
                 self.assertFalse(dry_vault.exists())
 
+    def test_initialize_vault_degrades_gracefully_on_index_permission_error(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "sandbox-vault"
+            with mock.patch(
+                "metis.onboarding.index_vault",
+                side_effect=PermissionError("sandbox denied state dir"),
+            ):
+                res = initialize_vault(
+                    vault,
+                    OnboardingAnswers(
+                        vault_name="SandboxBrain",
+                        adapters=("antigravity",),
+                    ),
+                )
+            self.assertTrue((vault / "config.toml").is_file())
+            self.assertTrue((vault / ".agents" / "hooks.json").is_file())
+            self.assertTrue(
+                any(
+                    "SessionStart" in w and "metis index --vault" in w
+                    for w in res.warnings
+                ),
+                res.warnings,
+            )
+
+    def test_vault_agents_template_enforces_direct_default_tone_and_no_coach_intro(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "tone-vault"
+            initialize_vault(
+                vault,
+                OnboardingAnswers(vault_name="ToneBrain", adapters=()),
+            )
+            agents_text = (vault / "AGENTS.md").read_text(encoding="utf-8")
+            line_count = len(agents_text.splitlines())
+            self.assertGreaterEqual(line_count, 35)
+            self.assertLessEqual(line_count, 42)
+            lower = agents_text.lower()
+            self.assertIn("direct, concise, and grounded", lower)
+            self.assertIn("no forced warmth", lower)
+            self.assertIn("sycophancy", lower)
+            self.assertIn("cheerleading", lower)
+            self.assertIn("coach/therapist", lower)
+            self.assertIn("answer the user's first message directly", lower)
+            self.assertIn("instead of running an interview", lower)
+
 
 if __name__ == "__main__":
     unittest.main()

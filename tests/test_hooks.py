@@ -1311,6 +1311,106 @@ class TestHooks(unittest.TestCase):
             self.assertIn("wiki/öğrenme-notu.md", parsed.get("reason", ""))
             self.assertIn("--session win-sess-99 --harness claude", parsed.get("reason", ""))
 
+    def test_session_start_auto_bootstraps_missing_index_and_respects_privacy(self) -> None:
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            state_dir = Path(tmp) / "state"
+            _write(vault / CONFIG_FILENAME, "[vault]\nname = 'BootstrapVault'\n")
+            _write(vault / "mind" / "memory.md", "# Memory\nPublicMemoryToken123\n")
+            _write(vault / "wiki" / "public.md", "# Public Note\nPublicWikiToken456\n")
+            _write(vault / "private" / "secret.md", "# Secret\nPrivateFolderSecret789\n")
+            _write(
+                vault / "wiki" / "hidden.md",
+                "---\nvisibility: private\n---\n# Hidden\nPrivateFrontmatterSecret000\n",
+            )
+
+            with mock.patch.dict(os.environ, {STATE_DIR_ENV_VAR: str(state_dir)}):
+                cfg = load_config(vault, require_file=True)
+                self.assertFalse(cfg.search_db_path.exists())
+
+                out = handle_session_start(
+                    {"cwd": str(vault)},
+                    adapter="antigravity",
+                )
+                self.assertIn("injectSteps", out)
+                self.assertTrue(cfg.search_db_path.is_file())
+
+                # Verify public notes are indexed and private notes are strictly excluded.
+                conn = sqlite3.connect(str(cfg.search_db_path))
+                try:
+                    rows = conn.execute("SELECT path, body FROM documents_fts").fetchall()
+                finally:
+                    conn.close()
+                indexed_paths = {r[0] for r in rows}
+                indexed_bodies = "\n".join(r[1] for r in rows)
+                self.assertIn("wiki/public.md", indexed_paths)
+                self.assertNotIn("private/secret.md", indexed_paths)
+                self.assertNotIn("wiki/hidden.md", indexed_paths)
+                self.assertNotIn("PrivateFolderSecret789", indexed_bodies)
+                self.assertNotIn("PrivateFrontmatterSecret000", indexed_bodies)
+
+                # Subsequent SessionStart skips index_vault when search.db already exists.
+                with mock.patch("metis.hooks.index_vault") as mock_index:
+                    out2 = handle_session_start(
+                        {"cwd": str(vault)},
+                        adapter="antigravity",
+                    )
+                self.assertIn("injectSteps", out2)
+                mock_index.assert_not_called()
+
+    def test_session_start_bootstrap_is_non_fatal_on_write_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            state_dir = Path(tmp) / "state"
+            _write(vault / CONFIG_FILENAME, "[vault]\nname = 'SandboxVault'\n")
+            _write(vault / "mind" / "memory.md", "# Memory\nStillInjectsContext\n")
+
+            with mock.patch.dict(os.environ, {STATE_DIR_ENV_VAR: str(state_dir)}):
+                cfg = load_config(vault, require_file=True)
+                self.assertFalse(cfg.search_db_path.exists())
+
+                for exc in (PermissionError("sandbox blocked"), OSError("read-only fs")):
+                    with mock.patch("metis.hooks.index_vault", side_effect=exc):
+                        out = handle_session_start(
+                            {"cwd": str(vault)},
+                            adapter="claude",
+                        )
+                    self.assertIn("hookSpecificOutput", out)
+                    self.assertIn(
+                        "StillInjectsContext",
+                        out["hookSpecificOutput"]["additionalContext"],
+                    )
+
+    def test_setup_vault_hooks_degrades_gracefully_on_index_permission_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            state_dir = Path(tmp) / "state"
+            _write(vault / CONFIG_FILENAME, "[vault]\nname = 'SandboxSetup'\n")
+
+            with mock.patch.dict(os.environ, {STATE_DIR_ENV_VAR: str(state_dir)}):
+                with mock.patch(
+                    "metis.hooks.index_vault",
+                    side_effect=PermissionError("sandbox denied AppData"),
+                ):
+                    result = setup_vault_hooks(
+                        vault,
+                        adapters=("antigravity",),
+                        python_cmd=sys.executable,
+                        sync_index=True,
+                    )
+                self.assertIsNone(result["index_stats"])
+                self.assertEqual(len(result["installed"]), 1)
+                self.assertTrue((vault / ".agents" / "hooks.json").is_file())
+                self.assertTrue(
+                    any(
+                        "SessionStart" in w and "metis index --vault" in w
+                        for w in result["warnings"]
+                    ),
+                    result["warnings"],
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
