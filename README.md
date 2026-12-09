@@ -105,7 +105,7 @@ Need another client? All adapters live in thin, self-contained modules under `me
 | `metis search "<query>" [--also "<alt>"]` | Search public notes (including `kind: person` `aliases`) via SQLite FTS5 with optional cross-language merge |
 | `metis proposals add \| list \| approve \| reject` | Queue (with optional `--quote`), review, approve, or permanently reject protected-file updates |
 | `metis learn add \| list \| dismiss` | Stage tentative learning candidates in `stream/learnings.jsonl` before promoting to `wiki/` |
-| `metis checkpoint` / `metis brief` | Record source-linked work checkpoints (`stream/checkpoints.jsonl`; optionally enforced on `Stop` via `[hooks].require_checkpoint_on_edit = true`) and summarize recent work, handoffs, and open tasks |
+| `metis checkpoint` / `metis brief` | Record source-linked work checkpoints (`stream/checkpoints.jsonl` + daily `stream/YYYY-MM-DD.md`; reminded once on `Stop` after uncheckpointed edits by default via `[hooks].require_checkpoint_on_edit = true`) and summarize recent work, handoffs, and open tasks |
 | `metis task create\|update\|list\|show` | Manage Markdown tasks under `tasks/` with revision optimistic locking and optional strict evidence checks |
 | `metis verify` | Read-only memory accuracy audit (broken refs in `mind/` & `tasks/`, closed-task drift, stale `handoff.md`/`state.md`) |
 | `metis maintain` | Run index refresh + lossless compact + read-only health check |

@@ -13,6 +13,7 @@ from metis.adapters.hermes import (
     build_hermes_skill_markdown,
 )
 from metis.checkpoints import (
+    DAILY_OUTCOMES_NOTICE,
     DEFAULT_BRIEF_DAYS,
     BriefReport,
     CheckpointRecord,
@@ -20,6 +21,7 @@ from metis.checkpoints import (
     build_brief,
     format_brief_human,
     format_checkpoint_result,
+    get_latest_public_checkpoint,
     record_checkpoint,
     redact_secrets,
     validate_checkpoint_link,
@@ -227,7 +229,7 @@ from metis.writer import (
     resolve_note_path,
 )
 
-__version__ = "0.6.4"
+__version__ = "0.6.5"
 
 __all__ = [
     "ALLOWED_PROPOSAL_TARGETS",
@@ -245,6 +247,7 @@ __all__ = [
     "ConfigAudit",
     "ConfigError",
     "ConflictError",
+    "DAILY_OUTCOMES_NOTICE",
     "DEFAULT_BRIEF_DAYS",
     "DEFAULT_CHECKPOINTS_FILENAME",
     "DEFAULT_COMPACT_ARCHIVE_SUBDIR",
@@ -377,6 +380,7 @@ __all__ = [
     "format_verify_report",
     "generate_schedule_template",
     "get_distill_state_path",
+    "get_latest_public_checkpoint",
     "get_task",
     "handle_pre_invocation",
     "handle_session_start",

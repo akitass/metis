@@ -1034,22 +1034,65 @@ class TestHooks(unittest.TestCase):
                 self.assertEqual(json.loads(out_closed.getvalue()), {})
                 self.assertEqual(err_closed.getvalue(), "")
 
-    def test_stop_require_checkpoint_on_edit_default_false_and_validation(self) -> None:
-        from metis.config import ConfigError
+    def test_stop_require_checkpoint_on_edit_default_true_opt_out_and_validation(self) -> None:
+        import metis
+        from metis.config import (
+            DEFAULT_REQUIRE_CHECKPOINT_ON_EDIT,
+            ConfigError,
+            render_default_config_toml,
+        )
+
+        self.assertTrue(DEFAULT_REQUIRE_CHECKPOINT_ON_EDIT)
+        self.assertIs(metis.DEFAULT_REQUIRE_CHECKPOINT_ON_EDIT, DEFAULT_REQUIRE_CHECKPOINT_ON_EDIT)
+        self.assertIn("require_checkpoint_on_edit = true", render_default_config_toml())
 
         with tempfile.TemporaryDirectory() as tmp:
             vault = Path(tmp) / "vault"
             state_dir = Path(tmp) / "state"
-            _write(vault / CONFIG_FILENAME, "[vault]\nname = 'DefaultOff'\n")
+            _write(vault / CONFIG_FILENAME, "[vault]\nname = 'DefaultOn'\n")
             edited = _write(vault / "wiki" / "note.md", "# Note\nUpdated.\n")
 
             with mock.patch.dict(os.environ, {STATE_DIR_ENV_VAR: str(state_dir)}):
                 cfg = load_config(vault, require_file=True)
                 self.assertFalse(cfg.hooks.stream_trace)
-                self.assertFalse(cfg.hooks.require_checkpoint_on_edit)
+                self.assertTrue(cfg.hooks.require_checkpoint_on_edit)
 
-                # Even with explicit edit hints and no checkpoint, defaults stay silent and write no stream trace.
-                out = handle_stop(
+                # Default True: blocks once on uncheckpointed edit without writing a stream trace.
+                out_block = handle_stop(
+                    {
+                        "cwd": str(vault),
+                        "session_id": "sess-default-1",
+                        "last_assistant_message": "Edited wiki/note.md",
+                        "edited_files": [str(edited)],
+                    },
+                    adapter="claude",
+                    device_slug="dev1",
+                )
+                self.assertEqual(out_block.get("decision"), "block")
+                self.assertIn("metis checkpoint --session sess-default-1", out_block.get("reason", ""))
+                self.assertFalse((vault / "stream").exists())
+
+                # Second attempt on the same edit batch allows cleanly (single-turn anti-loop guard).
+                out_second = handle_stop(
+                    {
+                        "cwd": str(vault),
+                        "session_id": "sess-default-1",
+                        "last_assistant_message": "Edited wiki/note.md",
+                        "edited_files": [str(edited)],
+                    },
+                    adapter="claude",
+                    device_slug="dev1",
+                )
+                self.assertEqual(out_second, {})
+
+                # Explicit opt-out (`require_checkpoint_on_edit = false`): stays silent even with uncheckpointed edits.
+                _write(
+                    vault / CONFIG_FILENAME,
+                    "[vault]\nname = 'DefaultOn'\n[hooks]\nrequire_checkpoint_on_edit = false\n",
+                )
+                cfg_off = load_config(vault, require_file=True)
+                self.assertFalse(cfg_off.hooks.require_checkpoint_on_edit)
+                out_off = handle_stop(
                     {
                         "cwd": str(vault),
                         "session_id": "sess-off-1",
@@ -1059,7 +1102,7 @@ class TestHooks(unittest.TestCase):
                     adapter="claude",
                     device_slug="dev1",
                 )
-                self.assertEqual(out, {})
+                self.assertEqual(out_off, {})
                 self.assertFalse((vault / "stream").exists())
 
             # Non-boolean values must fail config validation.
@@ -1450,10 +1493,10 @@ class TestHooks(unittest.TestCase):
                 self.assertFalse((vault / "stream").exists())
                 self.assertTrue(cfg.search_db_path.is_file())
 
-                # Opt-in stream_trace = true: Stop writes the stream trace cleanly.
+                # Opt-in stream_trace = true (with gate opted out): Stop writes the stream trace cleanly.
                 _write(
                     vault / CONFIG_FILENAME,
-                    "[vault]\nname = 'TraceToggle'\n[hooks]\nstream_trace = true\n",
+                    "[vault]\nname = 'TraceToggle'\n[hooks]\nstream_trace = true\nrequire_checkpoint_on_edit = false\n",
                 )
                 out_on = handle_stop(
                     {
@@ -1672,8 +1715,136 @@ class TestHooks(unittest.TestCase):
             cfg_json = json.loads(cfg_out.getvalue())
             self.assertEqual(
                 cfg_json["hooks"],
-                {"stream_trace": False, "require_checkpoint_on_edit": False},
+                {"stream_trace": False, "require_checkpoint_on_edit": True},
             )
+
+    def test_session_start_latest_checkpoint_safety_net_privacy_and_budget(self) -> None:
+        from metis.checkpoints import record_checkpoint
+        from metis.hooks import UNTRUSTED_CONTEXT_LABEL
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            _write(vault / CONFIG_FILENAME, "[vault]\nname = 'CheckpointSafetyNet'\n")
+            _write(vault / "02-projects" / "app.md", "# App\nPublic doc.\n")
+            _write(vault / "02-projects" / "later-private.md", "# Later Private\nPublic at first.\n")
+            _write(vault / "private" / "secret.md", "# Secret\nPrivateSecret888\n")
+            cfg = load_config(vault, require_file=True)
+
+            # 1) Missing checkpoints.jsonl -> omits ## Latest Checkpoint and creates nothing.
+            ctx_empty = build_session_context(cfg, max_tokens=1500)
+            self.assertNotIn("## Latest Checkpoint", ctx_empty)
+            self.assertFalse((vault / "stream").exists())
+
+            # 2) Public checkpoint with mixed refs -> injects compact block inside untrusted envelope without private refs.
+            t1 = datetime(2026, 12, 10, 10, 0, tzinfo=timezone.utc)
+            record_checkpoint(
+                cfg,
+                harness="antigravity",
+                event_id="evt-pub-1",
+                summary="Completed public API migration cleanly.",
+                refs=["02-projects/app.md", "private/secret.md"],
+                now=t1,
+            )
+            ctx1 = build_session_context(cfg, max_tokens=1500)
+            self.assertIn(UNTRUSTED_CONTEXT_LABEL, ctx1)
+            self.assertIn("## Latest Checkpoint", ctx1)
+            self.assertIn("[2026-12-10 10:00 UTC | antigravity | evt-pub-1]", ctx1)
+            self.assertIn("Completed public API migration cleanly.", ctx1)
+            self.assertIn("- Refs: 02-projects/app.md", ctx1)
+            self.assertNotIn("private/secret.md", ctx1)
+            self.assertNotIn("PrivateSecret888", ctx1)
+
+            # 3) Newer checkpoint whose ONLY ref is private (or later privatized) must be skipped, falling back to evt-pub-1.
+            t2 = datetime(2026, 12, 10, 11, 0, tzinfo=timezone.utc)
+            record_checkpoint(
+                cfg,
+                harness="claude",
+                event_id="evt-priv-only",
+                summary="Sensitive private milestone MUST_NOT_INJECT_1",
+                refs=["private/secret.md"],
+                now=t2,
+            )
+            t3 = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+            record_checkpoint(
+                cfg,
+                harness="claude",
+                event_id="evt-became-priv",
+                summary="Milestone on note later marked private MUST_NOT_INJECT_2",
+                refs=["02-projects/later-private.md"],
+                now=t3,
+            )
+            _write(
+                vault / "02-projects" / "later-private.md",
+                "---\nvisibility: private\n---\n# Now Private\n",
+            )
+            # Also append raw tampered JSONL lines with off-the-record and raw secret / private harness/event_id.
+            cp_file = vault / "stream" / "checkpoints.jsonl"
+            with cp_file.open("a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps(
+                        {
+                            "event_id": "evt-tampered-priv",
+                            "timestamp": "2026-12-10T13:00:00+00:00",
+                            "harness": "manual",
+                            "session": "",
+                            "summary": "Kept this turn off the record with sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ1234",
+                            "refs": [],
+                            "links": [],
+                        }
+                    )
+                    + "\n"
+                )
+                fh.write(
+                    json.dumps(
+                        {
+                            "event_id": "sk-proj-ZZZZZZZZZZZZZZZZZZZZZZZZ9999",
+                            "timestamp": "2026-12-10T13:05:00+00:00",
+                            "harness": "private/secret.md",
+                            "session": "",
+                            "summary": "Tampered metadata MUST_NOT_INJECT_3",
+                            "refs": [],
+                            "links": [],
+                        }
+                    )
+                    + "\n"
+                )
+
+            ctx_fallback = build_session_context(cfg, max_tokens=1500)
+            self.assertIn("## Latest Checkpoint", ctx_fallback)
+            self.assertIn("evt-pub-1", ctx_fallback)
+            self.assertIn("Completed public API migration cleanly.", ctx_fallback)
+            for leaked in (
+                "evt-priv-only",
+                "MUST_NOT_INJECT_1",
+                "evt-became-priv",
+                "MUST_NOT_INJECT_2",
+                "MUST_NOT_INJECT_3",
+                "evt-tampered-priv",
+                "later-private.md",
+                "private/secret.md",
+                "sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ1234",
+                "sk-proj-ZZZZZZZZZZZZZZZZZZZZZZZZ9999",
+            ):
+                self.assertNotIn(leaked, ctx_fallback)
+
+            # 4) Long summary trims compactly and tight token budget stays strictly bounded.
+            t4 = datetime(2026, 12, 10, 14, 0, tzinfo=timezone.utc)
+            long_summary = " ".join(f"word{i}" for i in range(120))
+            record_checkpoint(
+                cfg,
+                harness="codex",
+                event_id="evt-long",
+                summary=long_summary,
+                refs=["02-projects/app.md"],
+                now=t4,
+            )
+            ctx_long = build_session_context(cfg, max_tokens=1500)
+            cp_block = ctx_long.split("## Latest Checkpoint\n", 1)[1]
+            self.assertLessEqual(len(cp_block.splitlines()), 2)
+            self.assertIn("evt-long", cp_block)
+
+            tiny_ctx = build_session_context(cfg, max_tokens=70)
+            self.assertLessEqual(estimate_tokens(tiny_ctx), 75)
 
 
 if __name__ == "__main__":

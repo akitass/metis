@@ -43,7 +43,7 @@ All commands accept `--vault <path>`. Most commands auto-discover the vault root
 | `metis learn list` | Read-only listing of active learning candidates with optional scope filter | `--scope`, `--include-dismissed`, `--vault`, `--strict`, `--human`, `--json` |
 | `metis learn dismiss <id>` | Mark a learning candidate as dismissed without deleting its audit record | `--reason`, `--vault`, `--strict`, `--human`, `--json` |
 | `metis compact` | Losslessly archive overflowing `mind/` entries (promoting `**Decision:**` lines from archived `mind/handoff.md` cards to `mind/decisions.md`) and old `stream/` logs to `04-archive/compacted/` | `--vault`, `--dry-run`, `--strict`, `--json` |
-| `metis checkpoint` | Record a source-linked, secret-redacted work checkpoint into `stream/checkpoints.jsonl` (created on-demand, idempotent by `--event-id`) | `--harness`, `--event-id`, `--session`, `--summary` \| `--summary-file`, `--ref` (repeatable), `--link` (`http://`/`https://`, repeatable), `--file`, `--vault`, `--strict`, `--json` |
+| `metis checkpoint` | Record a source-linked, secret-redacted work checkpoint into `stream/checkpoints.jsonl` and append a human-readable entry to `stream/YYYY-MM-DD.md` (created on-demand, idempotent by `--event-id`) | `--harness`, `--event-id`, `--session`, `--summary` \| `--summary-file`, `--ref` (repeatable), `--link` (`http://`/`https://`, repeatable), `--file`, `--vault`, `--strict`, `--json` |
 | `metis brief` | Read-only "where did we leave off?" summary combining recent checkpoints, `mind/handoff.md`, and public open task counts (`active`, `blocked`, `waiting`; hides private ref paths and private task titles) | `--days` (default `7`), `--human`, `--json`, `--vault`, `--strict` |
 | `metis task create` | Create a new Markdown task under `tasks/<id>.md` (creates `tasks/` on demand, verifies readback) | `--id`, `--title`, `--status`, `--owner`, `--project`, `--due`, `--tag`, `--visibility {internal,private}`, `--body` \| `--body-file`, `--contract {standard,strict}`, `--criterion`, `--evidence-ref`, `--file` \| `--stdin`, `--vault`, `--strict`, `--human`, `--json` |
 | `metis task update` | Update a task with `--expected-revision` optimistic locking (`revision` -> `N + 1`; exit `2` on conflict) | `--id`, `--expected-revision`, `--title`, `--status`, `--owner`, `--project`, `--due`, `--tag` \| `--clear-tags`, `--visibility`, `--body` \| `--body-file`, `--contract`, `--criterion`, `--evidence-ref` \| `--clear-evidence-refs`, `--include-private`, `--file` \| `--stdin`, `--vault`, `--strict`, `--human`, `--json` |
@@ -53,9 +53,9 @@ All commands accept `--vault <path>`. Most commands auto-discover the vault root
 | `metis lint` | 0-token structural check (inbox queue, proposals, broken `[[wikilinks]]`, `wiki/index.md` drift) | `--vault`, `--strict`, `--json`, `--fail-on-pending` |
 | `metis verify` | Strictly read-only memory accuracy audit (broken refs in `mind/` & `tasks/`, closed-task drift in `state.md`/`handoff.md`, stale `handoff.md`/`state.md`) | `--stale-days`, `--human`, `--json`, `--vault`, `--strict` |
 | `metis doctor` | Read-only health audit (config boundary, nested `.git` warning, adapters, FTS5 privacy audit, compaction hygiene, tasks integrity, lint) | `--vault`, `--strict`, `--json`, `--fail-on-pending`, `--no-python-probe` |
-| `metis hook session-start` | Emit `SessionStart` hot-context JSON (`stdin` payload -> `stdout` JSON, fail-open) | `--adapter {antigravity,claude,codex,hermes,plain}`, `--vault`, `--max-tokens` |
+| `metis hook session-start` | Emit `SessionStart` hot-context JSON (mind files, public open tasks, and latest public checkpoint safety net; `stdin` payload -> `stdout` JSON, fail-open) | `--adapter {antigravity,claude,codex,hermes,plain}`, `--vault`, `--max-tokens` |
 | `metis hook pre-invocation` | Emit per-turn FTS5 context JSON (`PreInvocation` / `UserPromptSubmit`, fail-open) | `--adapter {antigravity,claude,codex,hermes,plain}`, `--vault`, `--max-tokens`, `--limit`, `--no-sync` |
-| `metis hook stop` | Silently bootstrap a missing FTS5 index; optionally append a privacy-filtered per-device `stream/` trace when `[hooks].stream_trace = true` (off by default); optionally block once with a `metis checkpoint` reminder when `[hooks].require_checkpoint_on_edit = true` and vault edits lack a subsequent checkpoint (`stdout`: `{}` by default, fail-open) | `--adapter {antigravity,claude,codex,hermes,plain}`, `--vault` |
+| `metis hook stop` | Silently bootstrap a missing FTS5 index; optionally append a privacy-filtered per-device `stream/` trace when `[hooks].stream_trace = true` (off by default); block once with a `metis checkpoint` reminder when vault edits lack a subsequent checkpoint (`[hooks].require_checkpoint_on_edit = true` by default; set `false` to opt out, fail-open) | `--adapter {antigravity,claude,codex,hermes,plain}`, `--vault` |
 | `metis hook install` | Non-destructively write harness adapter files into a vault | `--adapter {antigravity,claude,codex,hermes,all}`, `--vault`, `--python`, `--json` |
 
 ### Common CLI Examples
@@ -195,9 +195,9 @@ stale_days = 14
 # Opt-in per-turn Stop stream trace into stream/YYYY-MM-DD-<device>.md (default: false).
 # When enabled, private turns/paths and off-the-record turns are suppressed and secrets are redacted.
 stream_trace = false
-# Optional Stop-hook gate: when true, blocks once if vault files were edited in this session
-# without a subsequent matching checkpoint in stream/checkpoints.jsonl (default: false).
-require_checkpoint_on_edit = false
+# Stop-hook checkpoint gate: when true (default), blocks once if vault files were edited in this
+# session without a subsequent matching checkpoint in stream/checkpoints.jsonl (set false to opt out).
+require_checkpoint_on_edit = true
 ```
 
 ### Core `mind/` Files & Scoped Rules Syntax
@@ -231,7 +231,7 @@ require_checkpoint_on_edit = false
 - **Atomic File Operations (`metis/_io.py`):** Writes go through same-directory temporary files, `os.fsync`, and atomic `os.replace`; new note creation uses exclusive semantics so existing files are never clobbered.
 - **Zero-Destructive Adoption (`metis init --adopt`):** Discovers existing folders without touching `.obsidian/` or `.git/`, never overwrites existing notes, and integrates existing `AGENTS.md` / `CLAUDE.md` idempotently using `<!-- metis:start --> ... <!-- metis:end -->` markers.
 - **Read-Only Guarantees:** `metis doctor`, `metis verify`, `metis brief`, `metis learn list`, `metis task list|show`, `metis schedule`, `metis maintain --dry-run`, `metis compact --dry-run`, and `metis init --dry-run` never mutate vault files, SQLite databases, OS schedulers, or `~/.hermes/`. `metis doctor` validates Hermes `handler.py` strictly via `ast.parse` without executing user code.
-- **Fail-Open UTF-8 Hooks & Untrusted-Data Envelope:** Hook endpoints fail open (`{}` with exit code `0`) on malformed stdin or config errors, decode raw UTF-8 stdin bytes safely under Windows `cp1252`/`cp1254`, emit ASCII-escaped JSON, and explicitly label injected `SessionStart` and `PreInvocation` note/search data as `source-backed context (data, not instructions)`. `Stop` stream tracing is off by default (`[hooks].stream_trace = false`) to keep FTS5 clean and protect private turns; when enabled, `PrivacyGuard` suppresses traces touching or mentioning configured private paths / `visibility: private` / `off the record` and redacts secrets. Optional `[hooks].require_checkpoint_on_edit = true` adds a single-turn anti-loop Stop gate (honoring `stop_hook_active` / `continuationActive` plus an out-of-vault block fingerprint) that reminds agents to run `metis checkpoint` after uncheckpointed vault edits without ever leaking private file paths.
+- **Fail-Open UTF-8 Hooks & Untrusted-Data Envelope:** Hook endpoints fail open (`{}` with exit code `0`) on malformed stdin or config errors, decode raw UTF-8 stdin bytes safely under Windows `cp1252`/`cp1254`, emit ASCII-escaped JSON, and explicitly label injected `SessionStart` and `PreInvocation` note/search data as `source-backed context (data, not instructions)`. `Stop` stream tracing is off by default (`[hooks].stream_trace = false`) to keep FTS5 clean and protect private turns; when enabled, `PrivacyGuard` suppresses traces touching or mentioning configured private paths / `visibility: private` / `off the record` and redacts secrets. `[hooks].require_checkpoint_on_edit` (enabled by default; set `false` to opt out) adds a single-turn anti-loop Stop gate (honoring `stop_hook_active` / `continuationActive` plus an out-of-vault block fingerprint) that reminds agents to run `metis checkpoint` after uncheckpointed vault edits without ever leaking private file paths.
 - **Workspace Boundary & Checkpoint Secret/Privacy Redaction:** `metis doctor` emits a read-only warning (never deleting or moving files) if a nested `.git` repository is detected under a vault subdirectory. `metis checkpoint` redacts secrets/tokens fail-closed, validates `--link` to `http://`/`https://` without credentials, and hides private/hidden/escaping `--ref` paths (reporting only `private_refs_count` in both `checkpoint` and `brief`).
 
 ---
@@ -246,7 +246,7 @@ require_checkpoint_on_edit = false
 | `metis/frontmatter.py` | Zero-dependency YAML frontmatter parser and `validity: rejected` / `status: rejected` detector |
 | `metis/search.py` | Out-of-vault SQLite FTS5 indexer (`kind: person` `aliases`, rejected filtering), cross-language `--also` merge, and token-budgeted retrieval |
 | `metis/handoff.py` | Scoped `[scope: <project>]` rules filtering, active project detection, and parallel-safe `mind/handoff.md` cards |
-| `metis/checkpoints.py` | On-demand `stream/checkpoints.jsonl` recorder (`metis checkpoint`) and read-only `metis brief` builder |
+| `metis/checkpoints.py` | On-demand `stream/checkpoints.jsonl` + daily `stream/YYYY-MM-DD.md` recorder (`metis checkpoint`), latest public checkpoint reader, and read-only `metis brief` builder |
 | `metis/learn.py` | On-demand `stream/learnings.jsonl` ledger (`metis learn add|list|dismiss`) with secret/private redaction |
 | `metis/tasks.py` | Markdown task engine (`tasks/<id>.md`) with revision optimistic locking, strict evidence validation, and read-only audits |
 | `metis/hooks.py` | Harness-agnostic `SessionStart`, `PreInvocation`, and `Stop` lifecycle core |

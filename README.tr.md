@@ -105,7 +105,7 @@ Başka bir istemci mi eklemek istiyorsun? Tüm adaptörler `metis/adapters/` alt
 | `metis search "<sorgu>" [--also "<alt>"]` | SQLite FTS5 üzerinden herkese açık notları (`kind: person` `aliases` dahil) ve opsiyonel çapraz dil terimlerini arar |
 | `metis proposals add \| list \| approve \| reject` | Korunan dosya güncellemelerini (`--quote` ile) kuyruğa ekler, inceler, onaylar veya kalıcı reddedilmiş izle reddeder |
 | `metis learn add \| list \| dismiss` | Henüz `wiki/` notu olmaya hazır olmayan öğrenim adaylarını `stream/learnings.jsonl` defterinde tutar |
-| `metis checkpoint` / `metis brief` | Kaynak bağlantılı iş checkpoint'leri kaydeder (`stream/checkpoints.jsonl`; opsiyonel `[hooks].require_checkpoint_on_edit = true` ile `Stop` anında hatırlatılabilir) ve son işler, handoff ile açık görev özetini verir |
+| `metis checkpoint` / `metis brief` | Kaynak bağlantılı iş checkpoint'leri kaydeder (`stream/checkpoints.jsonl` + günlük `stream/YYYY-MM-DD.md`; varsayılan `[hooks].require_checkpoint_on_edit = true` ile checkpoint alınmamış düzenlemelerde `Stop` anında bir kez hatırlatılır) ve son işler, handoff ile açık görev özetini verir |
 | `metis task create\|update\|list\|show` | `tasks/` altında revizyon kilidi ve opsiyonel sıkı kanıt doğrulamalı Markdown görevleri yönetir |
 | `metis verify` | Salt-okunur hafıza doğruluk denetimi (`mind/` & `tasks/` kırık linkleri, kapanmış görev tutarsızlıkları, bayat `handoff.md`/`state.md`) |
 | `metis maintain` | İndeks tazeleme + kayıpsız compact + salt-okunur sağlık kontrolü çalıştırır |

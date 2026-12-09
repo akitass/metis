@@ -36,7 +36,7 @@ DEFAULT_CHECKPOINTS_FILENAME = "checkpoints.jsonl"
 DEFAULT_LEARNINGS_FILENAME = "learnings.jsonl"
 DEFAULT_VERIFY_STALE_DAYS = 14
 DEFAULT_STREAM_TRACE = False
-DEFAULT_REQUIRE_CHECKPOINT_ON_EDIT = False
+DEFAULT_REQUIRE_CHECKPOINT_ON_EDIT = True
 
 DEFAULT_SESSION_START_RULES_WEIGHT = 0.20
 DEFAULT_SESSION_START_HANDOFF_WEIGHT = 0.20
@@ -942,7 +942,7 @@ def render_default_config_toml(
             "",
             "[hooks]",
             "stream_trace = false",
-            "require_checkpoint_on_edit = false",
+            "require_checkpoint_on_edit = true",
             "",
         ]
     )

@@ -378,5 +378,209 @@ class TestDoctorWorkspaceBoundary(unittest.TestCase):
                 self.assertTrue(nested_file_git.is_file())
 
 
+    def test_record_checkpoint_daily_markdown_idempotency_privacy_and_engine_interop(self) -> None:
+        from metis.checkpoints import DAILY_OUTCOMES_NOTICE, format_checkpoint_result
+        from metis.compact import compact_vault
+        from metis.lint import run_lint
+        from metis.search import search_vault
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            state_dir = Path(tmp) / "state"
+            _write(
+                vault / CONFIG_FILENAME,
+                '[vault]\nname = "DailyOutcomesVault"\n[privacy]\nexclude_paths = ["secret-area"]\n',
+            )
+            _write(vault / "02-projects" / "app.md", "# App\nCore project doc.\n")
+            png_path = vault / "02-projects" / "diagram.png"
+            png_path.parent.mkdir(parents=True, exist_ok=True)
+            # Real non-UTF-8 PNG header bytes to verify binary assets are not misclassified as private.
+            png_path.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff\xfe\xfd")
+            _write(
+                vault / "02-projects" / "hidden.md",
+                "---\nvisibility: private\n---\n# Hidden\n",
+            )
+            _write(vault / "private" / "diary.md", "# Diary\nPrivateDiary999\n")
+            _write(vault / "secret-area" / "hr.md", "# HR\nExcludedHR\n")
+
+            cfg = load_config(vault, require_file=True)
+            t1 = datetime(2026, 12, 10, 14, 5, tzinfo=timezone.utc)
+            t2 = datetime(2026, 12, 10, 16, 40, tzinfo=timezone.utc)
+            t_old = datetime(2026, 11, 1, 9, 0, tzinfo=timezone.utc)
+
+            res1 = record_checkpoint(
+                cfg,
+                harness="antigravity",
+                event_id="evt-day-1",
+                session="sess-1",
+                summary="Shipped DailyMilestoneAlpha using token sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ1234 and private/diary.md",
+                refs=[
+                    "02-projects/app.md",
+                    "02-projects/diagram.png",
+                    "02-projects/not-yet-created.md",
+                    "private/diary.md",
+                    "secret-area/hr.md",
+                    "02-projects/hidden.md",
+                ],
+                links=["https://github.com/akitass/metis/pull/99"],
+                now=t1,
+            )
+            daily_file = vault / "stream" / "2026-12-10.md"
+            self.assertTrue(res1.created)
+            self.assertEqual(res1.daily_log_file, "stream/2026-12-10.md")
+            self.assertTrue(daily_file.is_file())
+            self.assertIn("Daily log: stream/2026-12-10.md", format_checkpoint_result(res1))
+
+            text1 = daily_file.read_text(encoding="utf-8")
+            self.assertIn("# Daily Outcomes — 2026-12-10", text1)
+            self.assertIn(DAILY_OUTCOMES_NOTICE, text1)
+            self.assertIn("## 14:05 UTC · evt-day-1 (antigravity)", text1)
+            self.assertIn("Shipped DailyMilestoneAlpha", text1)
+            self.assertIn("[REDACTED]", text1)
+            self.assertIn("[REDACTED_PRIVATE_PATH]", text1)
+            self.assertIn("[[02-projects/app]]", text1)
+            self.assertIn("[[02-projects/diagram.png]]", text1)
+            self.assertIn("`02-projects/not-yet-created.md`", text1)
+            self.assertIn("https://github.com/akitass/metis/pull/99", text1)
+            for forbidden in (
+                "sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ1234",
+                "private/diary.md",
+                "secret-area/hr.md",
+                "02-projects/hidden",
+                "PrivateDiary999",
+            ):
+                self.assertNotIn(forbidden, text1)
+
+            # Duplicate event_id must NOT duplicate the Markdown entry.
+            res_dup = record_checkpoint(
+                cfg,
+                harness="antigravity",
+                event_id="evt-day-1",
+                summary="Duplicate summary ignored",
+                now=t1,
+            )
+            self.assertTrue(res_dup.duplicate)
+            self.assertEqual(daily_file.read_text(encoding="utf-8"), text1)
+
+            # Second checkpoint on same day appends cleanly without duplicating header,
+            # and neutralizes free-form [[wikilinks]], headings, and comments so `metis lint` stays green.
+            res2 = record_checkpoint(
+                cfg,
+                harness="claude",
+                event_id="evt-day-2-[[safe]]",
+                summary="## Completed DailyMilestoneBeta referencing [[nonexistent-note]] and <!-- html",
+                refs=["02-projects/app.md"],
+                links=["https://example.com/[[brackets]]"],
+                now=t2,
+            )
+            self.assertTrue(res2.created)
+            text2 = daily_file.read_text(encoding="utf-8")
+            self.assertEqual(text2.count("# Daily Outcomes — 2026-12-10"), 1)
+            self.assertEqual(text2.count("## 14:05 UTC · evt-day-1"), 1)
+            self.assertEqual(text2.count("## 16:40 UTC · evt-day-2-safe (claude)"), 1)
+            self.assertIn("\\## Completed DailyMilestoneBeta", text2)
+            self.assertIn("`[[nonexistent-note]]`", text2)
+            self.assertIn("&lt;!-- html", text2)
+            self.assertIn("https://example.com/%5B%5Bbrackets%5D%5D", text2)
+
+            # Private-only and off-the-record checkpoints MUST NOT write to public `stream/YYYY-MM-DD.md`
+            # (and duplicate replay must still report daily_log_file=None).
+            for priv_kwargs in (
+                {
+                    "event_id": "evt-priv-only-1",
+                    "summary": "Updated secret diary XylophoneLeakAlpha",
+                    "refs": ["private/diary.md"],
+                },
+                {
+                    "event_id": "evt-priv-only-2",
+                    "summary": "Off the record: secret plan XylophoneLeakBeta",
+                    "refs": [],
+                },
+                {
+                    "event_id": "evt-priv-only-3",
+                    "summary": "Updated 02-projects/hidden.md with XylophoneLeakGamma",
+                    "refs": [],
+                },
+                {
+                    "event_id": "evt-priv-only-4",
+                    "summary": "Checked ./private and `private` folder XylophoneLeakDelta",
+                    "refs": [],
+                },
+            ):
+                r_priv = record_checkpoint(cfg, now=t2, **priv_kwargs)
+                self.assertTrue(r_priv.created)
+                self.assertIsNone(r_priv.daily_log_file)
+                r_priv_dup = record_checkpoint(cfg, now=t2, **priv_kwargs)
+                self.assertTrue(r_priv_dup.duplicate)
+                self.assertIsNone(r_priv_dup.daily_log_file)
+
+            text_after_priv = daily_file.read_text(encoding="utf-8")
+            for leak in ("XylophoneLeakAlpha", "XylophoneLeakBeta", "XylophoneLeakGamma", "XylophoneLeakDelta"):
+                self.assertNotIn(leak, text_after_priv)
+
+            # Windows backslash nested exclude_paths and trailing punctuation redact cleanly.
+            _write(
+                vault / CONFIG_FILENAME,
+                '[vault]\nname = "DailyOutcomesVault"\n[privacy]\nexclude_paths = ["areas/health", "03-areas/secret.md"]\n',
+            )
+            cfg_nested = load_config(vault, require_file=True)
+            res_win = record_checkpoint(
+                cfg_nested,
+                event_id="evt-nested-redact",
+                summary=r"Updated public app while skipping areas\health\log.md and 03-areas/secret.md.",
+                refs=["02-projects/app.md"],
+                now=t2,
+            )
+            self.assertNotIn("areas\\health", res_win.record.summary)
+            self.assertNotIn("03-areas/secret.md", res_win.record.summary)
+            self.assertNotIn("areas\\health", daily_file.read_text(encoding="utf-8"))
+            self.assertNotIn("03-areas/secret.md", daily_file.read_text(encoding="utf-8"))
+
+            # Coexists cleanly with per-device stream trace files.
+            device_trace = _write(vault / "stream" / "2026-12-10-laptop.md", "# Stream — 2026-12-10 (laptop)\n")
+            self.assertTrue(device_trace.is_file())
+            self.assertTrue(daily_file.is_file())
+
+            # Lint, doctor, and FTS5 search handle daily outcomes cleanly (zero broken links and zero private leaks!).
+            with mock.patch.dict(os.environ, {STATE_DIR_ENV_VAR: str(state_dir)}):
+                lint_rep = run_lint(cfg_nested)
+                self.assertFalse(lint_rep.has_issues, lint_rep.broken_links)
+
+                doc_rep = run_doctor(cfg_nested, probe_python=False)
+                self.assertTrue(doc_rep.to_dict()["ok"], doc_rep.errors)
+
+                search_res = search_vault(cfg_nested, "DailyMilestoneAlpha")
+                self.assertIn("stream/2026-12-10.md", [h.path for h in search_res.hits])
+                self.assertEqual(search_vault(cfg_nested, "XylophoneLeakAlpha").hits, ())
+                self.assertEqual(search_vault(cfg_nested, "XylophoneLeakBeta").hits, ())
+
+            # Old daily outcomes file is archived cleanly by `metis compact`.
+            record_checkpoint(cfg, event_id="evt-old-day", summary="Old milestone", now=t_old)
+            old_daily = vault / "stream" / "2026-11-01.md"
+            self.assertTrue(old_daily.is_file())
+            comp = compact_vault(cfg, dry_run=False, now=t2)
+            self.assertIn("stream/2026-11-01.md", comp.moved_files)
+            self.assertFalse(old_daily.exists())
+            self.assertTrue((vault / "04-archive" / "compacted" / "stream" / "2026-11-01.md").is_file())
+            self.assertTrue(daily_file.is_file())
+
+            # Private daily file (`visibility: private` frontmatter) must never be written to.
+            priv_day = datetime(2026, 12, 11, 10, 0, tzinfo=timezone.utc)
+            priv_daily_path = _write(
+                vault / "stream" / "2026-12-11.md",
+                "---\nvisibility: private\n---\n# Private Daily\nDo not touch.\n",
+            )
+            orig_priv_content = priv_daily_path.read_text(encoding="utf-8")
+            res_priv_day = record_checkpoint(
+                cfg,
+                event_id="evt-priv-day",
+                summary="Recorded in jsonl only",
+                now=priv_day,
+            )
+            self.assertTrue(res_priv_day.created)
+            self.assertIsNone(res_priv_day.daily_log_file)
+            self.assertEqual(priv_daily_path.read_text(encoding="utf-8"), orig_priv_content)
+
+
 if __name__ == "__main__":
     unittest.main()

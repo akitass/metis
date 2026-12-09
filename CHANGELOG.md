@@ -2,6 +2,22 @@
 
 All notable changes to Metis are documented in this file.
 
+## [0.6.5] - 2026-12-10
+
+### Added
+- **Human-readable daily checkpoint summary Markdown (`stream/YYYY-MM-DD.md`, `metis/checkpoints.py`):**
+  - `record_checkpoint` now appends a clean Markdown entry to `<stream>/YYYY-MM-DD.md` on each new checkpoint (created lazily on demand, skipped on idempotent duplicate `event_id`).
+  - Newly created daily files start with `# Daily Outcomes — YYYY-MM-DD` and the notice `> Agent-authored checkpoint claims; verify against linked sources.`.
+  - Entries render `## HH:MM UTC · <event_id> (<harness>)`, the secret- and private-path-redacted summary, clickable Obsidian `[[wikilink]]` refs for existing public vault files (falling back to inline code for nonexistent refs so `metis lint` / `metis doctor --strict` stay green), and validated links.
+  - Strictly enforces `PrivacyGuard` (skips writing if the daily file is private/hidden/symlink-escaping, excludes all private refs) and stays distinct from opt-in per-device `stream/YYYY-MM-DD-<device>.md` traces while working seamlessly with `metis compact`, `metis lint`, `metis doctor`, and `metis search`.
+- **Latest public checkpoint safety net in `SessionStart` (`metis/hooks.py`, `metis/checkpoints.py`):**
+  - Added read-only `get_latest_public_checkpoint` and a compact 2–3 line `## Latest Checkpoint` section inside `build_session_context` when `stream/checkpoints.jsonl` has a valid public record and token budget permits.
+  - Strictly applies `PrivacyGuard` (re-classifies refs, skips purely private or off-the-record records, redacts secrets/private paths) inside the existing `source-backed context (data, not instructions)` envelope.
+
+### Changed
+- **Default-on `Stop` checkpoint gate (`[hooks].require_checkpoint_on_edit = true`):**
+  - Changed `DEFAULT_REQUIRE_CHECKPOINT_ON_EDIT` and `HooksConfig.require_checkpoint_on_edit` default from `false` to `true` (`render_default_config_toml()` now renders `require_checkpoint_on_edit = true`). Existing and new vaults now remind agents once per session to record a `metis checkpoint` after uncheckpointed vault edits; set `require_checkpoint_on_edit = false` under `[hooks]` to opt out. `protected_files` defaults (`mind/profile.md`, `mind/decisions.md`) remain unchanged.
+
 ## [0.6.4] - 2026-12-09
 
 ### Fixed

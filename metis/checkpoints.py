@@ -34,6 +34,16 @@ from metis.tasks import summarize_open_tasks
 
 DEFAULT_BRIEF_DAYS = 7
 DEFAULT_HARNESS_NAME = "manual"
+DAILY_OUTCOMES_NOTICE = "Agent-authored checkpoint claims; verify against linked sources."
+
+_DAILY_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_WIKILINK_UNSAFE_RE = re.compile(r"[\[\]|#\r\n]")
+_WIKILINK_EMBED_RE = re.compile(r"!?\[\[([^\[\]\n]+)\]\]")
+_INLINE_MD_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])(?:\.?[\\/])?([A-Za-z0-9_.-]+(?:[\\/][A-Za-z0-9_.-]+)*\.md)(?=$|[\s\"'`)\],;.:?!#|])",
+    re.IGNORECASE,
+)
+_OFF_THE_RECORD_RE = re.compile(r"\boff[\s-]+the[\s-]+record\b", re.IGNORECASE)
 
 _PEM_BLOCK_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----",
@@ -144,10 +154,12 @@ class CheckpointWriteResult:
     checkpoints_file: str
     created: bool
     duplicate: bool
+    daily_log_file: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "checkpoints_file": self.checkpoints_file,
+            "daily_log_file": self.daily_log_file,
             "created": self.created,
             "duplicate": self.duplicate,
             "record": self.record.to_dict(),
@@ -234,9 +246,20 @@ def redact_secrets(text: str) -> tuple[str, int]:
     return out, count
 
 
-def _redact_inline_private_paths(config: VaultConfig, text: str) -> tuple[str, int]:
-    """Redact mentions of configured private vault folders or excluded files in free-form text."""
+def _is_link_or_junction(path: Path) -> bool:
+    is_junc = getattr(path, "is_junction", None)
+    return path.is_symlink() or (callable(is_junc) and bool(is_junc()))
+
+
+def _redact_inline_private_paths(
+    config: VaultConfig,
+    text: str,
+    *,
+    guard: PrivacyGuard | None = None,
+) -> tuple[str, int]:
+    """Redact mentions of configured private folders, excluded files, or `visibility: private` notes."""
     root = config.vault_root.resolve()
+    active_guard = guard if guard is not None else PrivacyGuard(config)
     prefixes: list[str] = []
     for priv in config.private_paths:
         try:
@@ -246,30 +269,80 @@ def _redact_inline_private_paths(config: VaultConfig, text: str) -> tuple[str, i
         if rel and rel not in prefixes:
             prefixes.append(rel)
 
-    if not prefixes:
-        return text, 0
-
     count = 0
     out = text
+
+    def _repl(_m: re.Match[str]) -> str:
+        nonlocal count
+        count += 1
+        return "[REDACTED_PRIVATE_PATH]"
+
     for prefix in sorted(prefixes, key=len, reverse=True):
-        # Match either `<prefix>/<subpath>` or exact single-file exclusions like `03-areas/secret.md`.
+        # Support both `/` and `\` separators inside nested configured paths (e.g. `areas\health`).
+        sep_escaped = r"[\\/]".join(re.escape(part) for part in prefix.split("/"))
+        # Boundary after an excluded file/path (including trailing punctuation, anchors `#`, or wikilink pipes `|`).
+        end_boundary = r"(?=$|[\s\"'`)\],;.:?!#|])"
+        # Optional Windows/POSIX/extended-length path prefix preceding the private folder/file.
+        path_lead = r"(?:(?:[\\\/]{2}\?[\\\/])?(?:[A-Za-z]:)?(?:[\\\/][^\s\"'`)\],;:|#]*)*[\\\/]|\.[\\\/])"
+
         if "/" in prefix or prefix.lower().endswith(".md"):
             pattern = re.compile(
-                rf"(?<![A-Za-z0-9_.-])(?:\.?[\\/])?{re.escape(prefix)}(?:[\\/][^\s\"'`)\],;]+)*(?=$|[\s\"'`)\],;])",
+                rf"(?<![A-Za-z0-9_.-])(?:{path_lead})?{sep_escaped}(?:[\\/][^\s\"'`)\],;:|#]+)*{end_boundary}",
                 re.IGNORECASE,
             )
+            out = pattern.sub(_repl, out)
         else:
-            pattern = re.compile(
-                rf"(?<![A-Za-z0-9_.-])(?:\.?[\\/])?{re.escape(prefix)}(?:[\\/][^\s\"'`)\],;]+)+",
+            # 1) `<prefix>/<subpath>` (with optional leading path, e.g. `private/diary.md` or `C:\vault\private\diary.md`)
+            p_sub = re.compile(
+                rf"(?<![A-Za-z0-9_.-])(?:{path_lead})?{sep_escaped}(?:[\\/][^\s\"'`)\],;:|#]+)+",
                 re.IGNORECASE,
             )
+            out = p_sub.sub(_repl, out)
+            # 2) Leading-slash / `./` / full-path bare directory mention (e.g. `./private`, `/private`, `C:\vault\private`, `\\?\C:\vault\private`)
+            p_bare_path = re.compile(
+                rf"(?<![A-Za-z0-9_.-]){path_lead}{sep_escaped}(?:[\\/])?{end_boundary}",
+                re.IGNORECASE,
+            )
+            out = p_bare_path.sub(_repl, out)
+            # 3) Backticked bare private directory mention (e.g. `` `private` `` or `` `private/` ``)
+            p_backtick = re.compile(
+                rf"`{sep_escaped}[\\/]?`",
+                re.IGNORECASE,
+            )
+            out = p_backtick.sub(_repl, out)
 
-        def _repl(_m: re.Match[str]) -> str:
-            nonlocal count
+    # Also catch inline vault-relative `.md` or `[[wikilink]]` references to existing `visibility: private` notes.
+    def _is_existing_visibility_private_note(raw_candidate: str) -> bool:
+        cleaned = raw_candidate.strip().replace("\\", "/").lstrip("./").strip("/")
+        if not cleaned or ":" in cleaned or ".." in Path(cleaned).parts:
+            return False
+        cand = root / cleaned
+        if cand.is_file() and cand.suffix.lower() == ".md":
+            return active_guard.is_private_file(cand)
+        if not cleaned.lower().endswith(".md"):
+            cand_md = root / f"{cleaned}.md"
+            if cand_md.is_file():
+                return active_guard.is_private_file(cand_md)
+        return False
+
+    def _repl_md(m: re.Match[str]) -> str:
+        nonlocal count
+        if _is_existing_visibility_private_note(m.group(1)):
             count += 1
             return "[REDACTED_PRIVATE_PATH]"
+        return m.group(0)
 
-        out = pattern.sub(_repl, out)
+    out = _INLINE_MD_PATH_RE.sub(_repl_md, out)
+
+    def _repl_wl(m: re.Match[str]) -> str:
+        nonlocal count
+        inner = m.group(1).split("|", 1)[0].split("#", 1)[0].strip()
+        if _is_existing_visibility_private_note(inner):
+            count += 1
+            return "[REDACTED_PRIVATE_PATH]"
+        return m.group(0)
+
+    out = _WIKILINK_EMBED_RE.sub(_repl_wl, out)
     return out, count
 
 
@@ -348,8 +421,13 @@ def _classify_ref(
     if target.exists() or target.is_symlink():
         if target.is_dir():
             return None, False
-        if guard.is_private_file(target):
-            return None, True
+        if resolved.suffix.lower() == ".md":
+            if guard.is_private_file(target):
+                return None, True
+        else:
+            # Binary/non-Markdown assets cannot carry YAML frontmatter; enforce path/hidden boundaries.
+            if guard.is_private_path(resolved) or guard.is_hidden_path(resolved):
+                return None, True
     else:
         # Also check with `.md` suffix in case ref omitted extension (e.g. `02-projects/secret`).
         md_target = root / f"{rel_str}.md"
@@ -455,6 +533,305 @@ def read_summary_file(config: VaultConfig, file_path: str | Path) -> str:
         raise ValueError(f"Could not read summary file {file_path!r}: {exc}") from exc
 
 
+def _format_ref_for_daily_markdown(root: Path, ref: str) -> str:
+    """Render an existing public ref as an Obsidian `[[wikilink]]`, or inline code if absent/unsafe."""
+    clean = ref.strip().replace("\\", "/").strip("/")
+    if not clean:
+        return ""
+    if _WIKILINK_UNSAFE_RE.search(clean):
+        safe_code = clean.replace("`", "")
+        return f"`{safe_code}`"
+
+    target = root / clean
+    if target.is_file():
+        if clean.lower().endswith(".md"):
+            return f"[[{clean[:-3]}]]"
+        return f"[[{clean}]]"
+
+    md_target = root / f"{clean}.md"
+    if md_target.is_file():
+        return f"[[{clean}]]"
+
+    # Nonexistent ref: use inline code so `metis lint` / `metis doctor --strict` stay green.
+    safe_code = clean.replace("`", "")
+    return f"`{safe_code}`"
+
+
+def _resolve_daily_log_path(config: VaultConfig, guard: PrivacyGuard, day_str: str) -> Path | None:
+    """Return a validated public `<stream>/YYYY-MM-DD.md` path, or `None` if unsafe/private."""
+    if not _DAILY_DATE_RE.match(day_str):
+        return None
+    root = config.vault_root.resolve()
+    stream_dir = config.stream_dir
+    daily_path = stream_dir / f"{day_str}.md"
+    # Fail closed on symlinks/junctions at daily_path or any ancestor directory inside vault_root.
+    if _is_link_or_junction(daily_path) or _is_link_or_junction(stream_dir):
+        return None
+    cur = stream_dir.parent
+    while cur != root and root in cur.parents:
+        if _is_link_or_junction(cur):
+            return None
+        cur = cur.parent
+    if guard.is_private_path(daily_path) or guard.is_hidden_path(daily_path):
+        return None
+    if daily_path.exists():
+        if daily_path.is_dir():
+            return None
+        if guard.is_private_file(daily_path):
+            return None
+    return daily_path
+
+
+def _sanitize_markdown_body_line(text: str) -> str:
+    """Keep a free-form checkpoint summary safe for Markdown & `metis lint` (no broken wikilinks/headings/comments)."""
+    out = _WHITESPACE_RE.sub(" ", text).strip()
+    # Wrap any free-form `[[...]]` in inline code so `metis lint` does not flag summary text as broken wikilinks.
+    out = _WIKILINK_EMBED_RE.sub(lambda m: f"`{m.group(0).replace('`', '')}`", out)
+    # Prevent unclosed HTML comment injection.
+    out = out.replace("<!--", "&lt;!--")
+    # Prevent summary text from starting a synthetic Markdown heading.
+    if out.startswith("#"):
+        out = "\\" + out
+    return out
+
+
+def _sanitize_markdown_link(url: str) -> str:
+    """Percent-encode brackets in validated URLs so `[[...]]` cannot confuse `metis lint`."""
+    return url.replace("[", "%5B").replace("]", "%5D")
+
+
+def _append_daily_checkpoint_markdown(
+    config: VaultConfig,
+    guard: PrivacyGuard,
+    record: CheckpointRecord,
+) -> str | None:
+    """Append a human-readable checkpoint entry to `<stream>/YYYY-MM-DD.md` (fail-closed on privacy)."""
+    parsed_ts = _parse_iso_timestamp(record.timestamp)
+    if parsed_ts is None:
+        return None
+    utc_dt = parsed_ts.astimezone(timezone.utc)
+    day_str = utc_dt.strftime("%Y-%m-%d")
+    time_str = utc_dt.strftime("%H:%M")
+
+    daily_path = _resolve_daily_log_path(config, guard, day_str)
+    if daily_path is None:
+        return None
+
+    root = config.vault_root.resolve()
+    # Defense-in-depth: re-verify refs against PrivacyGuard and sanitize summary/event_id/harness.
+    safe_refs: list[str] = []
+    had_private_ref = False
+    for raw_ref in record.refs:
+        pub, is_priv = _classify_ref(config, guard, raw_ref)
+        if is_priv:
+            had_private_ref = True
+        elif pub and pub not in safe_refs:
+            safe_refs.append(pub)
+
+    safe_links: list[str] = []
+    for raw_link in record.links:
+        try:
+            valid = validate_checkpoint_link(raw_link)
+        except ValueError:
+            continue
+        encoded_link = _sanitize_markdown_link(valid)
+        if encoded_link not in safe_links:
+            safe_links.append(encoded_link)
+
+    safe_summary, _ = redact_secrets(record.summary)
+    safe_summary, inline_priv = _redact_inline_private_paths(config, safe_summary, guard=guard)
+
+    # Never write private-only or off-the-record checkpoints into public `stream/YYYY-MM-DD.md`
+    # (which is indexed by FTS5 and read by `metis distill`).
+    if _summary_declares_private_or_off_record(config, safe_summary):
+        return None
+    if not safe_refs and (
+        had_private_ref
+        or record.private_refs_count > 0
+        or inline_priv > 0
+        or "[REDACTED_PRIVATE_PATH]" in safe_summary
+    ):
+        return None
+
+    safe_summary = _sanitize_markdown_body_line(safe_summary)
+
+    raw_event_id, _ = redact_secrets(record.event_id)
+    raw_event_id, _ = _redact_inline_private_paths(config, raw_event_id, guard=guard)
+    clean_event_id = (
+        _WHITESPACE_RE.sub(" ", raw_event_id.replace("`", "").replace("[", "").replace("]", "")).strip()
+        or "checkpoint"
+    )
+    raw_harness, _ = redact_secrets(record.harness)
+    raw_harness, _ = _redact_inline_private_paths(config, raw_harness, guard=guard)
+    clean_harness = _WHITESPACE_RE.sub(
+        " ", raw_harness.replace("`", "").replace("[", "").replace("]", "")
+    ).strip()
+    heading = f"## {time_str} UTC · {clean_event_id}"
+    if clean_harness:
+        heading = f"{heading} ({clean_harness})"
+
+    entry_lines = [heading, "", safe_summary]
+    meta_lines: list[str] = []
+    if safe_refs:
+        formatted_refs = [
+            rendered
+            for ref in safe_refs
+            if (rendered := _format_ref_for_daily_markdown(root, ref))
+        ]
+        if formatted_refs:
+            meta_lines.append(f"- Sources: {', '.join(formatted_refs)}")
+    if safe_links:
+        meta_lines.append(f"- Links: {', '.join(safe_links)}")
+    if meta_lines:
+        entry_lines.extend(["", *meta_lines])
+    entry_block = "\n".join(entry_lines)
+
+    header = f"# Daily Outcomes — {day_str}\n\n> {DAILY_OUTCOMES_NOTICE}"
+    if daily_path.is_file():
+        existing = (
+            daily_path.read_text(encoding="utf-8-sig")
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
+            .rstrip("\n")
+        )
+        # Extra idempotency guard: avoid duplicating an entry with the same event heading.
+        if heading in existing.splitlines():
+            return rel_posix(daily_path, root)
+        if existing.strip():
+            new_content = f"{existing}\n\n{entry_block}\n"
+        else:
+            new_content = f"{header}\n\n{entry_block}\n"
+    else:
+        new_content = f"{header}\n\n{entry_block}\n"
+
+    atomic_write_text(daily_path, new_content)
+    return rel_posix(daily_path, root)
+
+
+def _summary_declares_private_or_off_record(config: VaultConfig, text: str) -> bool:
+    if not text or not text.strip():
+        return False
+    if _OFF_THE_RECORD_RE.search(text):
+        return True
+    vis_values = {
+        "private",
+        *(v.strip().lower() for v in config.privacy.private_visibility_values if v and v.strip()),
+    }
+    vis_alt = "|".join(re.escape(v) for v in sorted(vis_values))
+    return bool(
+        re.search(
+            rf"\bvisibility\s*:\s*(?:\[[^\]]*\b(?:{vis_alt})\b[^\]]*\]|['\"]?(?:{vis_alt})['\"]?(?![a-z0-9_-]))",
+            text,
+            re.IGNORECASE,
+        )
+    )
+
+
+def get_latest_public_checkpoint(
+    config: VaultConfig,
+    *,
+    guard: PrivacyGuard | None = None,
+) -> CheckpointRecord | None:
+    """Return the latest privacy-safe public checkpoint from `<stream>/checkpoints.jsonl`, or `None`.
+
+    Strictly read-only and fail-closed on privacy: never returns private refs,
+    and skips records whose refs/paths are exclusively private or violate
+    `PrivacyGuard` boundaries.
+    """
+    active_guard = guard if guard is not None else PrivacyGuard(config)
+    checkpoints_path = config.checkpoints_file
+    if active_guard.is_private_path(checkpoints_path) or active_guard.is_hidden_path(checkpoints_path):
+        return None
+    if not checkpoints_path.is_file():
+        return None
+    if checkpoints_path.is_symlink() and not active_guard.is_within_vault(checkpoints_path):
+        return None
+    if active_guard.is_private_file(checkpoints_path):
+        return None
+
+    try:
+        raw_records = _load_existing_checkpoints(checkpoints_path)
+    except (OSError, UnicodeDecodeError):
+        return None
+
+    if not raw_records:
+        return None
+
+    indexed: list[tuple[datetime, int, CheckpointRecord]] = []
+    for idx, rec in enumerate(raw_records):
+        dt = _parse_iso_timestamp(rec.timestamp)
+        if dt is not None:
+            indexed.append((dt.astimezone(timezone.utc), idx, rec))
+    if not indexed:
+        return None
+
+    indexed.sort(key=lambda item: (item[0], item[1]), reverse=True)
+
+    for _dt, _idx, rec in indexed:
+        safe_refs: list[str] = []
+        hidden_count = rec.private_refs_count
+        had_private_ref = False
+        for ref in rec.refs:
+            pub, is_priv = _classify_ref(config, active_guard, ref)
+            if is_priv:
+                hidden_count += 1
+                had_private_ref = True
+            elif pub and pub not in safe_refs:
+                safe_refs.append(pub)
+
+        sanitized_summary, sec_hits = redact_secrets(rec.summary)
+        sanitized_summary, inline_priv = _redact_inline_private_paths(
+            config, sanitized_summary, guard=active_guard
+        )
+        sanitized_event_id, id_sec = redact_secrets(rec.event_id)
+        sanitized_event_id, id_priv = _redact_inline_private_paths(
+            config, sanitized_event_id, guard=active_guard
+        )
+        sanitized_harness, h_sec = redact_secrets(rec.harness)
+        sanitized_harness, h_priv = _redact_inline_private_paths(
+            config, sanitized_harness, guard=active_guard
+        )
+        hidden_count += inline_priv + id_priv + h_priv
+        total_sec = rec.redacted_secrets + sec_hits + id_sec + h_sec
+
+        # Skip records referencing off-the-record/visibility:private or whose refs/context are purely private.
+        if (
+            _summary_declares_private_or_off_record(config, sanitized_summary)
+            or _summary_declares_private_or_off_record(config, sanitized_event_id)
+            or _summary_declares_private_or_off_record(config, sanitized_harness)
+        ):
+            continue
+        if not safe_refs and (
+            had_private_ref
+            or hidden_count > 0
+            or "[REDACTED_PRIVATE_PATH]" in sanitized_summary
+            or "[REDACTED_PRIVATE_PATH]" in sanitized_event_id
+            or "[REDACTED_PRIVATE_PATH]" in sanitized_harness
+        ):
+            continue
+
+        safe_links: list[str] = []
+        for raw_link in rec.links:
+            try:
+                safe_links.append(validate_checkpoint_link(raw_link))
+            except ValueError:
+                continue
+
+        return CheckpointRecord(
+            event_id=sanitized_event_id,
+            timestamp=rec.timestamp,
+            harness=sanitized_harness,
+            session=rec.session,
+            summary=sanitized_summary,
+            refs=tuple(safe_refs),
+            links=tuple(safe_links),
+            private_refs_count=hidden_count,
+            redacted_secrets=total_sec,
+        )
+
+    return None
+
+
 def record_checkpoint(
     config: VaultConfig,
     *,
@@ -482,7 +859,7 @@ def record_checkpoint(
     # Redact secrets and inline private paths in summary.
     clean_summary_raw = _WHITESPACE_RE.sub(" ", summary.strip())
     redacted_summary, secret_hits = redact_secrets(clean_summary_raw)
-    redacted_summary, inline_priv_hits = _redact_inline_private_paths(config, redacted_summary)
+    redacted_summary, inline_priv_hits = _redact_inline_private_paths(config, redacted_summary, guard=guard)
 
     # Classify refs (fail-closed on private/hidden/escaping paths).
     public_refs: list[str] = []
@@ -533,11 +910,27 @@ def record_checkpoint(
     existing_records = _load_existing_checkpoints(checkpoints_path)
     for existing in existing_records:
         if existing.event_id == resolved_event_id:
+            existing_daily_rel: str | None = None
+            existing_dt = _parse_iso_timestamp(existing.timestamp)
+            if existing_dt is not None:
+                cand_daily = _resolve_daily_log_path(
+                    config,
+                    guard,
+                    existing_dt.astimezone(timezone.utc).strftime("%Y-%m-%d"),
+                )
+                if cand_daily is not None and cand_daily.is_file():
+                    clean_eid = _WHITESPACE_RE.sub(
+                        " ", existing.event_id.replace("`", "").replace("[", "").replace("]", "")
+                    ).strip()
+                    cand_text = cand_daily.read_text(encoding="utf-8-sig")
+                    if clean_eid and f"· {clean_eid}" in cand_text:
+                        existing_daily_rel = rel_posix(cand_daily, root)
             return CheckpointWriteResult(
                 record=existing,
                 checkpoints_file=checkpoints_rel,
                 created=False,
                 duplicate=True,
+                daily_log_file=existing_daily_rel,
             )
 
     record = CheckpointRecord(
@@ -560,11 +953,14 @@ def record_checkpoint(
     new_line = json.dumps(record.to_dict(), ensure_ascii=False)
     atomic_write_text(checkpoints_path, "\n".join([*existing_raw_lines, new_line]) + "\n")
 
+    daily_log_rel = _append_daily_checkpoint_markdown(config, guard, record)
+
     return CheckpointWriteResult(
         record=record,
         checkpoints_file=checkpoints_rel,
         created=True,
         duplicate=False,
+        daily_log_file=daily_log_rel,
     )
 
 
@@ -667,6 +1063,8 @@ def format_checkpoint_result(result: CheckpointWriteResult) -> str:
         + f") -> {result.checkpoints_file}",
         f"  Summary: {rec.summary}",
     ]
+    if result.daily_log_file:
+        parts.append(f"  Daily log: {result.daily_log_file}")
     if rec.refs:
         parts.append(f"  Refs: {', '.join(rec.refs)}")
     if rec.links:

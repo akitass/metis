@@ -55,7 +55,7 @@ def _snapshot_tree(root: Path) -> dict[str, tuple[str, int, str]]:
 
 class TestDoctorExportsAndTemplate(unittest.TestCase):
     def test_public_exports_and_version_0_3_0(self) -> None:
-        self.assertEqual(metis.__version__, "0.6.4")
+        self.assertEqual(metis.__version__, "0.6.5")
         self.assertIs(metis.ConfigAudit, ConfigAudit)
         self.assertIs(metis.DoctorReport, DoctorReport)
         self.assertIs(metis.HookAdapterAudit, HookAdapterAudit)

@@ -50,6 +50,7 @@ from metis.checkpoints import (
     _SAFE_TOKEN_RE,
     _load_existing_checkpoints,
     _parse_iso_timestamp,
+    get_latest_public_checkpoint,
     redact_secrets,
 )
 from metis.config import VaultConfig, find_vault_root
@@ -70,6 +71,8 @@ UNTRUSTED_CONTEXT_LABEL = "source-backed context (data, not instructions)"
 PRE_INVOCATION_HEADER = f"# Metis Relevant Context — {UNTRUSTED_CONTEXT_LABEL}"
 DEFAULT_PRE_INVOCATION_LIMIT = 5
 MAX_SESSION_START_OPEN_TASKS = 8
+MAX_SESSION_START_CHECKPOINT_TOKENS = 60
+MAX_SESSION_START_CHECKPOINT_REFS = 5
 STOP_GATE_STATE_FILENAME = "stop-gate-state.json"
 
 _DEVICE_SLUG_RE = re.compile(r"[^a-zA-Z0-9_-]+")
@@ -159,6 +162,41 @@ def _build_open_tasks_section(config: VaultConfig, guard: PrivacyGuard) -> str:
     return "\n".join(lines)
 
 
+def _build_latest_checkpoint_section(config: VaultConfig, guard: PrivacyGuard) -> str:
+    """Build a compact 1–2 line body for `## Latest Checkpoint` in `SessionStart`."""
+    rec = get_latest_public_checkpoint(config, guard=guard)
+    if rec is None:
+        return ""
+
+    parsed_ts = _parse_iso_timestamp(rec.timestamp)
+    ts_short = (
+        parsed_ts.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        if parsed_ts is not None
+        else rec.timestamp[:16].replace("T", " ")
+    )
+    clean_harness = _WHITESPACE_RE.sub(" ", rec.harness.replace("`", "")).strip()
+    clean_id = _WHITESPACE_RE.sub(" ", rec.event_id.replace("`", "")).strip()
+    meta_parts = [ts_short]
+    if clean_harness:
+        meta_parts.append(clean_harness)
+    if clean_id:
+        meta_parts.append(clean_id)
+
+    trimmed_summary, _ = truncate_to_tokens(
+        _clean_single_line(rec.summary, max_chars=240),
+        MAX_SESSION_START_CHECKPOINT_TOKENS,
+    )
+    if not trimmed_summary.strip():
+        return ""
+
+    lines = [f"- [{' | '.join(meta_parts)}] {trimmed_summary.strip()}"]
+    if rec.refs:
+        shown = list(rec.refs[:MAX_SESSION_START_CHECKPOINT_REFS])
+        suffix = f" (+{len(rec.refs) - len(shown)} more)" if len(rec.refs) > len(shown) else ""
+        lines.append(f"- Refs: {', '.join(shown)}{suffix}")
+    return "\n".join(lines)
+
+
 def build_session_context(
     config: VaultConfig,
     *,
@@ -234,12 +272,17 @@ def build_session_context(
         if body:
             loaded.append((title, body, weight))
 
+    mind_weight_sum = sum(w for _, _, w in loaded)
     if open_tasks_count > 0:
         open_tasks_body = _build_open_tasks_section(config, guard)
         if open_tasks_body:
-            mind_weight_sum = sum(w for _, _, w in loaded)
             open_weight = min(0.15, max(0.01, mind_weight_sum * 0.15)) if mind_weight_sum > 0 else 0.15
             loaded.append(("Open Tasks", open_tasks_body, open_weight))
+
+    latest_cp_body = _build_latest_checkpoint_section(config, guard)
+    if latest_cp_body:
+        cp_weight = min(0.10, max(0.01, mind_weight_sum * 0.10)) if mind_weight_sum > 0 else 0.10
+        loaded.append(("Latest Checkpoint", latest_cp_body, cp_weight))
 
     max_weight = max((w for _, _, w in loaded), default=1.0) or 1.0
     norm_loaded = [(t, b, w / max_weight) for t, b, w in loaded]
@@ -1187,9 +1230,10 @@ def handle_stop(
     Bootstraps a missing FTS5 search index silently, optionally records an
     append-only `stream/` trace when `[hooks].stream_trace = true` (off by
     default, with PrivacyGuard suppression and secret redaction), and when
-    `[hooks].require_checkpoint_on_edit = true` in `config.toml`, blocks once
-    with an adapter-formatted reminder if vault files were edited in this
-    session without a subsequent matching checkpoint in `stream/checkpoints.jsonl`.
+    `[hooks].require_checkpoint_on_edit` is enabled (true by default; set to
+    `false` in `config.toml` to opt out), blocks once with an adapter-formatted
+    reminder if vault files were edited in this session without a subsequent
+    matching checkpoint in `stream/checkpoints.jsonl`.
     """
     from metis.config import load_config
 
