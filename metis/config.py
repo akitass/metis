@@ -35,6 +35,7 @@ DEFAULT_COMPACT_ARCHIVE_SUBDIR = "compacted"
 DEFAULT_CHECKPOINTS_FILENAME = "checkpoints.jsonl"
 DEFAULT_LEARNINGS_FILENAME = "learnings.jsonl"
 DEFAULT_VERIFY_STALE_DAYS = 14
+DEFAULT_STREAM_TRACE = False
 DEFAULT_REQUIRE_CHECKPOINT_ON_EDIT = False
 
 DEFAULT_SESSION_START_RULES_WEIGHT = 0.20
@@ -140,6 +141,7 @@ class VerifyConfig:
 class HooksConfig:
     """Lifecycle hook policy configuration (`[hooks]`)."""
 
+    stream_trace: bool = DEFAULT_STREAM_TRACE
     require_checkpoint_on_edit: bool = DEFAULT_REQUIRE_CHECKPOINT_ON_EDIT
 
 
@@ -763,6 +765,12 @@ def load_config(
     )
 
     hooks = HooksConfig(
+        stream_trace=_get_bool(
+            hooks_tbl,
+            "stream_trace",
+            DEFAULT_STREAM_TRACE,
+            section="hooks",
+        ),
         require_checkpoint_on_edit=_get_bool(
             hooks_tbl,
             "require_checkpoint_on_edit",
@@ -933,6 +941,7 @@ def render_default_config_toml(
             f"stale_days = {DEFAULT_VERIFY_STALE_DAYS}",
             "",
             "[hooks]",
+            "stream_trace = false",
             "require_checkpoint_on_edit = false",
             "",
         ]

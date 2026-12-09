@@ -493,7 +493,18 @@ class TestOnboarding(unittest.TestCase):
                 for folder in optional_folders:
                     self.assertFalse((lazy_vault / folder).exists())
 
-                # 3) Optional folders are created on-demand on first real write.
+                # 3) Default-off stream_trace keeps stream/ absent until opted in or a real write occurs.
+                handle_stop(
+                    {"cwd": str(lazy_vault), "session_id": "s0", "summary": "Should not write by default"},
+                    adapter="claude",
+                )
+                self.assertFalse((lazy_vault / "stream").exists())
+
+                cfg_text = cfg.config_path.read_text(encoding="utf-8")
+                cfg.config_path.write_text(
+                    cfg_text.replace("stream_trace = false", "stream_trace = true"),
+                    encoding="utf-8",
+                )
                 handle_stop(
                     {"cwd": str(lazy_vault), "session_id": "s1", "summary": "First checkpoint"},
                     adapter="claude",
@@ -587,9 +598,12 @@ class TestOnboarding(unittest.TestCase):
             self.assertIn("no forced warmth", lower)
             self.assertIn("sycophancy", lower)
             self.assertIn("cheerleading", lower)
-            self.assertIn("coach/therapist", lower)
-            self.assertIn("answer the user's first message directly", lower)
-            self.assertIn("instead of running an interview", lower)
+            self.assertIn("coach/therapist fluff", lower)
+            self.assertIn("up to 3 concrete things", lower)
+            self.assertIn("how to address the user", lower)
+            self.assertIn("current main focus", lower)
+            self.assertIn("working/communication style", lower)
+            self.assertIn("never re-interview once filled", lower)
 
 
 if __name__ == "__main__":

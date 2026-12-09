@@ -320,7 +320,7 @@ class TestHermesAdapter(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             vault = Path(tmp) / "vault"
             state_dir = Path(tmp) / "state"
-            _write(vault / CONFIG_FILENAME, "[vault]\nname = 'HermesBrain'\nlanguage = 'tr'\n")
+            _write(vault / CONFIG_FILENAME, "[vault]\nname = 'HermesBrain'\nlanguage = 'tr'\n[hooks]\nstream_trace = true\n")
             _write(vault / "mind" / "memory.md", "Hermes 24/7 hafıza özeti.\n")
             _write(vault / "wiki" / "ops.md", "# Ops\nHermes gateway bridge uses deterministic CLI.\n")
             _write(vault / "private" / "vault-key.md", "# Key\nHermesSecretLeak777\n")

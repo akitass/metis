@@ -2,6 +2,17 @@
 
 All notable changes to Metis are documented in this file.
 
+## [0.6.4] - 2026-12-09
+
+### Fixed
+- **Default-off `Stop` stream tracing & PrivacyGuard filter (`metis/config.py`, `metis/hooks.py`, `metis/__init__.py`):**
+  - Added `[hooks].stream_trace = false` (`DEFAULT_STREAM_TRACE = False`) in `HooksConfig` and `render_default_config_toml`. `handle_stop` no longer writes noisy per-turn summaries to `stream/YYYY-MM-DD-<device>.md` unless explicitly opted in with `stream_trace = true`, while keeping automatic FTS5 index bootstrap and `[hooks].require_checkpoint_on_edit` independent.
+  - Added defense-in-depth privacy suppression in `record_stop_event` / `record_stop_trace` when `stream_trace = true`: skips writing if any touched/edited/transcript path resolves to a private path or `visibility: private` file, or if the summary/reason references a configured private path (e.g. `private/`), `visibility: private`, or `off the record`; applies `redact_secrets(...)` before writing.
+- **Direct 3-question first-run onboarding in `metis/templates/vault_agents.md`:**
+  - Kept the direct, concise, grounded default voice while instructing agents to run one brief, direct introduction turn when `$mind_dir/$profile_file` is empty (asking up to 3 concrete things: how to address the user and optional assistant name, current main focus, and preferred working/communication style), save the answers, and never re-interview once filled.
+- **Lightweight public open-tasks summary in `SessionStart` (`metis/hooks.py`):**
+  - `build_session_context` now reports public open task counts in the `Pending queue:` header line via `summarize_open_tasks` and includes a compact `## Open Tasks` section (`- [<id>] (<status>) <title>`) when public open tasks exist and token budget permits, strictly excluding `visibility: private` tasks.
+
 ## [0.6.3] - 2026-12-09
 
 ### Fixed

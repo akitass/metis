@@ -120,7 +120,10 @@ def _cmd_config(args: argparse.Namespace) -> int:
         },
         "protected_files": list(cfg.protected_files),
         "verify": {"stale_days": cfg.verify.stale_days},
-        "hooks": {"require_checkpoint_on_edit": cfg.hooks.require_checkpoint_on_edit},
+        "hooks": {
+            "stream_trace": cfg.hooks.stream_trace,
+            "require_checkpoint_on_edit": cfg.hooks.require_checkpoint_on_edit,
+        },
         "runtime_state_dir": str(cfg.runtime_state_dir),
         "search_db_path": str(cfg.search_db_path),
     }

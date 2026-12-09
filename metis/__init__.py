@@ -48,6 +48,7 @@ from metis.config import (
     DEFAULT_SESSION_START_STATE_WEIGHT,
     DEFAULT_STATE_MAX_ENTRIES,
     DEFAULT_STREAM_KEEP_DAYS,
+    DEFAULT_STREAM_TRACE,
     DEFAULT_VERIFY_STALE_DAYS,
     CompactConfig,
     ConfigError,
@@ -226,7 +227,7 @@ from metis.writer import (
     resolve_note_path,
 )
 
-__version__ = "0.6.3"
+__version__ = "0.6.4"
 
 __all__ = [
     "ALLOWED_PROPOSAL_TARGETS",
@@ -263,6 +264,7 @@ __all__ = [
     "DEFAULT_SESSION_START_STATE_WEIGHT",
     "DEFAULT_STATE_MAX_ENTRIES",
     "DEFAULT_STREAM_KEEP_DAYS",
+    "DEFAULT_STREAM_TRACE",
     "DEFAULT_VERIFY_STALE_DAYS",
     "DistillBundle",
     "DistillSourceItem",

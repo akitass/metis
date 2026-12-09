@@ -8,6 +8,7 @@ core outputs back into each harness's expected JSON contract.
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 import sys
@@ -196,15 +197,46 @@ def _is_write_tool_name(name: Any) -> bool:
 
 def _extract_paths_from_tool_obj(obj: dict[str, Any]) -> list[str]:
     paths: list[str] = []
-    sources: list[dict[str, Any]] = [obj]
-    for nested_key in ("input", "arguments", "args", "params"):
-        nested = obj.get(nested_key)
-        if isinstance(nested, dict):
-            sources.append(nested)
+    sources: list[dict[str, Any]] = []
+    queue: list[dict[str, Any]] = [obj]
+    seen: set[int] = set()
+    while queue:
+        cur = queue.pop(0)
+        if id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        sources.append(cur)
+        for nested_key in ("input", "arguments", "args", "params", "parameters", "function"):
+            nested = cur.get(nested_key)
+            if isinstance(nested, dict):
+                queue.append(nested)
+            elif isinstance(nested, str):
+                stripped = nested.strip()
+                if stripped.startswith("{") and stripped.endswith("}"):
+                    try:
+                        parsed = json.loads(stripped)
+                    except (json.JSONDecodeError, ValueError):
+                        parsed = None
+                    if isinstance(parsed, dict):
+                        queue.append(parsed)
     for src in sources:
-        for path_key in ("file_path", "path", "TargetFile", "target_file", "Path", "filename"):
+        for path_key in (
+            "file_path",
+            "filepath",
+            "path",
+            "TargetFile",
+            "target_file",
+            "targetFile",
+            "AbsolutePath",
+            "DirectoryPath",
+            "SearchPath",
+            "SearchDirectory",
+            "notebook_path",
+            "Path",
+            "filename",
+        ):
             val = src.get(path_key)
-            if isinstance(val, str) and val.strip():
+            if isinstance(val, str) and val.strip() and val.strip() not in paths:
                 paths.append(val.strip())
     return paths
 

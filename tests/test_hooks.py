@@ -904,7 +904,7 @@ class TestHooks(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             vault = Path(tmp) / "vault"
             state_dir = Path(tmp) / "state"
-            _write(vault / CONFIG_FILENAME, "[vault]\nname = 'Türkçe Kasa'\n")
+            _write(vault / CONFIG_FILENAME, "[vault]\nname = 'Türkçe Kasa'\n[hooks]\nstream_trace = true\n")
             _write(
                 vault / "wiki" / "guvenlik.md",
                 f"# Güvenlik — Şifre Politikası\n{turkish_phrase}\n",
@@ -1045,9 +1045,10 @@ class TestHooks(unittest.TestCase):
 
             with mock.patch.dict(os.environ, {STATE_DIR_ENV_VAR: str(state_dir)}):
                 cfg = load_config(vault, require_file=True)
+                self.assertFalse(cfg.hooks.stream_trace)
                 self.assertFalse(cfg.hooks.require_checkpoint_on_edit)
 
-                # Even with explicit edit hints and no checkpoint, default false stays completely silent.
+                # Even with explicit edit hints and no checkpoint, defaults stay silent and write no stream trace.
                 out = handle_stop(
                     {
                         "cwd": str(vault),
@@ -1059,12 +1060,13 @@ class TestHooks(unittest.TestCase):
                     device_slug="dev1",
                 )
                 self.assertEqual(out, {})
-                stream_files = list((vault / "stream").glob("*-dev1.md"))
-                self.assertEqual(len(stream_files), 1)
-                self.assertIn("Edited wiki/note.md", stream_files[0].read_text(encoding="utf-8"))
+                self.assertFalse((vault / "stream").exists())
 
-            # Non-boolean value must fail config validation.
+            # Non-boolean values must fail config validation.
             _write(vault / CONFIG_FILENAME, '[hooks]\nrequire_checkpoint_on_edit = "yes"\n')
+            with self.assertRaises(ConfigError):
+                load_config(vault, require_file=True)
+            _write(vault / CONFIG_FILENAME, '[hooks]\nstream_trace = "yes"\n')
             with self.assertRaises(ConfigError):
                 load_config(vault, require_file=True)
 
@@ -1079,7 +1081,7 @@ class TestHooks(unittest.TestCase):
             _write(outside, "# External\n")
             _write(
                 vault / CONFIG_FILENAME,
-                "[vault]\nname = 'GateVault'\n[hooks]\nrequire_checkpoint_on_edit = true\n",
+                "[vault]\nname = 'GateVault'\n[hooks]\nstream_trace = true\nrequire_checkpoint_on_edit = true\n",
             )
             note_path = _write(vault / "wiki" / "plan.md", "# Plan\nInitial.\n")
             priv_path = _write(vault / "private" / "secret.md", "# Secret\nHidden.\n")
@@ -1410,6 +1412,268 @@ class TestHooks(unittest.TestCase):
                     ),
                     result["warnings"],
                 )
+
+    def test_stop_stream_trace_default_off_opt_in_and_gate_independence(self) -> None:
+        import metis
+        from metis.config import DEFAULT_STREAM_TRACE, render_default_config_toml
+
+        self.assertFalse(DEFAULT_STREAM_TRACE)
+        self.assertIs(metis.DEFAULT_STREAM_TRACE, DEFAULT_STREAM_TRACE)
+        self.assertIn("stream_trace = false", render_default_config_toml())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            state_dir = Path(tmp) / "state"
+            _write(
+                vault / CONFIG_FILENAME,
+                "[vault]\nname = 'TraceToggle'\n[hooks]\nrequire_checkpoint_on_edit = true\n",
+            )
+            pub_note = _write(vault / "wiki" / "work.md", "# Work\nProgress.\n")
+
+            with mock.patch.dict(os.environ, {STATE_DIR_ENV_VAR: str(state_dir)}):
+                cfg = load_config(vault, require_file=True)
+                self.assertFalse(cfg.hooks.stream_trace)
+                self.assertFalse(cfg.search_db_path.exists())
+
+                # Default stream_trace = false: no stream/ created, BUT search.db bootstraps and gate still fires!
+                out = handle_stop(
+                    {
+                        "cwd": str(vault),
+                        "session_id": "sess-gate-only",
+                        "last_assistant_message": "Updated work note.",
+                        "edited_files": [str(pub_note)],
+                    },
+                    adapter="claude",
+                    device_slug="dev-off",
+                )
+                self.assertEqual(out.get("decision"), "block")
+                self.assertFalse((vault / "stream").exists())
+                self.assertTrue(cfg.search_db_path.is_file())
+
+                # Opt-in stream_trace = true: Stop writes the stream trace cleanly.
+                _write(
+                    vault / CONFIG_FILENAME,
+                    "[vault]\nname = 'TraceToggle'\n[hooks]\nstream_trace = true\n",
+                )
+                out_on = handle_stop(
+                    {
+                        "cwd": str(vault),
+                        "session_id": "sess-trace-on",
+                        "last_assistant_message": "Completed public milestone.",
+                        "edited_files": [str(pub_note)],
+                    },
+                    adapter="claude",
+                    device_slug="dev-on",
+                )
+                self.assertEqual(out_on, {})
+                files = list((vault / "stream").glob("*-dev-on.md"))
+                self.assertEqual(len(files), 1)
+                self.assertIn("Completed public milestone.", files[0].read_text(encoding="utf-8"))
+
+    def test_record_stop_event_privacy_suppression_and_secret_redaction(self) -> None:
+        from metis.adapters import NormalizedStopEvent
+        from metis.hooks import record_stop_event
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            _write(
+                vault / CONFIG_FILENAME,
+                "[vault]\nname = 'PrivStop'\n[paths]\nprivate = 'gizli'\n[privacy]\nexclude_paths = ['areas/health']\n[hooks]\nstream_trace = true\n",
+            )
+            priv_file = _write(vault / "gizli" / "secret.md", "# Secret\nGIZLI-TEST-991\n")
+            excl_file = _write(vault / "areas" / "health" / "log.md", "# Health\nPrivateLog\n")
+            fm_priv = _write(
+                vault / "wiki" / "hidden.md",
+                "---\nvisibility: private\n---\n# Hidden\nFrontmatterSecret\n",
+            )
+            pub_file = _write(vault / "wiki" / "public.md", "# Public\nClean.\n")
+            transcript = _write(
+                Path(tmp) / "transcript.jsonl",
+                json.dumps({"type": "tool_use", "name": "Read", "input": {"file_path": str(priv_file)}}) + "\n",
+            )
+
+            cfg = load_config(vault, require_file=True)
+            fixed_now = datetime(2026, 12, 9, 14, 0, 0, tzinfo=timezone.utc)
+
+            # 1) Touched/edited private path, exclude_path, visibility: private file, Windows \\?\ path, or transcript -> suppressed.
+            win_ext_priv = f"\\\\?\\{priv_file.resolve()}"
+            openai_transcript = _write(
+                Path(tmp) / "openai-transcript.jsonl",
+                json.dumps(
+                    {
+                        "message": {
+                            "tool_calls": [
+                                {
+                                    "type": "function",
+                                    "function": {
+                                        "name": "read_file",
+                                        "arguments": json.dumps({"file_path": str(priv_file)}),
+                                    },
+                                }
+                            ]
+                        }
+                    }
+                )
+                + "\n",
+            )
+            for bad_event in (
+                NormalizedStopEvent(session_id="s1", summary="Created note", edited_files=(str(priv_file),)),
+                NormalizedStopEvent(session_id="s2", summary="Created note", edited_files=("gizli/new.md",)),
+                NormalizedStopEvent(session_id="s3", summary="Updated health", edited_files=(str(excl_file),)),
+                NormalizedStopEvent(session_id="s4", summary="Edited wiki note", edited_files=(str(fm_priv),)),
+                NormalizedStopEvent(session_id="s5", summary="Reviewed notes", transcript_path=str(transcript)),
+                NormalizedStopEvent(session_id="s5b", summary="Reviewed notes", transcript_path=str(openai_transcript)),
+                NormalizedStopEvent(session_id="s5c", summary="Created note", edited_files=(win_ext_priv,)),
+            ):
+                self.assertIsNone(
+                    record_stop_event(cfg, bad_event, adapter_label="claude", now=fixed_now, device_slug="priv")
+                )
+
+            # Raw payload with read-tool (including Antigravity AbsolutePath & dict file entries) -> suppressed.
+            for raw_priv_payload in (
+                {
+                    "session_id": "s6",
+                    "last_assistant_message": "Checked your note.",
+                    "tool_calls": [{"name": "Read", "input": {"file_path": str(fm_priv)}}],
+                },
+                {
+                    "session_id": "s6b",
+                    "lastUserInput": "Checked file",
+                    "tool_calls": [{"name": "view_file", "input": {"AbsolutePath": "gizli/secret.md"}}],
+                },
+                {
+                    "session_id": "s6c",
+                    "last_assistant_message": "Checked file",
+                    "files": [{"path": str(priv_file)}],
+                },
+            ):
+                self.assertIsNone(
+                    record_stop_trace(
+                        cfg,
+                        raw_priv_payload,
+                        adapter="antigravity" if "lastUserInput" in raw_priv_payload else "claude",
+                        now=fixed_now,
+                        device_slug="priv",
+                    )
+                )
+            handle_stop(
+                {
+                    "cwd": str(vault),
+                    "session_id": "s7",
+                    "last_assistant_message": "Created gizli/test.md with GIZLI-TEST-991",
+                },
+                adapter="claude",
+                now=fixed_now,
+                device_slug="priv",
+            )
+
+            # 2) Summary mentioning configured private dir/exclude_path (incl. ./ & full paths), visibility: private/[private], or off the record -> suppressed.
+            for sensitive_summary in (
+                "Saved note under gizli/diary.md",
+                r"Saved note under gizli\diary.md",
+                "Saved note under ./gizli",
+                r"Saved note under C:\vault\gizli",
+                "Updated `gizli` folder",
+                "Logged entry in areas/health",
+                r"Updated C:\Users\Aki\vault\areas\health",
+                "Updated ./areas/health",
+                "Added visibility: private frontmatter",
+                "Added visibility: [private] frontmatter",
+                "Kept this turn off the record as requested",
+                "Off-the-record brainstorming",
+            ):
+                self.assertIsNone(
+                    record_stop_event(
+                        cfg,
+                        NormalizedStopEvent(session_id="s8", summary=sensitive_summary),
+                        adapter_label="claude",
+                        now=fixed_now,
+                        device_slug="priv",
+                    ),
+                    f"Expected suppression for: {sensitive_summary!r}",
+                )
+
+            self.assertFalse((vault / "stream").exists())
+
+            # 3) Normal public turn with a secret token and newlines/backticks in reason -> writes single-line trace with secret redacted.
+            written = record_stop_event(
+                cfg,
+                NormalizedStopEvent(
+                    session_id="s9`\n",
+                    reason="end\n`turn`",
+                    summary="Discussed private method refactoring with api_key=sk-1234567890abcdefghij12345",
+                    edited_files=(str(pub_file),),
+                ),
+                adapter_label="claude",
+                now=fixed_now,
+                device_slug="priv",
+            )
+            self.assertIsNotNone(written)
+            assert written is not None
+            content = written.read_text(encoding="utf-8")
+            bullet_lines = [line for line in content.splitlines() if line.startswith("- ")]
+            self.assertEqual(len(bullet_lines), 1)
+            self.assertIn("Discussed private method refactoring", bullet_lines[0])
+            self.assertIn("[REDACTED]", bullet_lines[0])
+            self.assertNotIn("sk-1234567890abcdefghij12345", content)
+            self.assertNotIn("GIZLI-TEST-991", content)
+
+    def test_session_start_open_tasks_summary_and_privacy(self) -> None:
+        from metis.tasks import create_task
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            _write(vault / CONFIG_FILENAME, "[vault]\nname = 'TaskContext'\n")
+            _write(vault / "mind" / "memory.md", "# Memory\nCore fact.\n")
+            cfg = load_config(vault, require_file=True)
+
+            create_task(cfg, task_id="T-1", title="Ship v0.6.4 release", status="active")
+            create_task(cfg, task_id="T-2", title="Wait on upstream review", status="waiting")
+            create_task(cfg, task_id="T-3", title="Unblock CI runner", status="blocked")
+            create_task(cfg, task_id="T-4", title="Completed cleanup", status="done")
+            create_task(cfg, task_id="T-5", title="Dropped idea", status="cancelled")
+            create_task(
+                cfg,
+                task_id="T-PRIV-1",
+                title="SecretPrivateTaskTitle999",
+                status="active",
+                visibility="private",
+            )
+
+            ctx = build_session_context(cfg, max_tokens=1500)
+            self.assertIn("0 inbox note(s), 0 proposal(s) awaiting approval, 3 open task(s)", ctx)
+            self.assertIn("## Open Tasks", ctx)
+            self.assertIn("- [T-1] (active) Ship v0.6.4 release", ctx)
+            self.assertIn("- [T-3] (blocked) Unblock CI runner", ctx)
+            self.assertIn("- [T-2] (waiting) Wait on upstream review", ctx)
+            # Closed tasks and private tasks must never appear in SessionStart.
+            self.assertNotIn("T-4", ctx)
+            self.assertNotIn("T-5", ctx)
+            self.assertNotIn("T-PRIV-1", ctx)
+            self.assertNotIn("SecretPrivateTaskTitle999", ctx)
+
+            # Tight token budget stays bounded without crashing.
+            tiny_ctx = build_session_context(cfg, max_tokens=70)
+            self.assertIn("3 open task(s)", tiny_ctx)
+            self.assertLessEqual(estimate_tokens(tiny_ctx), 75)
+
+            # Overflow (> 8 open tasks) stays capped with concise overflow indicator.
+            for idx in range(10, 17):
+                create_task(cfg, task_id=f"T-{idx}", title=f"Extra task {idx}", status="active")
+            overflow_ctx = build_session_context(cfg, max_tokens=2000)
+            self.assertIn("10 open task(s)", overflow_ctx)
+            self.assertIn("... and 2 more open task(s)", overflow_ctx)
+
+            # `metis config` exposes `[hooks].stream_trace`.
+            cfg_out = io.StringIO()
+            with redirect_stdout(cfg_out):
+                rc_cfg = cli_main(["config", "--vault", str(vault)])
+            self.assertEqual(rc_cfg, 0)
+            cfg_json = json.loads(cfg_out.getvalue())
+            self.assertEqual(
+                cfg_json["hooks"],
+                {"stream_trace": False, "require_checkpoint_on_edit": False},
+            )
 
 
 if __name__ == "__main__":
