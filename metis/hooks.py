@@ -1,7 +1,7 @@
 """Harness-agnostic lifecycle hook core for Metis (Python 3 stdlib).
 
 Client-specific payload parsing, output formatting, and hook config schemas live
-under `metis/adapters/` (`antigravity.py`, `claude.py`, `plain.py`). This module
+under `metis/adapters/`. This module
 owns only the core vault logic operating on normalized events:
 - `SessionStart`: privacy-safe hot-context assembly
 - `PreInvocation`: token-budgeted SQLite FTS5 context injection
@@ -119,7 +119,7 @@ def resolve_vault_from_hook_payload(
     payload: dict[str, Any],
     *,
     explicit_vault: str | Path | None = None,
-    adapter: str = "plain",
+    adapter: str = "antigravity",
 ) -> Path | None:
     """Locate the vault root from a raw hook payload via its harness adapter."""
     event = get_adapter(adapter).parse_session_start(payload)
@@ -716,7 +716,7 @@ def record_stop_event(
     config: VaultConfig,
     event: NormalizedStopEvent,
     *,
-    adapter_label: str = "generic",
+    adapter_label: str = "antigravity",
     now: datetime | None = None,
     device_slug: str | None = None,
     touched_paths: tuple[str, ...] = (),
@@ -798,7 +798,7 @@ def record_stop_trace(
     config: VaultConfig,
     payload: dict[str, Any],
     *,
-    adapter: str = "generic",
+    adapter: str = "antigravity",
     now: datetime | None = None,
     device_slug: str | None = None,
 ) -> Path | None:
@@ -1058,7 +1058,7 @@ def evaluate_stop_checkpoint_gate(
     config: VaultConfig,
     event: NormalizedStopEvent,
     *,
-    adapter_label: str = "plain",
+    adapter_label: str = "antigravity",
     now: datetime | None = None,
 ) -> str | None:
     """Evaluate `[hooks].require_checkpoint_on_edit` on `Stop`.
@@ -1195,7 +1195,7 @@ def handle_session_start(
     max_tokens: int | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """End-to-end `SessionStart` hook handler (fails open to `{}`)."""
+    """End-to-end `SessionStart` hook handler (raises `ValueError` on unknown adapter; fails open to `{}` when no vault is found)."""
     from metis.config import load_config
 
     harness = get_adapter(adapter)
@@ -1233,7 +1233,7 @@ def handle_pre_invocation(
     limit: int = DEFAULT_PRE_INVOCATION_LIMIT,
     auto_sync: bool = True,
 ) -> dict[str, Any]:
-    """End-to-end per-turn FTS5 injection hook handler (fails open to `{}`)."""
+    """End-to-end per-turn FTS5 injection hook handler (raises `ValueError` on unknown adapter; fails open to `{}` when no vault or match is found)."""
     from metis.config import load_config
 
     harness = get_adapter(adapter)
@@ -1275,7 +1275,7 @@ def handle_stop(
     now: datetime | None = None,
     device_slug: str | None = None,
 ) -> dict[str, Any]:
-    """End-to-end `Stop` hook handler.
+    """End-to-end `Stop` hook handler (raises `ValueError` on unknown adapter).
 
     Bootstraps a missing FTS5 search index silently, optionally records an
     append-only `stream/` trace when `[hooks].stream_trace = true` (off by

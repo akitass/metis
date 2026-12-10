@@ -55,6 +55,10 @@ class MindCompactResult:
     already_archived: int
     changed: bool
     promoted_decisions: int = 0
+    current_chars: int = 0
+    kept_chars: int = 0
+    max_entries: int = 0
+    max_chars: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -66,6 +70,10 @@ class MindCompactResult:
             "already_archived": self.already_archived,
             "changed": self.changed,
             "promoted_decisions": self.promoted_decisions,
+            "current_chars": self.current_chars,
+            "kept_chars": self.kept_chars,
+            "max_entries": self.max_entries,
+            "max_chars": self.max_chars,
         }
 
 
@@ -300,7 +308,7 @@ def _promote_handoff_decisions(
         if decisions_path.is_dir() or guard.is_private_file(decisions_path):
             return 0
         existing_text = (
-            decisions_path.read_text(encoding="utf-8")
+            decisions_path.read_text(encoding="utf-8-sig")
             .replace("\r\n", "\n")
             .replace("\r", "\n")
         )
@@ -355,6 +363,7 @@ def _compact_single_mind_file(
     guard: PrivacyGuard,
     source_file: Path,
     max_entries: int,
+    max_chars: int = 0,
     *,
     dry_run: bool,
     promote_decisions: bool = False,
@@ -380,11 +389,25 @@ def _compact_single_mind_file(
         if archive_file.is_dir() or guard.is_private_file(archive_file):
             raise ValueError(f"Compaction archive file is private or invalid: {archive_rel}")
 
-    raw_text = source_file.read_text(encoding="utf-8")
-    parsed = _parse_mind_document(raw_text)
+    raw_text = source_file.read_text(encoding="utf-8-sig")
+    raw_normalized = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+    current_chars = len(raw_normalized)
+    parsed = _parse_mind_document(raw_normalized)
     total = len(parsed.entries)
 
-    if total <= max_entries:
+    overflow_count = max(0, total - max_entries)
+    if max_chars > 0 and total > 1:
+        while overflow_count < total - 1:
+            candidate_chars = (
+                current_chars
+                if overflow_count == 0
+                else len(_render_mind_document(parsed, overflow_count))
+            )
+            if candidate_chars <= max_chars:
+                break
+            overflow_count += 1
+
+    if overflow_count == 0:
         return MindCompactResult(
             file=source_rel,
             archive_file=archive_rel,
@@ -393,16 +416,21 @@ def _compact_single_mind_file(
             kept_entries=total,
             already_archived=0,
             changed=False,
+            current_chars=current_chars,
+            kept_chars=current_chars,
+            max_entries=max_entries,
+            max_chars=max_chars,
         )
 
-    overflow_count = total - max_entries
     overflow = parsed.entries[:overflow_count]
-    kept_count = max_entries
+    kept_count = total - overflow_count
+    updated_main = _render_mind_document(parsed, overflow_count)
+    kept_chars = len(updated_main)
 
     existing_archive_text = ""
     if archive_file.exists():
         existing_archive_text = (
-            archive_file.read_text(encoding="utf-8")
+            archive_file.read_text(encoding="utf-8-sig")
             .replace("\r\n", "\n")
             .replace("\r", "\n")
         )
@@ -469,7 +497,6 @@ def _compact_single_mind_file(
             )
 
         # Step 2: only after archive (and decision promotion) succeeds, rewrite trimmed main file atomically.
-        updated_main = _render_mind_document(parsed, overflow_count)
         atomic_write_text(source_file, updated_main)
 
     return MindCompactResult(
@@ -481,6 +508,10 @@ def _compact_single_mind_file(
         already_archived=already_archived,
         changed=True,
         promoted_decisions=promoted_decisions,
+        current_chars=current_chars,
+        kept_chars=kept_chars,
+        max_entries=max_entries,
+        max_chars=max_chars,
     )
 
 
@@ -627,19 +658,40 @@ def compact_vault(
     today = (now if now is not None else datetime.now(timezone.utc)).date()
 
     mind_specs = (
-        (config.handoff_file, config.compact.handoff_max_entries, True),
-        (config.state_file, config.compact.state_max_entries, False),
-        (config.memory_file, config.compact.memory_max_entries, False),
-        (config.decisions_file, config.compact.decisions_max_entries, False),
+        (
+            config.handoff_file,
+            config.compact.handoff_max_entries,
+            config.compact.handoff_max_chars,
+            True,
+        ),
+        (
+            config.state_file,
+            config.compact.state_max_entries,
+            config.compact.state_max_chars,
+            False,
+        ),
+        (
+            config.memory_file,
+            config.compact.memory_max_entries,
+            config.compact.memory_max_chars,
+            False,
+        ),
+        (
+            config.decisions_file,
+            config.compact.decisions_max_entries,
+            config.compact.decisions_max_chars,
+            False,
+        ),
     )
 
     mind_results: list[MindCompactResult] = []
-    for file_path, threshold, promote_dec in mind_specs:
+    for file_path, max_entries, max_chars, promote_dec in mind_specs:
         res = _compact_single_mind_file(
             config,
             guard,
             file_path,
-            threshold,
+            max_entries,
+            max_chars=max_chars,
             dry_run=dry_run,
             promote_decisions=promote_dec,
             today=today,
@@ -681,10 +733,17 @@ def format_compact_report(report: CompactReport) -> str:
             if item.promoted_decisions
             else ""
         )
+        cap_suffix = f" (cap={item.max_chars})" if item.max_chars > 0 else ""
+        chars_suffix = (
+            f", chars={item.current_chars}->{item.kept_chars}{cap_suffix}"
+            if item.changed
+            else f", chars={item.current_chars}{cap_suffix}"
+        )
         lines.append(
             f"  - {item.file} [{state_label}]: "
             f"total={item.total_entries}, archived={item.archived_entries}, "
-            f"already_archived={item.already_archived}, kept={item.kept_entries}{promoted_suffix}"
+            f"already_archived={item.already_archived}, kept={item.kept_entries}"
+            f"{promoted_suffix}{chars_suffix}"
         )
 
     lines.append(

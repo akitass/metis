@@ -16,11 +16,14 @@ from unittest import mock
 
 from metis.__main__ import _configure_hook_stdio, main as cli_main
 from metis.adapters import (
+    HOOK_ADAPTERS,
+    INSTALLABLE_ADAPTERS,
     AntigravityAdapter,
     ClaudeAdapter,
-    PlainAdapter,
+    HermesAdapter,
     default_python_command,
     format_python_command_for_shell,
+    get_adapter,
 )
 from metis.config import CONFIG_FILENAME, STATE_DIR_ENV_VAR, load_config
 from metis.hooks import (
@@ -345,12 +348,12 @@ class TestHooks(unittest.TestCase):
                 self.assertEqual(specific["hookEventName"], "UserPromptSubmit")
                 self.assertIn("02-projects/roadmap.md", specific["additionalContext"])
 
-                # Generic/plain contract (`query`).
-                plain_out = handle_pre_invocation(
+                # Hermes CLI bridge contract (`query`).
+                hermes_out = handle_pre_invocation(
                     {"cwd": str(vault), "query": "SQLite"},
-                    adapter="plain",
+                    adapter="hermes",
                 )
-                self.assertIn("wiki/architecture.md", plain_out["context"])
+                self.assertIn("wiki/architecture.md", hermes_out["context"])
 
                 # Empty/short/non-string queries return {} cleanly.
                 for bad_payload in (
@@ -817,15 +820,15 @@ class TestHooks(unittest.TestCase):
         self.assertFalse(ev2.is_first_turn)
         self.assertEqual(ev1.query, "hello")
 
-        # Claude Code UserPromptSubmit always yields is_first_turn=True; PlainAdapter reads is_first_turn directly.
+        # Claude Code UserPromptSubmit always yields is_first_turn=True; HermesAdapter reads is_first_turn directly.
         claude = ClaudeAdapter()
         ev_c = claude.parse_pre_invocation({"prompt": "find notes"})
         self.assertTrue(ev_c.is_first_turn)
         self.assertEqual(ev_c.query, "find notes")
 
-        plain = PlainAdapter()
-        ev_p = plain.parse_pre_invocation({"query": "find notes", "is_first_turn": False})
-        self.assertFalse(ev_p.is_first_turn)
+        hermes = HermesAdapter()
+        ev_h = hermes.parse_pre_invocation({"query": "find notes", "is_first_turn": False})
+        self.assertFalse(ev_h.is_first_turn)
 
         # Single-quoted spaced Windows path is normalized to double quotes (never shlex single quotes).
         single_quoted = r"'C:\Program Files\Python313\python.exe'"
@@ -981,7 +984,7 @@ class TestHooks(unittest.TestCase):
                         ensure_ascii=False,
                     ).encode("utf-8")
                     proc_stop = subprocess.run(
-                        [sys.executable, "-m", "metis", "hook", "stop", "--adapter", "plain", "--vault", str(vault)],
+                        [sys.executable, "-m", "metis", "hook", "stop", "--adapter", "hermes", "--vault", str(vault)],
                         input=stop_bytes,
                         capture_output=True,
                         env=env,
@@ -1253,7 +1256,7 @@ class TestHooks(unittest.TestCase):
                 )
                 self.assertEqual(out_after_cp, {})
 
-                # 6) Automatic mtime detection via SessionStart watermark + Antigravity/Hermes/Plain block formats.
+                # 6) Automatic mtime detection via SessionStart watermark + Antigravity/Hermes block formats.
                 t_s3 = t_cp_after + timedelta(seconds=30)
                 t_s3_edit = t_s3 + timedelta(seconds=10)
                 handle_session_start(
@@ -2015,6 +2018,22 @@ class TestHooks(unittest.TestCase):
             [c.session_id for c in ordered],
             ["dat00002", "dat00001", "und00001", "und00002"],
         )
+
+    def test_adapter_registry_rejects_removed_plain_and_unknown_adapters(self) -> None:
+        self.assertEqual(HOOK_ADAPTERS, ("antigravity", "claude", "codex", "hermes"))
+        self.assertEqual(HOOK_ADAPTERS, INSTALLABLE_ADAPTERS)
+        self.assertNotIn("plain", HOOK_ADAPTERS)
+
+        for bad_name in ("plain", "unknown"):
+            with self.assertRaises(ValueError):
+                get_adapter(bad_name)
+
+        for hook_subcmd in ("stop", "session-start"):
+            buf_err = io.StringIO()
+            with redirect_stderr(buf_err):
+                with self.assertRaises(SystemExit) as ctx:
+                    cli_main(["hook", hook_subcmd, "--adapter", "plain"])
+            self.assertNotEqual(ctx.exception.code, 0)
 
 
 if __name__ == "__main__":

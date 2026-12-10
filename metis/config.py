@@ -30,6 +30,10 @@ DEFAULT_STATE_MAX_ENTRIES = 20
 DEFAULT_HANDOFF_MAX_ENTRIES = 10
 DEFAULT_MEMORY_MAX_ENTRIES = 50
 DEFAULT_DECISIONS_MAX_ENTRIES = 50
+DEFAULT_HANDOFF_MAX_CHARS = 3200
+DEFAULT_STATE_MAX_CHARS = 3200
+DEFAULT_MEMORY_MAX_CHARS = 4000
+DEFAULT_DECISIONS_MAX_CHARS = 8000
 DEFAULT_STREAM_KEEP_DAYS = 14
 DEFAULT_COMPACT_ARCHIVE_SUBDIR = "compacted"
 DEFAULT_CHECKPOINTS_FILENAME = "checkpoints.jsonl"
@@ -126,8 +130,26 @@ class CompactConfig:
     handoff_max_entries: int = DEFAULT_HANDOFF_MAX_ENTRIES
     memory_max_entries: int = DEFAULT_MEMORY_MAX_ENTRIES
     decisions_max_entries: int = DEFAULT_DECISIONS_MAX_ENTRIES
+    state_max_chars: int = DEFAULT_STATE_MAX_CHARS
+    handoff_max_chars: int = DEFAULT_HANDOFF_MAX_CHARS
+    memory_max_chars: int = DEFAULT_MEMORY_MAX_CHARS
+    decisions_max_chars: int = DEFAULT_DECISIONS_MAX_CHARS
     stream_keep_days: int = DEFAULT_STREAM_KEEP_DAYS
     archive_subdir: str = DEFAULT_COMPACT_ARCHIVE_SUBDIR
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "state_max_entries": self.state_max_entries,
+            "handoff_max_entries": self.handoff_max_entries,
+            "memory_max_entries": self.memory_max_entries,
+            "decisions_max_entries": self.decisions_max_entries,
+            "state_max_chars": self.state_max_chars,
+            "handoff_max_chars": self.handoff_max_chars,
+            "memory_max_chars": self.memory_max_chars,
+            "decisions_max_chars": self.decisions_max_chars,
+            "stream_keep_days": self.stream_keep_days,
+            "archive_subdir": self.archive_subdir,
+        }
 
 
 @dataclass(frozen=True)
@@ -418,6 +440,65 @@ class VaultConfig:
         """Path to the local SQLite FTS5 index database outside the vault."""
         return self.runtime_state_dir / "search.sqlite3"
 
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize resolved vault configuration into a JSON-compatible dictionary."""
+        return {
+            "vault_root": str(self.vault_root),
+            "config_path": str(self.config_path),
+            "config_exists": self.config_path.is_file(),
+            "vault_name": self.vault_name,
+            "language": self.language,
+            "note_language": self.effective_note_language,
+            "assistant_name": self.assistant_name,
+            "paths": {
+                "mind": str(self.mind_dir),
+                "stream": str(self.stream_dir),
+                "wiki": str(self.wiki_dir),
+                "tasks": str(self.tasks_dir),
+                "inbox": str(self.inbox_dir),
+                "projects": str(self.projects_dir),
+                "areas": str(self.areas_dir),
+                "archive": str(self.archive_dir),
+                "private": str(self.private_dir),
+            },
+            "mind_files": {
+                "profile": self.mind_files.profile,
+                "memory": self.mind_files.memory,
+                "decisions": self.mind_files.decisions,
+                "state": self.mind_files.state,
+                "proposals": self.mind_files.proposals,
+                "rules": self.mind_files.rules,
+                "handoff": self.mind_files.handoff,
+            },
+            "wiki_files": {
+                "index": self.wiki_files.index,
+            },
+            "privacy": {
+                "exclude_paths": list(self.privacy.exclude_paths),
+                "private_visibility_values": list(self.privacy.private_visibility_values),
+            },
+            "protected_files": list(self.protected_files),
+            "retrieval": {
+                "max_tokens": self.retrieval.max_tokens,
+                "pre_invocation_max_tokens": self.retrieval.pre_invocation_max_tokens,
+            },
+            "session_start": {
+                "rules_weight": self.session_start.rules_weight,
+                "handoff_weight": self.session_start.handoff_weight,
+                "state_weight": self.session_start.state_weight,
+                "memory_weight": self.session_start.memory_weight,
+                "profile_weight": self.session_start.profile_weight,
+            },
+            "compact": self.compact.to_dict(),
+            "verify": {"stale_days": self.verify.stale_days},
+            "hooks": {
+                "stream_trace": self.hooks.stream_trace,
+                "require_checkpoint_on_edit": self.hooks.require_checkpoint_on_edit,
+            },
+            "runtime_state_dir": str(self.runtime_state_dir),
+            "search_db_path": str(self.search_db_path),
+        }
+
 
 def _validate_relative_subdir(rel_path: str, *, label: str) -> str:
     """Validate that `rel_path` is a clean relative subdirectory without traversal."""
@@ -506,6 +587,13 @@ def _get_positive_int(table: dict[str, Any], key: str, default: int, *, section:
     val = table.get(key, default)
     if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
         raise ConfigError(f"'{section}.{key}' must be a positive integer.")
+    return val
+
+
+def _get_non_negative_int(table: dict[str, Any], key: str, default: int, *, section: str) -> int:
+    val = table.get(key, default)
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        raise ConfigError(f"'{section}.{key}' must be a non-negative integer.")
     return val
 
 
@@ -751,6 +839,21 @@ def load_config(
             DEFAULT_DECISIONS_MAX_ENTRIES,
             section="compact",
         ),
+        state_max_chars=_get_non_negative_int(
+            compact_tbl, "state_max_chars", DEFAULT_STATE_MAX_CHARS, section="compact"
+        ),
+        handoff_max_chars=_get_non_negative_int(
+            compact_tbl, "handoff_max_chars", DEFAULT_HANDOFF_MAX_CHARS, section="compact"
+        ),
+        memory_max_chars=_get_non_negative_int(
+            compact_tbl, "memory_max_chars", DEFAULT_MEMORY_MAX_CHARS, section="compact"
+        ),
+        decisions_max_chars=_get_non_negative_int(
+            compact_tbl,
+            "decisions_max_chars",
+            DEFAULT_DECISIONS_MAX_CHARS,
+            section="compact",
+        ),
         stream_keep_days=_get_positive_int(
             compact_tbl, "stream_keep_days", DEFAULT_STREAM_KEEP_DAYS, section="compact"
         ),
@@ -942,6 +1045,11 @@ def render_default_config_toml(
             f"handoff_max_entries = {DEFAULT_HANDOFF_MAX_ENTRIES}",
             f"memory_max_entries = {DEFAULT_MEMORY_MAX_ENTRIES}",
             f"decisions_max_entries = {DEFAULT_DECISIONS_MAX_ENTRIES}",
+            "# Per-file character caps (0 = disabled).",
+            f"state_max_chars = {DEFAULT_STATE_MAX_CHARS}",
+            f"handoff_max_chars = {DEFAULT_HANDOFF_MAX_CHARS}",
+            f"memory_max_chars = {DEFAULT_MEMORY_MAX_CHARS}",
+            f"decisions_max_chars = {DEFAULT_DECISIONS_MAX_CHARS}",
             f"stream_keep_days = {DEFAULT_STREAM_KEEP_DAYS}",
             f"archive_subdir = {_toml_quote(DEFAULT_COMPACT_ARCHIVE_SUBDIR)}",
             "",

@@ -439,7 +439,7 @@ class TestDoctorWorkspaceBoundary(unittest.TestCase):
             self.assertIn("[REDACTED]", text1)
             self.assertIn("[REDACTED_PRIVATE_PATH]", text1)
             self.assertIn("[[02-projects/app]]", text1)
-            self.assertIn("[[02-projects/diagram.png]]", text1)
+            self.assertIn("`02-projects/diagram.png`", text1)
             self.assertIn("`02-projects/not-yet-created.md`", text1)
             self.assertIn("https://github.com/akitass/metis/pull/99", text1)
             for forbidden in (
@@ -580,6 +580,133 @@ class TestDoctorWorkspaceBoundary(unittest.TestCase):
             self.assertTrue(res_priv_day.created)
             self.assertIsNone(res_priv_day.daily_log_file)
             self.assertEqual(priv_daily_path.read_text(encoding="utf-8"), orig_priv_content)
+
+    def test_daily_markdown_ref_formatting_markdown_vs_non_markdown_and_strict_doctor(self) -> None:
+        from metis.checkpoints import _format_ref_for_daily_markdown
+        from metis.lint import run_lint
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            state_dir = Path(tmp) / "state"
+            _write(vault / CONFIG_FILENAME, '[vault]\nname = "RefFormatVault"\n')
+            _write(vault / "02-projects" / "app.md", "# App\n")
+            _write(vault / "02-projects" / "NOTES.MD", "# Uppercase MD\n")
+            _write(vault / "scripts" / "app.py", "print('ok')\n")
+            _write(vault / "data" / "schema.json", "{}\n")
+            _write(vault / "Makefile", "all:\n\techo ok\n")
+            png_path = vault / "02-projects" / "diagram.png"
+            png_path.parent.mkdir(parents=True, exist_ok=True)
+            png_path.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff\xfe\xfd")
+            # Coexisting extensionless file `foo` and `foo.md`
+            _write(vault / "foo", "binary or script\n")
+            _write(vault / "foo.md", "# Foo note\n")
+
+            # Unit checks on _format_ref_for_daily_markdown
+            self.assertEqual(_format_ref_for_daily_markdown(vault, "02-projects/app.md"), "[[02-projects/app]]")
+            self.assertEqual(_format_ref_for_daily_markdown(vault, "02-projects/NOTES.MD"), "[[02-projects/NOTES]]")
+            self.assertEqual(_format_ref_for_daily_markdown(vault, "02-projects/app"), "[[02-projects/app]]")
+            self.assertEqual(_format_ref_for_daily_markdown(vault, "config.toml"), "`config.toml`")
+            self.assertEqual(_format_ref_for_daily_markdown(vault, "scripts/app.py"), "`scripts/app.py`")
+            self.assertEqual(_format_ref_for_daily_markdown(vault, "data/schema.json"), "`data/schema.json`")
+            self.assertEqual(_format_ref_for_daily_markdown(vault, "02-projects/diagram.png"), "`02-projects/diagram.png`")
+            self.assertEqual(_format_ref_for_daily_markdown(vault, "Makefile"), "`Makefile`")
+            self.assertEqual(_format_ref_for_daily_markdown(vault, "foo"), "`foo`")
+            self.assertEqual(_format_ref_for_daily_markdown(vault, "foo.md"), "[[foo]]")
+            self.assertEqual(_format_ref_for_daily_markdown(vault, "02-projects/missing.md"), "`02-projects/missing.md`")
+            self.assertEqual(_format_ref_for_daily_markdown(vault, "02-projects/missing.png"), "`02-projects/missing.png`")
+            self.assertEqual(_format_ref_for_daily_markdown(vault, "02-projects"), "`02-projects`")
+
+            # End-to-end checkpoint write + lint + doctor --strict
+            cfg = load_config(vault, require_file=True)
+            now = datetime(2026, 12, 10, 18, 0, tzinfo=timezone.utc)
+            res = record_checkpoint(
+                cfg,
+                harness="antigravity",
+                event_id="evt-ref-format",
+                summary="Mixed markdown and non-markdown refs",
+                refs=[
+                    "02-projects/app.md",
+                    "02-projects/NOTES.MD",
+                    "02-projects/app",
+                    "config.toml",
+                    "scripts/app.py",
+                    "data/schema.json",
+                    "02-projects/diagram.png",
+                    "Makefile",
+                    "foo",
+                    "02-projects/missing.md",
+                    "02-projects/missing.png",
+                ],
+                now=now,
+            )
+            self.assertTrue(res.created)
+            daily_text = (vault / "stream" / "2026-12-10.md").read_text(encoding="utf-8")
+            self.assertIn("[[02-projects/app]]", daily_text)
+            self.assertIn("[[02-projects/NOTES]]", daily_text)
+            for code_ref in (
+                "`config.toml`",
+                "`scripts/app.py`",
+                "`data/schema.json`",
+                "`02-projects/diagram.png`",
+                "`Makefile`",
+                "`foo`",
+                "`02-projects/missing.md`",
+                "`02-projects/missing.png`",
+            ):
+                self.assertIn(code_ref, daily_text)
+            for forbidden_wikilink in (
+                "[[config.toml]]",
+                "[[scripts/app.py]]",
+                "[[data/schema.json]]",
+                "[[02-projects/diagram.png]]",
+                "[[Makefile]]",
+                "[[foo]]",
+            ):
+                self.assertNotIn(forbidden_wikilink, daily_text)
+
+            with mock.patch.dict(os.environ, {STATE_DIR_ENV_VAR: str(state_dir)}):
+                lint_rep = run_lint(cfg)
+                self.assertFalse(lint_rep.has_issues, lint_rep.broken_links)
+
+                doc_out = io.StringIO()
+                with redirect_stdout(doc_out):
+                    rc_doc = cli_main(
+                        ["doctor", "--vault", str(vault), "--strict", "--no-python-probe", "--json"]
+                    )
+                self.assertEqual(rc_doc, 0, doc_out.getvalue())
+                doc_payload = json.loads(doc_out.getvalue())
+                self.assertTrue(doc_payload["ok"], doc_payload)
+
+            # Bug-hunter regressions: `sub/.md` never yields `[[sub/]]`, dir+md coexistence
+            # resolves public note (and drops private note), and duplicate stem+md refs deduplicate.
+            _write(vault / "sub" / ".md", "# Dotfile\n")
+            self.assertEqual(_format_ref_for_daily_markdown(vault, "sub/.md"), "`sub/.md`")
+
+            (vault / "02-projects" / "app").mkdir(parents=True, exist_ok=True)
+            (vault / "02-projects" / "secret-dir").mkdir(parents=True, exist_ok=True)
+            _write(
+                vault / "02-projects" / "secret-dir.md",
+                "---\nvisibility: private\n---\n# Secret\n",
+            )
+            res_dedup = record_checkpoint(
+                cfg,
+                session="sess-dedup",
+                harness="codex",
+                summary="Dedup and dir coexistence check.",
+                refs=[
+                    "02-projects/app.md",
+                    "02-projects/app",
+                    "02-projects/secret-dir",
+                ],
+                event_id="evt-dedup-001",
+                now=now,
+            )
+            self.assertTrue(res_dedup.created)
+            self.assertEqual(res_dedup.record.private_refs_count, 1)
+            daily_after = (vault / "stream" / "2026-12-10.md").read_text(encoding="utf-8")
+            dedup_section = daily_after.split("evt-dedup-001", 1)[1]
+            self.assertEqual(dedup_section.count("[[02-projects/app]]"), 1)
+            self.assertNotIn("secret-dir", dedup_section)
 
 
 if __name__ == "__main__":

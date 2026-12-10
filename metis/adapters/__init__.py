@@ -320,7 +320,6 @@ from metis.adapters.hermes import (
     HermesAdapter,
     install_hermes_adapter,
 )
-from metis.adapters.plain import PlainAdapter
 
 
 @dataclass(frozen=True)
@@ -337,7 +336,6 @@ _ADAPTERS: dict[str, HookAdapter] = {
     "claude": ClaudeAdapter(),
     "codex": CodexAdapter(),
     "hermes": HermesAdapter(),
-    "plain": PlainAdapter(),
 }
 
 _INSTALL_SPECS: dict[str, AdapterInstallSpec] = {
@@ -368,8 +366,11 @@ INSTALLABLE_ADAPTERS: tuple[str, ...] = tuple(_INSTALL_SPECS.keys())
 
 
 def get_adapter(name: str) -> HookAdapter:
-    """Look up a registered harness adapter (falls back to `PlainAdapter`)."""
-    return _ADAPTERS.get(name, _ADAPTERS["plain"])
+    """Look up a registered harness adapter."""
+    adapter = _ADAPTERS.get(name)
+    if adapter is None:
+        raise ValueError(f"Unsupported hook adapter: {name!r}")
+    return adapter
 
 
 def get_adapter_events(name: str) -> list[str]:
@@ -424,7 +425,6 @@ __all__ = [
     "NormalizedPreInvocationEvent",
     "NormalizedSessionStartEvent",
     "NormalizedStopEvent",
-    "PlainAdapter",
     "clean_prompt_query",
     "default_python_command",
     "extract_stop_edit_hints",

@@ -434,6 +434,14 @@ def _planned_hook_paths(root: Path, adapters: tuple[str, ...]) -> list[str]:
     return planned
 
 
+def _norm_template_rel_path(raw: str) -> str:
+    """Normalize a config relative path segment for clean Markdown template rendering."""
+    cleaned = raw.strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned.strip("/")
+
+
 def render_vault_agents_markdown(
     config: VaultConfig,
     *,
@@ -443,19 +451,31 @@ def render_vault_agents_markdown(
     tpl_file = template_path or VAULT_AGENTS_TEMPLATE_PATH
     raw_template = tpl_file.read_text(encoding="utf-8")
     tpl = Template(raw_template)
+    mind_dir = _norm_template_rel_path(config.paths.mind)
+    stream_dir = _norm_template_rel_path(config.paths.stream)
+    wiki_dir = _norm_template_rel_path(config.paths.wiki)
+    tasks_dir = _norm_template_rel_path(config.paths.tasks)
+    inbox_dir = _norm_template_rel_path(config.paths.inbox)
+    projects_dir = _norm_template_rel_path(config.paths.projects)
+    areas_dir = _norm_template_rel_path(config.paths.areas)
+    archive_dir = _norm_template_rel_path(config.paths.archive)
+    private_dir = _norm_template_rel_path(config.paths.private)
+    index_name = _norm_template_rel_path(config.wiki_files.index)
+    wiki_index_file = f"{wiki_dir}/{index_name}" if index_name else ""
+    wiki_index_clause = f" and `{wiki_index_file}`" if index_name else ""
     return tpl.safe_substitute(
         vault_name=config.vault_name,
         assistant_name=config.assistant_name,
         language=config.language,
-        mind_dir=config.paths.mind,
-        stream_dir=config.paths.stream,
-        wiki_dir=config.paths.wiki,
-        tasks_dir=config.paths.tasks,
-        inbox_dir=config.paths.inbox,
-        projects_dir=config.paths.projects,
-        areas_dir=config.paths.areas,
-        archive_dir=config.paths.archive,
-        private_dir=config.paths.private,
+        mind_dir=mind_dir,
+        stream_dir=stream_dir,
+        wiki_dir=wiki_dir,
+        tasks_dir=tasks_dir,
+        inbox_dir=inbox_dir,
+        projects_dir=projects_dir,
+        areas_dir=areas_dir,
+        archive_dir=archive_dir,
+        private_dir=private_dir,
         profile_file=config.mind_files.profile,
         memory_file=config.mind_files.memory,
         decisions_file=config.mind_files.decisions,
@@ -463,11 +483,8 @@ def render_vault_agents_markdown(
         proposals_file=config.mind_files.proposals,
         rules_file=config.mind_files.rules,
         handoff_file=config.mind_files.handoff,
-        wiki_index_file=(
-            f"{config.paths.wiki}/{config.wiki_files.index}"
-            if config.wiki_files.index.strip()
-            else f"{config.paths.wiki}/"
-        ),
+        wiki_index_file=wiki_index_file,
+        wiki_index_clause=wiki_index_clause,
     )
 
 

@@ -55,7 +55,7 @@ def _snapshot_tree(root: Path) -> dict[str, tuple[str, int, str]]:
 
 class TestDoctorExportsAndTemplate(unittest.TestCase):
     def test_public_exports_and_version_0_3_0(self) -> None:
-        self.assertEqual(metis.__version__, "0.6.6")
+        self.assertEqual(metis.__version__, "0.6.7")
         self.assertIs(metis.ConfigAudit, ConfigAudit)
         self.assertIs(metis.DoctorReport, DoctorReport)
         self.assertIs(metis.HookAdapterAudit, HookAdapterAudit)
@@ -781,6 +781,172 @@ class TestDoctor(unittest.TestCase):
                     rc = cli_main(["doctor", "--vault", str(vault), "--strict", "--no-python-probe"])
                 self.assertEqual(rc, 0)
                 self.assertIn("wiki index: disabled", out.getvalue())
+
+    def test_doctor_budget_warnings_max_chars_session_start_privacy_and_readonly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            state_dir = Path(tmp) / "state"
+            _write(
+                vault / CONFIG_FILENAME,
+                "\n".join(
+                    [
+                        "[vault]",
+                        'name = "BudgetAudit"',
+                        "[retrieval]",
+                        "max_tokens = 200",
+                        "[session_start]",
+                        "rules_weight = 0.20",
+                        "handoff_weight = 0.20",
+                        "state_weight = 0.20",
+                        "memory_weight = 0.25",
+                        "profile_weight = 0.15",
+                        "[compact]",
+                        "state_max_entries = 20",
+                        "state_max_chars = 0",
+                        "handoff_max_entries = 10",
+                        "handoff_max_chars = 120",
+                        "memory_max_entries = 50",
+                        "memory_max_chars = 100",
+                        "decisions_max_entries = 1",
+                        "decisions_max_chars = 500",
+                    ]
+                )
+                + "\n",
+            )
+            # 1) handoff.md: 2 entries exceeding handoff_max_chars=120 -> max_chars (compactable=True) + session_start_budget.
+            _write(
+                vault / "mind" / "handoff.md",
+                "# Session Handoff\n\n"
+                "## 2026-12-08 09:00 · claude · aaaa1111\n- Older card "
+                + ("word " * 25)
+                + "\n\n## 2026-12-08 10:00 · codex · bbbb2222\n- Recent card.\n",
+            )
+            # 2) memory.md: single oversized entry (> memory_max_chars=100) -> max_chars with compactable=False.
+            _write(
+                vault / "mind" / "memory.md",
+                "# Memory\n\n- Single huge memory block " + ("z" * 160) + "\n",
+            )
+            # 3) state.md: state_max_chars=0 (char cap disabled), yet > SessionStart share (40 tokens).
+            _write(
+                vault / "mind" / "state.md",
+                "# Active State\n\n- State item " + ("token " * 55) + "\n",
+            )
+            # 4) rules.md: exceeds SessionStart share (40 tokens) with compactable=False.
+            _write(
+                vault / "mind" / "rules.md",
+                "# User Rules\n\n- Global rule " + ("policy " * 55) + "\n",
+            )
+            # 5) decisions.md: entry-only overflow (2 entries > decisions_max_entries=1, under 500 chars)
+            #    verifies legacy mind_overflows dict shape stays untouched!
+            _write(
+                vault / "mind" / "decisions.md",
+                "# Decisions\n\n- D1\n- D2\n",
+            )
+            # 6) profile.md: private via frontmatter -> MUST NOT leak into budget_warnings or warnings!
+            _write(
+                vault / "mind" / "profile.md",
+                "---\nvisibility: private\n---\n# Secret Profile\n\n- SecretProfileMarker "
+                + ("secret " * 120)
+                + "\n",
+            )
+
+            with mock.patch.dict(os.environ, {STATE_DIR_ENV_VAR: str(state_dir)}):
+                cfg = load_config(vault, require_file=True)
+                setup_vault_hooks(
+                    vault,
+                    adapters=("antigravity",),
+                    python_cmd=sys.executable,
+                    sync_index=True,
+                    require_config=True,
+                )
+                vault_before = _snapshot_tree(vault)
+                state_before = _snapshot_tree(state_dir)
+
+                report = run_doctor(cfg, probe_python=False)
+                self.assertEqual(_snapshot_tree(vault), vault_before)
+                self.assertEqual(_snapshot_tree(state_dir), state_before)
+
+                # Advisory only: has_issues remains False.
+                self.assertFalse(report.has_issues)
+                self.assertFalse(report.memory_hygiene.has_issues)
+                self.assertTrue(report.memory_hygiene.needs_compact)
+                self.assertEqual(
+                    report.memory_hygiene.mind_overflows,
+                    (
+                        {"file": "mind/handoff.md", "total_entries": 2, "overflow_entries": 1},
+                        {"file": "mind/decisions.md", "total_entries": 2, "overflow_entries": 1},
+                    ),
+                )
+
+                bw = report.memory_hygiene.budget_warnings
+                bw_keys = {(item["file"], item["reason"]) for item in bw}
+                self.assertIn(("mind/handoff.md", "max_chars"), bw_keys)
+                self.assertIn(("mind/handoff.md", "session_start_budget"), bw_keys)
+                self.assertIn(("mind/memory.md", "max_chars"), bw_keys)
+                self.assertIn(("mind/state.md", "session_start_budget"), bw_keys)
+                self.assertIn(("mind/rules.md", "session_start_budget"), bw_keys)
+                # Private profile.md must NEVER appear.
+                self.assertFalse(any(item["file"] == "mind/profile.md" for item in bw))
+                self.assertFalse(any("profile.md" in w or "SecretProfileMarker" in w for w in report.warnings))
+
+                handoff_mc = next(
+                    item for item in bw if item["file"] == "mind/handoff.md" and item["reason"] == "max_chars"
+                )
+                self.assertTrue(handoff_mc["compactable"])
+                mem_mc = next(
+                    item for item in bw if item["file"] == "mind/memory.md" and item["reason"] == "max_chars"
+                )
+                self.assertFalse(mem_mc["compactable"])
+                rules_ss = next(
+                    item for item in bw if item["file"] == "mind/rules.md" and item["reason"] == "session_start_budget"
+                )
+                self.assertFalse(rules_ss["compactable"])
+                state_ss = next(
+                    item for item in bw if item["file"] == "mind/state.md" and item["reason"] == "session_start_budget"
+                )
+                self.assertTrue(state_ss["compactable"])
+
+                # Text formatting shows COMPACT RECOMMENDED and budget_warnings cleanly.
+                rendered = format_doctor_report(report)
+                self.assertIn("4. Memory Hygiene [COMPACT RECOMMENDED]", rendered)
+                self.assertIn("budget_warnings:", rendered)
+                self.assertIn("mind/rules.md", rendered)
+                self.assertIn("mind/state.md", rendered)
+                self.assertIn("metis compact", rendered)
+
+                # CLI --json exits 0 and exposes memory_hygiene.budget_warnings.
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    rc = cli_main(["doctor", "--vault", str(vault), "--strict", "--no-python-probe", "--json"])
+                self.assertEqual(rc, 0)
+                payload = json.loads(out.getvalue())
+                self.assertTrue(payload["ok"])
+                self.assertEqual(
+                    payload["memory_hygiene"]["budget_warnings"],
+                    [dict(item) for item in bw],
+                )
+                self.assertEqual(_snapshot_tree(vault), vault_before)
+                self.assertEqual(_snapshot_tree(state_dir), state_before)
+
+                # Non-compactable-only budget warning (e.g. only rules.md oversized) uses trim+compact recommendation,
+                # while rejected frontmatter & empty template boilerplate stay ignored.
+                rules_only = Path(tmp) / "rules-only"
+                _write(rules_only / CONFIG_FILENAME, "[retrieval]\nmax_tokens = 100\n")
+                _write(rules_only / "mind" / "rules.md", "# Rules\n\n- " + ("rule " * 40) + "\n")
+                _write(
+                    rules_only / "mind" / "profile.md",
+                    "---\nstatus: rejected\n---\n# Profile\n\n- " + ("ignored " * 60) + "\n",
+                )
+                _write(
+                    rules_only / "mind" / "state.md",
+                    "# Active State\n\n<!-- template comment " + ("pad " * 60) + " -->\n",
+                )
+                r_rules = run_doctor(load_config(rules_only, require_file=True), probe_python=False)
+                self.assertFalse(r_rules.has_issues)
+                self.assertTrue(r_rules.memory_hygiene.needs_compact)
+                self.assertIn("trim", r_rules.memory_hygiene.recommendation)
+                self.assertEqual(len(r_rules.memory_hygiene.budget_warnings), 1)
+                self.assertEqual(r_rules.memory_hygiene.budget_warnings[0]["file"], "mind/rules.md")
 
 
 if __name__ == "__main__":

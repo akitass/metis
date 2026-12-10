@@ -13,7 +13,7 @@ For the overview and 60-second setup, see [README.md](../README.md) ([Türkçe](
 - **Config-Driven Paths (`config.toml`):** Every folder (`mind`, `stream`, `wiki`, `tasks`, `inbox`, `projects`, `areas`, `archive`, `private`), core file, privacy exclusion, retrieval budget, and compaction threshold is resolved from `config.toml` via `VaultConfig`.
 - **Fail-Closed Privacy Boundary (`PrivacyGuard`):** Notes under `paths.private`, `privacy.exclude_paths`, hidden dot-paths (`.obsidian/`, `.git/`, etc.), or Markdown files with `visibility: private` frontmatter never enter hooks, FTS5 indexing, search, `lint`, `compact`, `distill`, or `maintain`.
 - **Out-of-Vault Runtime State:** Derived state—SQLite FTS5 (`search.sqlite3`) and the distillation cursor (`distill-state.json`)—is stored outside your vault (`%LOCALAPPDATA%\metis` on Windows, `~/Library/Application Support/metis` on macOS, `$XDG_STATE_HOME/metis` or `~/.local/state/metis` on Linux; overridable via `METIS_STATE_DIR`).
-- **Harness-Agnostic Core + Adapters:** Core lifecycle logic lives in `metis/hooks.py`; client-specific adapters live under `metis/adapters/` (`antigravity`, `claude`, `codex`, `hermes`, `plain`).
+- **Harness-Agnostic Core + Adapters:** Core lifecycle logic lives in `metis/hooks.py`; client-specific adapters live under `metis/adapters/` (`antigravity`, `claude`, `codex`, `hermes`).
 - **Isolated Python Auto-Detection:** By default, `metis init` and `metis setup` embed the active `sys.executable` into generated hook commands (quoted safely for Windows/POSIX shells) so `pipx`, `uv tool`, and virtualenv installs work without `--python`. Pass `--python <path>` only to override.
 - **Git Optional:** Vaults work as plain local folders by default (`metis init --git` is opt-in), and `stop` hooks append to per-device stream files (`stream/YYYY-MM-DD-<device>.md`, customizable via `METIS_DEVICE_ID`).
 
@@ -53,9 +53,9 @@ All commands accept `--vault <path>`. Most commands auto-discover the vault root
 | `metis lint` | 0-token structural check (inbox queue, proposals, broken `[[wikilinks]]`, `wiki/index.md` drift) | `--vault`, `--strict`, `--json`, `--fail-on-pending` |
 | `metis verify` | Strictly read-only memory accuracy audit (broken refs in `mind/` & `tasks/`, closed-task drift in `state.md`/`handoff.md`, stale `handoff.md`/`state.md`) | `--stale-days`, `--human`, `--json`, `--vault`, `--strict` |
 | `metis doctor` | Read-only health audit (config boundary, nested `.git` warning, adapters, FTS5 privacy audit, compaction hygiene, tasks integrity, lint) | `--vault`, `--strict`, `--json`, `--fail-on-pending`, `--no-python-probe` |
-| `metis hook session-start` | Emit `SessionStart` hot-context JSON (mind files, public open tasks, and latest public checkpoint safety net; `stdin` payload -> `stdout` JSON, fail-open) | `--adapter {antigravity,claude,codex,hermes,plain}`, `--vault`, `--max-tokens` |
-| `metis hook pre-invocation` | Emit per-turn FTS5 context JSON (`PreInvocation` / `UserPromptSubmit`, fail-open) | `--adapter {antigravity,claude,codex,hermes,plain}`, `--vault`, `--max-tokens`, `--limit`, `--no-sync` |
-| `metis hook stop` | Silently bootstrap a missing FTS5 index; optionally append a privacy-filtered per-device `stream/` trace when `[hooks].stream_trace = true` (off by default); block once with a `metis checkpoint` reminder when vault edits lack a subsequent checkpoint (`[hooks].require_checkpoint_on_edit = true` by default; set `false` to opt out, fail-open) | `--adapter {antigravity,claude,codex,hermes,plain}`, `--vault` |
+| `metis hook session-start` | Emit `SessionStart` hot-context JSON (mind files, public open tasks, and latest public checkpoint safety net; `stdin` payload -> `stdout` JSON, fail-open) | `--adapter {antigravity,claude,codex,hermes}`, `--vault`, `--max-tokens` |
+| `metis hook pre-invocation` | Emit per-turn FTS5 context JSON (`PreInvocation` / `UserPromptSubmit`, fail-open) | `--adapter {antigravity,claude,codex,hermes}`, `--vault`, `--max-tokens`, `--limit`, `--no-sync` |
+| `metis hook stop` | Silently bootstrap a missing FTS5 index; optionally append a privacy-filtered per-device `stream/` trace when `[hooks].stream_trace = true` (off by default); block once with a `metis checkpoint` reminder when vault edits lack a subsequent checkpoint (`[hooks].require_checkpoint_on_edit = true` by default; set `false` to opt out, fail-open) | `--adapter {antigravity,claude,codex,hermes}`, `--vault` |
 | `metis hook install` | Non-destructively write harness adapter files into a vault | `--adapter {antigravity,claude,codex,hermes,all}`, `--vault`, `--python`, `--json` |
 
 ### Common CLI Examples
@@ -116,7 +116,6 @@ metis task list --status active --human
 | `claude` | `.claude/settings.json` | `SessionStart`, `UserPromptSubmit`, `Stop` |
 | `codex` | `.codex/hooks.json`, `.codex/config.toml` (`[features] hooks = true`) | `SessionStart`, `UserPromptSubmit`, `Stop` |
 | `hermes` | `.hermes/skills/metis-memory/SKILL.md`, `.hermes/hooks/metis-memory/HOOK.yaml`, `.hermes/hooks/metis-memory/handler.py` | `SKILL.md` CLI bridge (`metis hook ... --adapter hermes`) + Gateway events (`session:start`, `agent:end`, `session:end`). Never writes `~/.hermes/` or invents a JSON hook file. |
-| `plain` | None (CLI runtime adapter only) | Generic `{"context": ...}` JSON contract for custom scripts and runners |
 
 ---
 
@@ -186,6 +185,11 @@ state_max_entries = 20
 handoff_max_entries = 10
 memory_max_entries = 50
 decisions_max_entries = 50
+# Per-file character caps (0 = disabled).
+state_max_chars = 3200
+handoff_max_chars = 3200
+memory_max_chars = 4000
+decisions_max_chars = 8000
 stream_keep_days = 14
 archive_subdir = "compacted"
 
@@ -251,7 +255,7 @@ require_checkpoint_on_edit = true
 | `metis/learn.py` | On-demand `stream/learnings.jsonl` ledger (`metis learn add|list|dismiss`) with secret/private redaction |
 | `metis/tasks.py` | Markdown task engine (`tasks/<id>.md`) with revision optimistic locking, strict evidence validation, and read-only audits |
 | `metis/hooks.py` | Harness-agnostic `SessionStart`, `PreInvocation`, and `Stop` lifecycle core |
-| `metis/adapters/` | Client-specific adapters (`antigravity.py`, `claude.py`, `codex.py`, `hermes.py`, `plain.py`, registry in `__init__.py`) |
+| `metis/adapters/` | Client-specific adapters (`antigravity.py`, `claude.py`, `codex.py`, `hermes.py`, registry in `__init__.py`) |
 | `metis/writer.py` | Safe note `read`, exclusive `create`, and SHA-256 optimistic-locking `edit` |
 | `metis/_io.py` | Same-directory atomic write (`fsync` + `os.replace`) and safe file helpers |
 | `metis/onboarding.py` | Interactive/non-interactive `metis init`, brownfield `--adopt` discovery, and `--dry-run` |

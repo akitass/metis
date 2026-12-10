@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 from metis.__main__ import main as cli_main
-from metis.compact import compact_vault
+from metis.compact import compact_vault, format_compact_report
 from metis.config import CONFIG_FILENAME, load_config
 
 
@@ -386,6 +386,231 @@ class TestCompact(unittest.TestCase):
             # Running lint after compact reports ZERO broken wikilinks!
             lint_report = run_lint(cfg)
             self.assertFalse(lint_report.has_issues)
+
+    def test_char_cap_compacts_bullet_and_h2_never_splits_and_keeps_at_least_one_entry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            _write(
+                vault / CONFIG_FILENAME,
+                "\n".join(
+                    [
+                        "[compact]",
+                        "state_max_entries = 20",
+                        "state_max_chars = 130",
+                        "decisions_max_entries = 50",
+                        "decisions_max_chars = 120",
+                        "memory_max_entries = 2",
+                        "memory_max_chars = 0",
+                    ]
+                )
+                + "\n",
+            )
+            # 1) Bullet mode: total_entries (3) <= state_max_entries (20), yet chars exceed 130.
+            #    Entry 3 alone is > 130 chars -> archives entries 1 & 2 losslessly, keeps entry 3 intact!
+            e1 = "- Old bullet 1 with detail line\n  continuation line 1"
+            e2 = "- Old bullet 2 with detail line\n  continuation line 2"
+            e3 = "- Newest giant bullet that by itself exceeds the 130 char limit " + ("x" * 90)
+            _write(
+                vault / "mind" / "state.md",
+                "# Active State\n\n" + "\n".join([e1, e2, e3]) + "\n",
+            )
+
+            # 2) H2 mode: total_entries (3) <= decisions_max_entries (50), yet chars exceed 120.
+            _write(
+                vault / "mind" / "decisions.md",
+                "\n".join(
+                    [
+                        "# Decisions",
+                        "",
+                        "## 2026-10-01 First",
+                        "Long rationale one " + ("a" * 60),
+                        "",
+                        "## 2026-11-01 Second",
+                        "Long rationale two " + ("b" * 60),
+                        "",
+                        "## 2026-12-01 Third",
+                        "Short three.",
+                        "",
+                    ]
+                ),
+            )
+
+            # 3) memory_max_chars = 0 disables char cap: even a huge file with 2 entries is untouched
+            #    when memory_max_entries = 2.
+            big_mem = "# Memory\n\n- Fact 1 " + ("m" * 300) + "\n- Fact 2 " + ("n" * 300) + "\n"
+            _write(vault / "mind" / "memory.md", big_mem)
+
+            cfg = load_config(vault, require_file=True)
+
+            # Dry-run verifies zero disk writes and accurate char counts.
+            dry = compact_vault(cfg, dry_run=True)
+            dry_state = next(r for r in dry.mind_results if r.file == "mind/state.md")
+            self.assertTrue(dry_state.changed)
+            self.assertEqual(dry_state.archived_entries, 2)
+            self.assertEqual(dry_state.kept_entries, 1)
+            self.assertGreater(dry_state.current_chars, 130)
+            self.assertGreater(dry_state.kept_chars, 130)  # Never dropped or sliced last giant entry!
+            self.assertEqual(dry_state.max_chars, 130)
+            self.assertFalse(cfg.compact_archive_dir.exists())
+
+            # Live run archives oldest complete blocks cleanly.
+            live = compact_vault(cfg, dry_run=False)
+            state_res = next(r for r in live.mind_results if r.file == "mind/state.md")
+            self.assertTrue(state_res.changed)
+            self.assertEqual(state_res.archived_entries, 2)
+            self.assertEqual(state_res.kept_entries, 1)
+            self.assertEqual(cfg.state_file.read_text(encoding="utf-8"), f"# Active State\n\n{e3}\n")
+            state_arch = (cfg.compact_archive_dir / "state-archive.md").read_text(encoding="utf-8")
+            self.assertIn("continuation line 1", state_arch)
+            self.assertIn("continuation line 2", state_arch)
+            self.assertNotIn("Newest giant bullet", state_arch)
+
+            dec_res = next(r for r in live.mind_results if r.file == "mind/decisions.md")
+            self.assertTrue(dec_res.changed)
+            self.assertEqual(dec_res.archived_entries, 2)
+            self.assertEqual(dec_res.kept_entries, 1)
+            self.assertLessEqual(dec_res.kept_chars, 120)
+            dec_text = cfg.decisions_file.read_text(encoding="utf-8")
+            self.assertIn("## 2026-12-01 Third", dec_text)
+            self.assertNotIn("## 2026-10-01 First", dec_text)
+            self.assertNotIn("## 2026-11-01 Second", dec_text)
+
+            mem_res = next(r for r in live.mind_results if r.file == "mind/memory.md")
+            self.assertFalse(mem_res.changed)
+            self.assertEqual(mem_res.max_chars, 0)
+            self.assertEqual(cfg.memory_file.read_text(encoding="utf-8"), big_mem)
+
+            # Second run is 100% idempotent even though state.md still has 1 entry > state_max_chars!
+            again = compact_vault(cfg, dry_run=False)
+            state_again = next(r for r in again.mind_results if r.file == "mind/state.md")
+            self.assertFalse(state_again.changed)
+            self.assertEqual(state_again.archived_entries, 0)
+            self.assertEqual(state_again.kept_entries, 1)
+            self.assertEqual(state_again.kept_chars, state_again.current_chars)
+
+            # Format report preserves legacy substrings and includes char metrics.
+            formatted = format_compact_report(live)
+            self.assertIn("total=3, archived=2, already_archived=0, kept=1", formatted)
+            self.assertIn(f"chars={state_res.current_chars}->{state_res.kept_chars}", formatted)
+
+    def test_handoff_char_cap_promotes_decisions_json_and_respects_privacy_and_tighter_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            _write(
+                vault / CONFIG_FILENAME,
+                "\n".join(
+                    [
+                        "[compact]",
+                        "handoff_max_entries = 10",
+                        "handoff_max_chars = 240",
+                        "state_max_entries = 2",
+                        "state_max_chars = 10000",
+                    ]
+                )
+                + "\n",
+            )
+            handoff_content = "\n".join(
+                [
+                    "# Session Handoff",
+                    "",
+                    "## 2026-12-08 09:00 · claude · sess1111",
+                    "- **Decision (Compact):** Enforce per-file character caps safely.",
+                    "- Summary details: " + ("x" * 100),
+                    "",
+                    "## 2026-12-08 10:00 · codex · sess2222",
+                    "- **Decision (Compact):** Enforce per-file character caps safely.",
+                    "- **Decision:** Never drop the newest active entry.",
+                    "- Summary details: " + ("y" * 100),
+                    "",
+                    "## 2026-12-08 11:00 · plain · sess3333",
+                    "- Current active handoff note.",
+                    "",
+                ]
+            )
+            _write(vault / "mind" / "handoff.md", handoff_content)
+            # Combined limits: state_max_entries=2 is tighter than state_max_chars=10000 -> entry cap wins.
+            _write(vault / "mind" / "state.md", "# State\n\n- S1\n- S2\n- S3\n")
+            # Private memory file exceeding caps must stay untouched (fail-closed).
+            priv_mem = "---\nvisibility: private\n---\n# Private Memory\n\n- P1\n- P2\n- P3\n"
+            _write(vault / "mind" / "memory.md", priv_mem)
+
+            # CLI --dry-run --json reports exact counts & promoted decisions with zero writes.
+            out_dry = io.StringIO()
+            with redirect_stdout(out_dry):
+                rc_dry = cli_main(["compact", "--vault", str(vault), "--strict", "--dry-run", "--json"])
+            self.assertEqual(rc_dry, 0)
+            dry_json = json.loads(out_dry.getvalue())
+            self.assertEqual(dry_json["total_promoted_decisions"], 2)
+            handoff_dry = next(r for r in dry_json["mind_results"] if r["file"] == "mind/handoff.md")
+            self.assertEqual(handoff_dry["archived_entries"], 2)
+            self.assertEqual(handoff_dry["kept_entries"], 1)
+            self.assertEqual(handoff_dry["promoted_decisions"], 2)
+            self.assertLessEqual(handoff_dry["kept_chars"], 240)
+            self.assertFalse((vault / "mind" / "decisions.md").exists())
+            self.assertEqual((vault / "mind" / "handoff.md").read_text(encoding="utf-8"), handoff_content)
+
+            # Live --json run archives oldest 2 handoff cards, promotes 2 deduplicated decisions,
+            # applies tighter entry cap on state.md, and skips private memory.md.
+            out_live = io.StringIO()
+            with redirect_stdout(out_live):
+                rc_live = cli_main(["compact", "--vault", str(vault), "--strict", "--json"])
+            self.assertEqual(rc_live, 0)
+            live_json = json.loads(out_live.getvalue())
+            self.assertEqual(live_json["total_promoted_decisions"], 2)
+            self.assertEqual(
+                [r["file"] for r in live_json["mind_results"]],
+                ["mind/handoff.md", "mind/state.md", "mind/decisions.md"],
+            )
+            dec_live = next(r for r in live_json["mind_results"] if r["file"] == "mind/decisions.md")
+            self.assertFalse(dec_live["changed"])
+            self.assertEqual(dec_live["archived_entries"], 0)
+            state_live = next(r for r in live_json["mind_results"] if r["file"] == "mind/state.md")
+            self.assertEqual(state_live["archived_entries"], 1)
+            self.assertEqual(state_live["kept_entries"], 2)
+
+            decisions_text = (vault / "mind" / "decisions.md").read_text(encoding="utf-8")
+            self.assertEqual(decisions_text.count("Enforce per-file character caps safely."), 1)
+            self.assertIn("Never drop the newest active entry.", decisions_text)
+            self.assertEqual((vault / "mind" / "memory.md").read_text(encoding="utf-8"), priv_mem)
+
+            # Idempotent repeat run produces 0 archived entries and 0 promoted decisions.
+            cfg = load_config(vault, require_file=True)
+            repeat = compact_vault(cfg, dry_run=False)
+            self.assertEqual(repeat.total_archived_entries, 0)
+            self.assertEqual(repeat.total_promoted_decisions, 0)
+
+    def test_utf8_bom_handoff_without_preamble_compacts_and_promotes_decisions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            _write(
+                vault / CONFIG_FILENAME,
+                "[compact]\nhandoff_max_entries = 5\nhandoff_max_chars = 120\n",
+            )
+            cfg = load_config(vault, require_file=True)
+            handoff_raw = (
+                "## 2026-12-01 09:00 · claude · sess1111\n"
+                "- **Decision:** Keep BOM safe.\n"
+                "- Extra context payload to push total characters above cap.\n\n"
+                "## 2026-12-02 10:00 · codex · sess2222\n"
+                "- Latest active card.\n"
+            )
+            cfg.handoff_file.parent.mkdir(parents=True, exist_ok=True)
+            cfg.handoff_file.write_bytes(b"\xef\xbb\xbf" + handoff_raw.encode("utf-8"))
+
+            rep = compact_vault(cfg, dry_run=False)
+            res = next(r for r in rep.mind_results if r.file == "mind/handoff.md")
+            self.assertTrue(res.changed)
+            self.assertEqual(res.total_entries, 2)
+            self.assertEqual(res.archived_entries, 1)
+            self.assertEqual(res.kept_entries, 1)
+            self.assertEqual(res.promoted_decisions, 1)
+            self.assertIn("Keep BOM safe.", cfg.decisions_file.read_text(encoding="utf-8"))
+            self.assertIn("sess2222", cfg.handoff_file.read_text(encoding="utf-8"))
+            self.assertNotIn("sess1111", cfg.handoff_file.read_text(encoding="utf-8"))
+
+            again = compact_vault(cfg, dry_run=False)
+            self.assertEqual(again.total_archived_entries, 0)
+            self.assertEqual(again.total_promoted_decisions, 0)
 
 
 if __name__ == "__main__":

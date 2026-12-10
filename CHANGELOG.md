@@ -2,6 +2,24 @@
 
 All notable changes to Metis are documented in this file.
 
+## [0.6.7] - 2026-12-10
+
+### Added
+- **Per-file character caps for `metis compact` & `metis doctor` budget warnings (`metis/config.py`, `metis/compact.py`, `metis/doctor.py`):**
+  - Added `[compact]` per-file character cap settings (`handoff_max_chars = 3200`, `state_max_chars = 3200`, `memory_max_chars = 4000`, `decisions_max_chars = 8000`; `0` disables a cap) aligned with `[retrieval].max_tokens` and `[session_start]` weights, while preserving full backward compatibility with legacy `config.toml` files.
+  - Preserved lossless, atomic compaction invariants: archives oldest complete blocks only, never splits mid-block, always keeps at least 1 newest entry active, and preserves `PrivacyGuard`, `**Decision:**` promotion, `--dry-run`, and `--json`.
+  - Extended `metis doctor` (strictly read-only) with `memory_hygiene.budget_warnings` and advisory warnings + `metis compact` recommendations whenever an active `mind/` file exceeds `max_entries`, `max_chars`, or its `SessionStart` token budget share.
+
+### Fixed
+- **Dynamic `AGENTS.md` / `CLAUDE.md` wiki index rendering (`metis/templates/vault_agents.md`, `metis/onboarding.py`):**
+  - Rendered `[paths]` and `[wiki_files].index` dynamically in `vault_agents.md` via `$wiki_index_clause`, cleanly dropping the wiki index/catalog reference when `[wiki_files].index = ""` while keeping default-config output and direct tone unchanged.
+- **Non-Markdown ref formatting in daily checkpoint summaries (`metis/checkpoints.py`):**
+  - Formatted only `.md` note references (and extensionless stems resolving to `.md` notes) as `[[wikilink]]` in `stream/YYYY-MM-DD.md`; non-Markdown refs (e.g. `config.toml`, `.png`, `.py`, `Makefile`) now render as inline code (`` `config.toml` ``) so Obsidian never shows unresolved links.
+
+### Removed
+- **Unused `plain` hook adapter (`metis/adapters/plain.py`, `metis/adapters/__init__.py`, `metis/hooks.py`, `docs/REFERENCE.md`):**
+  - Removed the unused `plain` adapter so only the 4 active clients (`antigravity`, `claude`, `codex`, `hermes`) remain registered; `get_adapter()` now raises `ValueError` for unknown adapters.
+
 ## [0.6.6] - 2026-12-10
 
 ### Fixed

@@ -420,6 +420,11 @@ def _classify_ref(
 
     if target.exists() or target.is_symlink():
         if target.is_dir():
+            md_target = root / f"{rel_str}.md"
+            if md_target.exists() or md_target.is_symlink():
+                if md_target.is_dir() or guard.is_private_file(md_target):
+                    return None, True if (not md_target.is_dir()) else False
+                return rel_str, False
             return None, False
         if resolved.suffix.lower() == ".md":
             if guard.is_private_file(target):
@@ -534,26 +539,28 @@ def read_summary_file(config: VaultConfig, file_path: str | Path) -> str:
 
 
 def _format_ref_for_daily_markdown(root: Path, ref: str) -> str:
-    """Render an existing public ref as an Obsidian `[[wikilink]]`, or inline code if absent/unsafe."""
+    """Render an existing public `.md` ref as an Obsidian `[[wikilink]]`, or inline code otherwise."""
     clean = ref.strip().replace("\\", "/").strip("/")
     if not clean:
         return ""
+    safe_code = clean.replace("`", "")
     if _WIKILINK_UNSAFE_RE.search(clean):
-        safe_code = clean.replace("`", "")
         return f"`{safe_code}`"
 
     target = root / clean
     if target.is_file():
-        if clean.lower().endswith(".md"):
+        basename = clean.rsplit("/", 1)[-1]
+        if basename.lower().endswith(".md") and len(basename) > 3:
             return f"[[{clean[:-3]}]]"
-        return f"[[{clean}]]"
+        # Non-Markdown files (config.toml, .py, .png, Makefile, etc.) render as inline code
+        # so Obsidian never displays unresolved wikilinks.
+        return f"`{safe_code}`"
 
     md_target = root / f"{clean}.md"
     if md_target.is_file():
         return f"[[{clean}]]"
 
-    # Nonexistent ref: use inline code so `metis lint` / `metis doctor --strict` stay green.
-    safe_code = clean.replace("`", "")
+    # Nonexistent ref or directory: use inline code so `metis lint` / `metis doctor --strict` stay green.
     return f"`{safe_code}`"
 
 
@@ -673,11 +680,13 @@ def _append_daily_checkpoint_markdown(
     entry_lines = [heading, "", safe_summary]
     meta_lines: list[str] = []
     if safe_refs:
-        formatted_refs = [
-            rendered
-            for ref in safe_refs
-            if (rendered := _format_ref_for_daily_markdown(root, ref))
-        ]
+        formatted_refs = list(
+            dict.fromkeys(
+                rendered
+                for ref in safe_refs
+                if (rendered := _format_ref_for_daily_markdown(root, ref))
+            )
+        )
         if formatted_refs:
             meta_lines.append(f"- Sources: {', '.join(formatted_refs)}")
     if safe_links:

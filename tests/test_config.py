@@ -12,10 +12,15 @@ from unittest import mock
 from metis.config import (
     CONFIG_FILENAME,
     DEFAULT_COMPACT_ARCHIVE_SUBDIR,
+    DEFAULT_DECISIONS_MAX_CHARS,
     DEFAULT_DECISIONS_MAX_ENTRIES,
+    DEFAULT_HANDOFF_MAX_CHARS,
+    DEFAULT_HANDOFF_MAX_ENTRIES,
     DEFAULT_MAX_TOKENS,
+    DEFAULT_MEMORY_MAX_CHARS,
     DEFAULT_MEMORY_MAX_ENTRIES,
     DEFAULT_PRE_INVOCATION_MAX_TOKENS,
+    DEFAULT_STATE_MAX_CHARS,
     DEFAULT_STATE_MAX_ENTRIES,
     DEFAULT_STREAM_KEEP_DAYS,
     STATE_DIR_ENV_VAR,
@@ -54,11 +59,16 @@ class TestConfig(unittest.TestCase):
                 DEFAULT_PRE_INVOCATION_MAX_TOKENS,
             )
             self.assertEqual(cfg.compact.state_max_entries, DEFAULT_STATE_MAX_ENTRIES)
+            self.assertEqual(cfg.compact.handoff_max_entries, DEFAULT_HANDOFF_MAX_ENTRIES)
             self.assertEqual(cfg.compact.memory_max_entries, DEFAULT_MEMORY_MAX_ENTRIES)
             self.assertEqual(
                 cfg.compact.decisions_max_entries,
                 DEFAULT_DECISIONS_MAX_ENTRIES,
             )
+            self.assertEqual(cfg.compact.state_max_chars, DEFAULT_STATE_MAX_CHARS)
+            self.assertEqual(cfg.compact.handoff_max_chars, DEFAULT_HANDOFF_MAX_CHARS)
+            self.assertEqual(cfg.compact.memory_max_chars, DEFAULT_MEMORY_MAX_CHARS)
+            self.assertEqual(cfg.compact.decisions_max_chars, DEFAULT_DECISIONS_MAX_CHARS)
             self.assertEqual(cfg.compact.stream_keep_days, DEFAULT_STREAM_KEEP_DAYS)
             self.assertEqual(
                 cfg.compact.archive_subdir,
@@ -222,11 +232,17 @@ class TestConfig(unittest.TestCase):
             DEFAULT_PRE_INVOCATION_MAX_TOKENS,
         )
         self.assertEqual(parsed["compact"]["state_max_entries"], DEFAULT_STATE_MAX_ENTRIES)
+        self.assertEqual(parsed["compact"]["handoff_max_entries"], DEFAULT_HANDOFF_MAX_ENTRIES)
         self.assertEqual(parsed["compact"]["memory_max_entries"], DEFAULT_MEMORY_MAX_ENTRIES)
         self.assertEqual(
             parsed["compact"]["decisions_max_entries"],
             DEFAULT_DECISIONS_MAX_ENTRIES,
         )
+        self.assertEqual(parsed["compact"]["state_max_chars"], DEFAULT_STATE_MAX_CHARS)
+        self.assertEqual(parsed["compact"]["handoff_max_chars"], DEFAULT_HANDOFF_MAX_CHARS)
+        self.assertEqual(parsed["compact"]["memory_max_chars"], DEFAULT_MEMORY_MAX_CHARS)
+        self.assertEqual(parsed["compact"]["decisions_max_chars"], DEFAULT_DECISIONS_MAX_CHARS)
+        self.assertIn("0 = disabled", rendered)
         self.assertEqual(parsed["compact"]["stream_keep_days"], DEFAULT_STREAM_KEEP_DAYS)
         self.assertEqual(
             parsed["compact"]["archive_subdir"],
@@ -401,6 +417,94 @@ class TestConfig(unittest.TestCase):
                 (vault / CONFIG_FILENAME).write_text(bad_toml, encoding="utf-8")
                 with self.assertRaises(ConfigError, msg=f"Should reject: {bad_toml}"):
                     load_config(vault, require_file=True)
+
+    def test_compact_char_caps_zero_legacy_validation_and_to_dict(self) -> None:
+        import io
+        import json
+        from contextlib import redirect_stdout
+        from metis.__main__ import main as cli_main
+
+        self.assertEqual(DEFAULT_HANDOFF_MAX_CHARS, 3200)
+        self.assertEqual(DEFAULT_STATE_MAX_CHARS, 3200)
+        self.assertEqual(DEFAULT_MEMORY_MAX_CHARS, 4000)
+        self.assertEqual(DEFAULT_DECISIONS_MAX_CHARS, 8000)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            vault.mkdir()
+
+            # 1) Legacy config.toml with [compact] omitting *_max_chars falls back to defaults.
+            (vault / CONFIG_FILENAME).write_text(
+                "[compact]\nstate_max_entries = 15\n",
+                encoding="utf-8",
+            )
+            cfg_legacy = load_config(vault, require_file=True)
+            self.assertEqual(cfg_legacy.compact.state_max_entries, 15)
+            self.assertEqual(cfg_legacy.compact.state_max_chars, DEFAULT_STATE_MAX_CHARS)
+            self.assertEqual(cfg_legacy.compact.handoff_max_chars, DEFAULT_HANDOFF_MAX_CHARS)
+            self.assertEqual(cfg_legacy.compact.memory_max_chars, DEFAULT_MEMORY_MAX_CHARS)
+            self.assertEqual(cfg_legacy.compact.decisions_max_chars, DEFAULT_DECISIONS_MAX_CHARS)
+
+            # 2) Positive overrides and 0 (disabled) are both accepted.
+            (vault / CONFIG_FILENAME).write_text(
+                "\n".join(
+                    [
+                        "[compact]",
+                        "state_max_chars = 0",
+                        "handoff_max_chars = 1600",
+                        "memory_max_chars = 0",
+                        "decisions_max_chars = 12000",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            cfg_custom = load_config(vault, require_file=True)
+            self.assertEqual(cfg_custom.compact.state_max_chars, 0)
+            self.assertEqual(cfg_custom.compact.handoff_max_chars, 1600)
+            self.assertEqual(cfg_custom.compact.memory_max_chars, 0)
+            self.assertEqual(cfg_custom.compact.decisions_max_chars, 12000)
+
+            # 3) VaultConfig.to_dict() serializes all compact fields cleanly as JSON.
+            serialized = json.loads(json.dumps(cfg_custom.to_dict()))
+            self.assertEqual(
+                serialized["compact"],
+                {
+                    "state_max_entries": DEFAULT_STATE_MAX_ENTRIES,
+                    "handoff_max_entries": DEFAULT_HANDOFF_MAX_ENTRIES,
+                    "memory_max_entries": DEFAULT_MEMORY_MAX_ENTRIES,
+                    "decisions_max_entries": DEFAULT_DECISIONS_MAX_ENTRIES,
+                    "state_max_chars": 0,
+                    "handoff_max_chars": 1600,
+                    "memory_max_chars": 0,
+                    "decisions_max_chars": 12000,
+                    "stream_keep_days": DEFAULT_STREAM_KEEP_DAYS,
+                    "archive_subdir": DEFAULT_COMPACT_ARCHIVE_SUBDIR,
+                },
+            )
+
+            # 4) `metis config` CLI command still outputs valid JSON with exit code 0.
+            out_cfg = io.StringIO()
+            with redirect_stdout(out_cfg):
+                rc = cli_main(["config", "--vault", str(vault), "--strict"])
+            self.assertEqual(rc, 0)
+            cli_payload = json.loads(out_cfg.getvalue())
+            self.assertEqual(cli_payload["vault_root"], str(vault.resolve()))
+
+            # 5) Negative, boolean, float, and string values are rejected with ConfigError.
+            for key in (
+                "state_max_chars",
+                "handoff_max_chars",
+                "memory_max_chars",
+                "decisions_max_chars",
+            ):
+                for bad_val in ("-1", "-500", "true", "false", "12.5", '"3200"'):
+                    (vault / CONFIG_FILENAME).write_text(
+                        f"[compact]\n{key} = {bad_val}\n",
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(ConfigError, msg=f"Should reject {key}={bad_val}"):
+                        load_config(vault, require_file=True)
 
 
 if __name__ == "__main__":

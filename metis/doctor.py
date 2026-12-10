@@ -42,9 +42,10 @@ from metis.adapters.hermes import (
 )
 from metis.compact import compact_vault
 from metis.config import ConfigError, VaultConfig
-from metis.hooks import _probe_python_imports_metis
+from metis.hooks import _probe_python_imports_metis, _read_mind_body
 from metis.lint import LintReport, run_lint
 from metis.privacy import PrivacyGuard
+from metis.search import estimate_tokens
 from metis.tasks import TaskAuditSummary, audit_tasks_readonly
 
 _METIS_MODULE_RE = re.compile(r"\s+-m\s+metis(?:\s|$)")
@@ -164,6 +165,7 @@ class MemoryHygieneAudit:
     mind_overflows: tuple[dict[str, Any], ...] = ()
     old_stream_count: int = 0
     old_stream_files: tuple[str, ...] = ()
+    budget_warnings: tuple[dict[str, Any], ...] = ()
     recommendation: str = ""
     issues: tuple[str, ...] = ()
 
@@ -178,6 +180,7 @@ class MemoryHygieneAudit:
             "mind_overflows": [dict(item) for item in self.mind_overflows],
             "old_stream_count": self.old_stream_count,
             "old_stream_files": list(self.old_stream_files),
+            "budget_warnings": [dict(item) for item in self.budget_warnings],
             "recommendation": self.recommendation,
             "issues": list(self.issues),
         }
@@ -1390,20 +1393,117 @@ def _audit_memory_hygiene(
         for item in compact_report.mind_results
         if item.changed
     )
+
+    budget_warnings_list: list[dict[str, Any]] = []
+    budget_warned_files: set[str] = set()
+
+    for item in compact_report.mind_results:
+        if item.max_chars > 0 and item.current_chars > item.max_chars:
+            budget_warnings_list.append(
+                {
+                    "file": item.file,
+                    "reason": "max_chars",
+                    "current_chars": item.current_chars,
+                    "max_chars": item.max_chars,
+                    "total_entries": item.total_entries,
+                    "compactable": item.changed,
+                }
+            )
+            budget_warned_files.add(item.file)
+            if item.changed:
+                warnings.append(
+                    f"Active mind file {item.file} exceeds max_chars "
+                    f"({item.current_chars}/{item.max_chars} chars); "
+                    "run 'metis compact' to archive older entries."
+                )
+            else:
+                if item.total_entries == 0:
+                    warnings.append(
+                        f"Active mind file {item.file} exceeds max_chars "
+                        f"({item.current_chars}/{item.max_chars} chars, "
+                        "0 parseable entries); trim manually or split into structured entries "
+                        "(cannot archive without H2/bullet entries via 'metis compact')."
+                    )
+                else:
+                    warnings.append(
+                        f"Active mind file {item.file} exceeds max_chars "
+                        f"({item.current_chars}/{item.max_chars} chars, "
+                        f"{item.total_entries} entry); trim or split entries "
+                        "(cannot reduce below 1 entry via 'metis compact')."
+                    )
+
+    guard = PrivacyGuard(config)
+    root = config.vault_root.resolve()
+    ss = config.session_start
+    specs = (
+        (config.rules_file, ss.rules_weight, False),
+        (config.handoff_file, ss.handoff_weight, True),
+        (config.state_file, ss.state_weight, True),
+        (config.memory_file, ss.memory_weight, True),
+        (config.profile_file, ss.profile_weight, False),
+    )
+    total_weight = sum(w for _, w, _ in specs if w > 0)
+    if total_weight > 0:
+        for file_path, weight, is_compactable in specs:
+            if weight <= 0:
+                continue
+            if guard.is_private_path(file_path) or guard.is_hidden_path(file_path):
+                continue
+            body = _read_mind_body(guard, file_path)
+            if not body:
+                continue
+            budget_tokens = max(1, int(config.retrieval.max_tokens * (weight / total_weight)))
+            est_tokens = estimate_tokens(body)
+            if est_tokens > budget_tokens:
+                rel_file = rel_posix(file_path, root)
+                budget_warnings_list.append(
+                    {
+                        "file": rel_file,
+                        "reason": "session_start_budget",
+                        "estimated_tokens": est_tokens,
+                        "budget_tokens": budget_tokens,
+                        "current_chars": len(body),
+                        "compactable": is_compactable,
+                    }
+                )
+                budget_warned_files.add(rel_file)
+                if is_compactable:
+                    warnings.append(
+                        f"Active mind file {rel_file} (~{est_tokens}/{budget_tokens} tokens) "
+                        "exceeds its SessionStart budget share; run 'metis compact' or trim it."
+                    )
+                else:
+                    warnings.append(
+                        f"Active mind file {rel_file} (~{est_tokens}/{budget_tokens} tokens) "
+                        "exceeds its SessionStart budget share; trim or split it "
+                        "(not managed by 'metis compact')."
+                    )
+
+    budget_warnings = tuple(budget_warnings_list)
     old_stream_count = compact_report.total_moved_streams
-    needs_compact = (
+    has_compactable_overflow = (
         compact_report.total_archived_entries > 0
         or old_stream_count > 0
         or bool(mind_overflows)
     )
-    recommendation = (
-        "Run 'metis compact' to archive overflowing entries and old stream logs."
-        if needs_compact
-        else ""
-    )
+    needs_compact = has_compactable_overflow or bool(budget_warnings)
+    if has_compactable_overflow:
+        recommendation = "Run 'metis compact' to archive overflowing entries and old stream logs."
+    elif budget_warnings:
+        recommendation = (
+            "Run 'metis compact' or trim oversized active mind/ files "
+            "to fit within caps and SessionStart budget."
+        )
+    else:
+        recommendation = ""
 
     if needs_compact:
-        warnings.append(recommendation)
+        if not budget_warnings:
+            warnings.append(recommendation)
+        elif old_stream_count > 0 or any(
+            overflow["file"] not in budget_warned_files for overflow in mind_overflows
+        ):
+            warnings.append(recommendation)
 
     return (
         MemoryHygieneAudit(
@@ -1412,6 +1512,7 @@ def _audit_memory_hygiene(
             mind_overflows=mind_overflows,
             old_stream_count=old_stream_count,
             old_stream_files=compact_report.moved_files,
+            budget_warnings=budget_warnings,
             recommendation=recommendation,
         ),
         warnings,
@@ -1586,6 +1687,23 @@ def format_doctor_report(report: DoctorReport) -> str:
             f"     * {overflow['file']}: {overflow['total_entries']} entries "
             f"({overflow['overflow_entries']} overflowing)"
         )
+    if mh.budget_warnings:
+        lines.append(f"   - budget_warnings: {len(mh.budget_warnings)}")
+        for bw in mh.budget_warnings:
+            reason = bw.get("reason")
+            if reason == "max_chars":
+                action = "compactable" if bw.get("compactable") else "single/unsplit (trim)"
+                lines.append(
+                    f"     * {bw['file']}: {bw['current_chars']}/{bw['max_chars']} chars ({action})"
+                )
+            elif reason == "session_start_budget":
+                action = "compactable" if bw.get("compactable") else "trim"
+                lines.append(
+                    f"     * {bw['file']}: ~{bw['estimated_tokens']}/{bw['budget_tokens']} tokens "
+                    f"vs SessionStart budget ({action})"
+                )
+            else:
+                lines.append(f"     * {bw.get('file', '')}: {reason or 'budget'}")
 
     # 5. Lint & Proposals
     lr = report.lint

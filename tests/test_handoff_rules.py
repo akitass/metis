@@ -184,7 +184,7 @@ class TestHandoffAndRulesV04(unittest.TestCase):
                 (vault / "02-projects" / "metis").mkdir(parents=True)
                 ss_out = handle_session_start(
                     {"cwd": str(vault / "02-projects" / "metis")},
-                    adapter="plain",
+                    adapter="hermes",
                 )
                 self.assertIn("Metis rule: stdlib only.", ss_out["context"])
                 self.assertNotIn("Other project rule", ss_out["context"])

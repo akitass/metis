@@ -16,7 +16,9 @@ from metis.compact import compact_vault
 from metis.config import (
     DEFAULT_PRE_INVOCATION_MAX_TOKENS,
     STATE_DIR_ENV_VAR,
+    VaultConfig,
     VaultPaths,
+    WikiFiles,
     load_config,
 )
 from metis.doctor import run_doctor
@@ -29,6 +31,7 @@ from metis.onboarding import (
     OnboardingAnswers,
     collect_interactive_answers,
     initialize_vault,
+    render_vault_agents_markdown,
 )
 from metis.search import retrieve
 from metis.writer import create_note
@@ -604,6 +607,163 @@ class TestOnboarding(unittest.TestCase):
             self.assertIn("current main focus", lower)
             self.assertIn("working/communication style", lower)
             self.assertIn("never re-interview once filled", lower)
+            self.assertIn(
+                "and update `wiki/` (`[[wikilinks]]` and `wiki/index.md`) only for lasting knowledge.",
+                agents_text,
+            )
+
+    def test_vault_agents_template_dynamic_paths_and_wiki_index(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1) Default config backwards compatibility
+            default_cfg = VaultConfig(
+                vault_root=root / "default",
+                config_path=root / "default" / "config.toml",
+            )
+            default_rendered = render_vault_agents_markdown(default_cfg)
+            self.assertEqual(len(default_rendered.splitlines()), 37)
+            self.assertIn(
+                "and update `wiki/` (`[[wikilinks]]` and `wiki/index.md`) only for lasting knowledge.",
+                default_rendered,
+            )
+            self.assertNotRegex(default_rendered, r"\$[A-Za-z_][A-Za-z0-9_]*|\$\{[^}]+\}")
+
+            # 2) Custom [paths] + custom [wiki_files].index = "catalog.md"
+            custom_cfg = VaultConfig(
+                vault_root=root / "custom",
+                config_path=root / "custom" / "config.toml",
+                paths=VaultPaths(
+                    mind="00-mind",
+                    stream="05-journal",
+                    wiki="03-knowledge",
+                    tasks="04-tasks",
+                    inbox="00-inbox",
+                    projects="01-projects",
+                    areas="02-areas",
+                    archive="99-archive",
+                    private="90-private",
+                ),
+                wiki_files=WikiFiles(index="catalog.md"),
+            )
+            custom_rendered = render_vault_agents_markdown(custom_cfg)
+            self.assertEqual(len(custom_rendered.splitlines()), 37)
+            self.assertIn(
+                "and update `03-knowledge/` (`[[wikilinks]]` and `03-knowledge/catalog.md`) only for lasting knowledge.",
+                custom_rendered,
+            )
+            self.assertNotIn("`wiki/", custom_rendered)
+            self.assertNotIn("wiki/index.md", custom_rendered)
+            self.assertNotRegex(custom_rendered, r"\$[A-Za-z_][A-Za-z0-9_]*|\$\{[^}]+\}")
+
+            # 3) Empty or whitespace-only [wiki_files].index drops catalog/index clause cleanly
+            for raw_index in ("", "   "):
+                for wiki_dir in ("wiki", "03-knowledge"):
+                    no_idx_cfg = VaultConfig(
+                        vault_root=root / f"no-idx-{wiki_dir}",
+                        config_path=root / f"no-idx-{wiki_dir}" / "config.toml",
+                        paths=VaultPaths(wiki=wiki_dir),
+                        wiki_files=WikiFiles(index=raw_index),
+                    )
+                    no_idx_rendered = render_vault_agents_markdown(no_idx_cfg)
+                    self.assertEqual(len(no_idx_rendered.splitlines()), 37)
+                    self.assertIn(
+                        f"and update `{wiki_dir}/` (`[[wikilinks]]`) only for lasting knowledge.",
+                        no_idx_rendered,
+                    )
+                    self.assertNotIn("index.md", no_idx_rendered)
+                    self.assertNotIn(f"and `{wiki_dir}/`", no_idx_rendered)
+                    self.assertNotIn(" and )", no_idx_rendered)
+                    self.assertNotRegex(no_idx_rendered, r"\$[A-Za-z_][A-Za-z0-9_]*|\$\{[^}]+\}")
+
+            # 4) Custom template using legacy $wiki_index_file remains backwards compatible
+            legacy_tpl = root / "legacy_vault_agents.md"
+            legacy_tpl.write_text("Index: $wiki_index_file\n", encoding="utf-8")
+            self.assertEqual(
+                render_vault_agents_markdown(custom_cfg, template_path=legacy_tpl),
+                "Index: 03-knowledge/catalog.md\n",
+            )
+            self.assertEqual(
+                render_vault_agents_markdown(
+                    VaultConfig(
+                        vault_root=root,
+                        config_path=root / "config.toml",
+                        wiki_files=WikiFiles(index=""),
+                    ),
+                    template_path=legacy_tpl,
+                ),
+                "Index: \n",
+            )
+
+    def test_adopt_existing_config_updates_agents_dynamically_and_keeps_claude_pointer(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "adopted-vault"
+            vault.mkdir(parents=True)
+            (vault / "config.toml").write_text(
+                '[vault]\nname = "AdoptedKB"\n'
+                '[paths]\nwiki = "kb"\n'
+                '[wiki_files]\nindex = ""\n',
+                encoding="utf-8",
+            )
+            (vault / "AGENTS.md").write_text("# Custom User Header\nKeep this.\n", encoding="utf-8")
+            (vault / "CLAUDE.md").write_text("@AGENTS.md\n", encoding="utf-8")
+
+            dry_res = initialize_vault(
+                vault,
+                OnboardingAnswers(vault_name="AdoptedKB", adapters=(), adopt=True),
+                dry_run=True,
+            )
+            self.assertIn("AGENTS.md", dry_res.updated_files)
+            self.assertIn("CLAUDE.md", dry_res.skipped_files)
+
+            res = initialize_vault(
+                vault,
+                OnboardingAnswers(vault_name="AdoptedKB", adapters=(), adopt=True),
+            )
+            self.assertIn("AGENTS.md", res.updated_files)
+            self.assertIn("CLAUDE.md", res.skipped_files)
+
+            agents_text = (vault / "AGENTS.md").read_text(encoding="utf-8")
+            self.assertIn("# Custom User Header", agents_text)
+            self.assertIn(
+                "and update `kb/` (`[[wikilinks]]`) only for lasting knowledge.",
+                agents_text,
+            )
+            self.assertNotIn("wiki/index.md", agents_text)
+            self.assertNotIn("`wiki/", agents_text)
+            self.assertNotIn("index.md", agents_text)
+            self.assertNotRegex(agents_text, r"\$[A-Za-z_][A-Za-z0-9_]*|\$\{[^}]+\}")
+            self.assertEqual((vault / "CLAUDE.md").read_text(encoding="utf-8"), "@AGENTS.md\n")
+
+    def test_vault_agents_template_normalizes_slashes_and_slash_only_index(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "slash-vault"
+            vault.mkdir(parents=True)
+            cfg = VaultConfig(
+                vault_root=vault,
+                config_path=vault / "config.toml",
+                vault_name="SlashVault",
+                paths=VaultPaths(wiki="./kb/"),
+                wiki_files=WikiFiles(index="/sub\\catalog.md/"),
+            )
+            rendered = render_vault_agents_markdown(cfg)
+            self.assertIn(
+                "and update `kb/` (`[[wikilinks]]` and `kb/sub/catalog.md`) only for lasting knowledge.",
+                rendered,
+            )
+            self.assertNotIn("kb//", rendered)
+
+            cfg_slash_only = VaultConfig(
+                vault_root=vault,
+                config_path=vault / "config.toml",
+                vault_name="SlashVault",
+                paths=VaultPaths(wiki="kb/"),
+                wiki_files=WikiFiles(index=" / "),
+            )
+            rendered_slash_only = render_vault_agents_markdown(cfg_slash_only)
+            self.assertIn(
+                "and update `kb/` (`[[wikilinks]]`) only for lasting knowledge.",
+                rendered_slash_only,
+            )
 
 
 if __name__ == "__main__":
