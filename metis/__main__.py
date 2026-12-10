@@ -120,6 +120,7 @@ def _cmd_config(args: argparse.Namespace) -> int:
         },
         "protected_files": list(cfg.protected_files),
         "compact": cfg.compact.to_dict(),
+        "compact_archive_dir": str(cfg.compact_archive_dir),
         "verify": {"stale_days": cfg.verify.stale_days},
         "hooks": {
             "stream_trace": cfg.hooks.stream_trace,

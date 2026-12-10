@@ -11,6 +11,7 @@ from unittest import mock
 
 from metis.config import (
     CONFIG_FILENAME,
+    DEFAULT_COMPACT_ARCHIVE_DIR,
     DEFAULT_COMPACT_ARCHIVE_SUBDIR,
     DEFAULT_DECISIONS_MAX_CHARS,
     DEFAULT_DECISIONS_MAX_ENTRIES,
@@ -71,12 +72,13 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(cfg.compact.decisions_max_chars, DEFAULT_DECISIONS_MAX_CHARS)
             self.assertEqual(cfg.compact.stream_keep_days, DEFAULT_STREAM_KEEP_DAYS)
             self.assertEqual(
-                cfg.compact.archive_subdir,
-                DEFAULT_COMPACT_ARCHIVE_SUBDIR,
+                cfg.compact.archive_dir,
+                DEFAULT_COMPACT_ARCHIVE_DIR,
             )
+            self.assertEqual(cfg.compact.archive_subdir, "")
             self.assertEqual(
                 cfg.compact_archive_dir,
-                (vault / "04-archive" / "compacted").resolve(),
+                (vault / "mind" / "archive").resolve(),
             )
 
     def test_require_file_raises_when_missing(self) -> None:
@@ -215,7 +217,7 @@ class TestConfig(unittest.TestCase):
             vault_name="DemoVault",
             language="tr",
             assistant_name="Atlas",
-            paths=VaultPaths(inbox="00-inbox"),
+            paths=VaultPaths(mind="core", inbox="00-inbox"),
         )
         parsed = tomllib.loads(rendered)
         self.assertEqual(parsed["vault"]["name"], "DemoVault")
@@ -224,7 +226,7 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(parsed["paths"]["inbox"], "00-inbox")
         self.assertEqual(
             parsed["proposals"]["protected_files"],
-            ["mind/profile.md", "mind/decisions.md"],
+            ["core/profile.md", "core/decisions.md"],
         )
         self.assertEqual(parsed["retrieval"]["max_tokens"], DEFAULT_MAX_TOKENS)
         self.assertEqual(
@@ -244,10 +246,17 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(parsed["compact"]["decisions_max_chars"], DEFAULT_DECISIONS_MAX_CHARS)
         self.assertIn("0 = disabled", rendered)
         self.assertEqual(parsed["compact"]["stream_keep_days"], DEFAULT_STREAM_KEEP_DAYS)
-        self.assertEqual(
-            parsed["compact"]["archive_subdir"],
-            DEFAULT_COMPACT_ARCHIVE_SUBDIR,
-        )
+        self.assertEqual(parsed["compact"]["archive_dir"], "core/archive")
+        self.assertNotIn("archive_subdir", parsed["compact"])
+        self.assertEqual(parsed_empty["compact"]["archive_dir"], "mind/archive")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vault_rt = Path(tmp) / "roundtrip"
+            vault_rt.mkdir()
+            (vault_rt / CONFIG_FILENAME).write_text(rendered, encoding="utf-8")
+            cfg_rt = load_config(vault_rt, require_file=True)
+            self.assertEqual(cfg_rt.compact.archive_dir, "core/archive")
+            self.assertEqual(cfg_rt.compact_archive_dir, (vault_rt / "core" / "archive").resolve())
 
     def test_compact_config_overrides_and_validation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -293,14 +302,67 @@ class TestConfig(unittest.TestCase):
                     with self.assertRaises(ConfigError):
                         load_config(vault)
 
-            abs_subdir = (Path(tmp) / "outside").resolve().as_posix()
-            for bad_subdir in ("../escape", "sub/../escape", ".", "/root", abs_subdir, ""):
+            for key in ("archive_dir", "archive_subdir"):
+                abs_subdir = (Path(tmp) / "outside").resolve().as_posix()
+                for bad_subdir in ("../escape", "sub/../escape", ".", "/root", abs_subdir, ""):
+                    (vault / CONFIG_FILENAME).write_text(
+                        f'[compact]\n{key} = "{bad_subdir}"\n',
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(ConfigError):
+                        load_config(vault)
+                for bad_type in ("123", "true"):
+                    (vault / CONFIG_FILENAME).write_text(
+                        f"[compact]\n{key} = {bad_type}\n",
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(ConfigError):
+                        load_config(vault)
+
+    def test_compact_archive_dir_defaults_custom_mind_and_legacy_precedence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            vault.mkdir()
+
+            # 1) Custom paths.mind without explicit archive_dir dynamically resolves <mind>/archive.
+            (vault / CONFIG_FILENAME).write_text('[paths]\nmind = "core"\n', encoding="utf-8")
+            cfg_mind = load_config(vault, require_file=True)
+            self.assertEqual(cfg_mind.compact.archive_dir, "")
+            self.assertEqual(cfg_mind.compact.archive_subdir, "")
+            self.assertEqual(cfg_mind.compact_archive_dir, (vault / "core" / "archive").resolve())
+
+            # 2) Explicit [compact].archive_dir resolves relative to vault root.
+            (vault / CONFIG_FILENAME).write_text(
+                '[compact]\narchive_dir = "custom/history"\n',
+                encoding="utf-8",
+            )
+            cfg_explicit = load_config(vault, require_file=True)
+            self.assertEqual(cfg_explicit.compact.archive_dir, "custom/history")
+            self.assertEqual(cfg_explicit.compact_archive_dir, (vault / "custom" / "history").resolve())
+
+            # 3) Legacy config with archive_subdir (without archive_dir) keeps resolving under paths.archive.
+            for legacy_sub in (DEFAULT_COMPACT_ARCHIVE_SUBDIR, "vault-history"):
                 (vault / CONFIG_FILENAME).write_text(
-                    f'[compact]\narchive_subdir = "{bad_subdir}"\n',
+                    f'[compact]\narchive_subdir = "{legacy_sub}"\n',
                     encoding="utf-8",
                 )
-                with self.assertRaises(ConfigError):
-                    load_config(vault)
+                cfg_legacy = load_config(vault, require_file=True)
+                self.assertEqual(cfg_legacy.compact.archive_dir, "")
+                self.assertEqual(cfg_legacy.compact.archive_subdir, legacy_sub)
+                self.assertEqual(
+                    cfg_legacy.compact_archive_dir,
+                    (vault / "04-archive" / legacy_sub).resolve(),
+                )
+
+            # 4) When both archive_dir and legacy archive_subdir are set, archive_dir wins.
+            (vault / CONFIG_FILENAME).write_text(
+                '[compact]\narchive_dir = "custom/history"\narchive_subdir = "compacted"\n',
+                encoding="utf-8",
+            )
+            cfg_both = load_config(vault, require_file=True)
+            self.assertEqual(cfg_both.compact.archive_dir, "custom/history")
+            self.assertEqual(cfg_both.compact.archive_subdir, "compacted")
+            self.assertEqual(cfg_both.compact_archive_dir, (vault / "custom" / "history").resolve())
 
     def test_protected_files_defaults_custom_overrides_and_validation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -479,7 +541,8 @@ class TestConfig(unittest.TestCase):
                     "memory_max_chars": 0,
                     "decisions_max_chars": 12000,
                     "stream_keep_days": DEFAULT_STREAM_KEEP_DAYS,
-                    "archive_subdir": DEFAULT_COMPACT_ARCHIVE_SUBDIR,
+                    "archive_dir": DEFAULT_COMPACT_ARCHIVE_DIR,
+                    "archive_subdir": "",
                 },
             )
 
@@ -490,6 +553,14 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(rc, 0)
             cli_payload = json.loads(out_cfg.getvalue())
             self.assertEqual(cli_payload["vault_root"], str(vault.resolve()))
+            self.assertEqual(
+                cli_payload["compact_archive_dir"],
+                str((vault / "mind" / "archive").resolve()),
+            )
+            self.assertEqual(
+                serialized["compact_archive_dir"],
+                str((vault / "mind" / "archive").resolve()),
+            )
 
             # 5) Negative, boolean, float, and string values are rejected with ConfigError.
             for key in (
@@ -505,6 +576,21 @@ class TestConfig(unittest.TestCase):
                     )
                     with self.assertRaises(ConfigError, msg=f"Should reject {key}={bad_val}"):
                         load_config(vault, require_file=True)
+
+            # 6) Hardened subdir validation rejects control chars, colons, trailing dots/spaces,
+            #    and render_default_config_toml normalizes trailing slashes on paths.mind.
+            for bad_sub in ('"mind:ads"', '"mind\\u0000x"', '"mind."', '"mind "', '"sub./x"'):
+                (vault / CONFIG_FILENAME).write_text(
+                    f"[compact]\narchive_dir = {bad_sub}\n",
+                    encoding="utf-8",
+                )
+                with self.assertRaises(ConfigError, msg=f"Should reject archive_dir={bad_sub}"):
+                    load_config(vault, require_file=True)
+
+            rendered_slash = render_default_config_toml(paths=VaultPaths(mind="./mind/"))
+            self.assertIn('archive_dir = "mind/archive"', rendered_slash)
+            self.assertIn('protected_files = ["mind/profile.md", "mind/decisions.md"]', rendered_slash)
+            self.assertNotIn("mind//", rendered_slash)
 
 
 if __name__ == "__main__":

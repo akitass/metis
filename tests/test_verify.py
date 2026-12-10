@@ -269,6 +269,60 @@ class TestVerify(unittest.TestCase):
             cp1252_stream.flush()
             self.assertEqual(rc_human, 1)
 
+    def test_verify_ignores_mind_archive_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            now = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+            _write(vault / CONFIG_FILENAME, "[vault]\nname = 'VerifyArchiveIgnore'\n")
+            _write(vault / "wiki" / "index.md", "- [[guide]]\n")
+            _write(vault / "wiki" / "guide.md", "# Guide\nCurrent doc.\n")
+            _write(
+                vault / "mind" / "state.md",
+                "---\nupdated: 2026-12-09\n---\n# Active State\n- Active work on [[guide]].\n",
+            )
+            cfg = load_config(vault, require_file=True)
+            upsert_handoff_card(
+                cfg,
+                session_id="cur00001",
+                label="claude",
+                body="- Fresh card referencing [[guide]]",
+                now=now - timedelta(days=1),
+            )
+            create_task(cfg, task_id="T-OLD", title="Closed historical task", status="done", now=now)
+
+            # Seed old monthly archive files under mind/archive/ with broken links, old dates, and closed task mentions.
+            old_ts = (now - timedelta(days=365)).timestamp()
+            archived_handoff = _write(
+                vault / "mind" / "archive" / "handoff-2025-01.md",
+                "# Archive — mind/handoff.md (2025-01)\n\n"
+                "## 2025-01-01 09:00 · claude · old00001\n"
+                "- Broken [[archived-ghost]]\n"
+                "- Active: continue T-OLD\n",
+            )
+            archived_state = _write(
+                vault / "mind" / "archive" / "state-2025-01.md",
+                "# Archive — mind/state.md (2025-01)\n\n"
+                "- Old [Spec](02-projects/deleted-spec.md)\n"
+                "- Continue T-OLD\n",
+            )
+            archived_memory = _write(
+                vault / "mind" / "archive" / "memory-2025-01.md",
+                "# Archive — mind/memory.md (2025-01)\n\n- Old ref `wiki/removed-fact.md`\n",
+            )
+            archived_decisions = _write(
+                vault / "mind" / "archive" / "decisions-2025-01.md",
+                "# Archive — mind/decisions.md (2025-01)\n\n- Old [[archived-adr]]\n",
+            )
+            for p in (archived_handoff, archived_state, archived_memory, archived_decisions):
+                os.utime(p, (old_ts, old_ts))
+
+            report = run_verify(cfg, now=now)
+            self.assertFalse(report.has_issues)
+            self.assertEqual(report.broken_references, ())
+            self.assertEqual(report.closed_task_drift, ())
+            self.assertEqual(report.stale_records, ())
+            self.assertEqual(report.scanned_files, 3)  # state.md, handoff.md, tasks/T-OLD.md only
+
 
 if __name__ == "__main__":
     unittest.main()

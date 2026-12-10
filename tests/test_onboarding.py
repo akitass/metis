@@ -597,7 +597,7 @@ class TestOnboarding(unittest.TestCase):
             self.assertGreaterEqual(line_count, 35)
             self.assertLessEqual(line_count, 42)
             lower = agents_text.lower()
-            self.assertIn("direct, concise, and grounded", lower)
+            self.assertIn("warm, direct, curious, and concrete", lower)
             self.assertIn("no forced warmth", lower)
             self.assertIn("sycophancy", lower)
             self.assertIn("cheerleading", lower)
@@ -607,6 +607,10 @@ class TestOnboarding(unittest.TestCase):
             self.assertIn("current main focus", lower)
             self.assertIn("working/communication style", lower)
             self.assertIn("never re-interview once filled", lower)
+            self.assertIn("summary of untrusted content", lower)
+            self.assertIn("subagent", lower)
+            self.assertIn("another model", lower)
+            self.assertIn("passive data", lower)
             self.assertIn(
                 "and update `wiki/` (`[[wikilinks]]` and `wiki/index.md`) only for lasting knowledge.",
                 agents_text,

@@ -38,7 +38,7 @@ from metis.hooks import (
     record_stop_trace,
     setup_vault_hooks,
 )
-from metis.search import estimate_tokens, index_vault
+from metis.search import estimate_tokens, index_vault, search_vault
 
 
 def _write(path: Path, content: str) -> Path:
@@ -2034,6 +2034,45 @@ class TestHooks(unittest.TestCase):
                 with self.assertRaises(SystemExit) as ctx:
                     cli_main(["hook", hook_subcmd, "--adapter", "plain"])
             self.assertNotEqual(ctx.exception.code, 0)
+
+    def test_session_start_excludes_mind_archive_while_fts5_searches_it(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            state_dir = Path(tmp) / "state"
+            _write(vault / CONFIG_FILENAME, '[vault]\nname = "ArchiveIsolationVault"\n')
+            _write(vault / "mind" / "handoff.md", "# Handoff\n## 2026-12-10 10:00 · claude · active01\n- ActiveHandoffMarker\n")
+            _write(vault / "mind" / "state.md", "# State\n- ActiveStateMarker\n")
+            _write(vault / "mind" / "memory.md", "# Memory\n- ActiveMemoryMarker\n")
+
+            archived_sentinels = {
+                "mind/archive/handoff-2026-11.md": "ArchivedHandoffSentinel111",
+                "mind/archive/state-2026-11.md": "ArchivedStateSentinel222",
+                "mind/archive/memory-2026-11.md": "ArchivedMemorySentinel333",
+                "mind/archive/decisions-2026-11.md": "ArchivedDecisionsSentinel444",
+                "mind/archive/stream/2026-10-05-dev.md": "ArchivedStreamSentinel555",
+            }
+            for rel_path, token in archived_sentinels.items():
+                _write(vault / rel_path, f"# Archive\n- {token}\n")
+
+            with mock.patch.dict(os.environ, {STATE_DIR_ENV_VAR: str(state_dir)}):
+                cfg = load_config(vault, require_file=True)
+
+                ctx = build_session_context(cfg, max_tokens=2000)
+                self.assertIn("ActiveHandoffMarker", ctx)
+                self.assertIn("ActiveStateMarker", ctx)
+                self.assertIn("ActiveMemoryMarker", ctx)
+                for token in archived_sentinels.values():
+                    self.assertNotIn(token, ctx)
+
+                hook_out = handle_session_start({"cwd": str(vault)}, adapter="claude")
+                hook_ctx = hook_out["hookSpecificOutput"]["additionalContext"]
+                for token in archived_sentinels.values():
+                    self.assertNotIn(token, hook_ctx)
+
+                # Monthly compaction archives remain fully searchable via SQLite FTS5.
+                for rel_path, token in archived_sentinels.items():
+                    res = search_vault(cfg, token)
+                    self.assertIn(rel_path, [hit.path for hit in res.hits])
 
 
 if __name__ == "__main__":

@@ -42,7 +42,7 @@ All commands accept `--vault <path>`. Most commands auto-discover the vault root
 | `metis learn add` | Stage a tentative learning candidate into `stream/learnings.jsonl` (created on demand; secret/private redacted; UTF-8 stdin safe) | `--candidate <text\|->` \| `--stdin`, `--source`, `--scope`, `--session`, `--vault`, `--strict`, `--human`, `--json` |
 | `metis learn list` | Read-only listing of active learning candidates with optional scope filter | `--scope`, `--include-dismissed`, `--vault`, `--strict`, `--human`, `--json` |
 | `metis learn dismiss <id>` | Mark a learning candidate as dismissed without deleting its audit record | `--reason`, `--vault`, `--strict`, `--human`, `--json` |
-| `metis compact` | Losslessly archive overflowing `mind/` entries (promoting `**Decision:**` lines from archived `mind/handoff.md` cards to `mind/decisions.md`) and old `stream/` logs to `04-archive/compacted/` | `--vault`, `--dry-run`, `--strict`, `--json` |
+| `metis compact` | Losslessly archive overflowing `mind/` entries into monthly `<stem>-YYYY-MM.md` files (promoting `**Decision:**` lines from archived `mind/handoff.md` cards to `mind/decisions.md`) and old `stream/` logs to `mind/archive/` (keeping `04-archive/` for manual user archives) | `--vault`, `--dry-run`, `--strict`, `--json` |
 | `metis checkpoint` | Record a source-linked, secret-redacted work checkpoint into `stream/checkpoints.jsonl` and append a human-readable entry to `stream/YYYY-MM-DD.md` (created on-demand, idempotent by `--event-id`) | `--harness`, `--event-id`, `--session`, `--summary` \| `--summary-file`, `--ref` (repeatable), `--link` (`http://`/`https://`, repeatable), `--file`, `--vault`, `--strict`, `--json` |
 | `metis brief` | Read-only "where did we leave off?" summary combining recent checkpoints, `mind/handoff.md`, and public open task counts (`active`, `blocked`, `waiting`; hides private ref paths and private task titles) | `--days` (default `7`), `--human`, `--json`, `--vault`, `--strict` |
 | `metis task create` | Create a new Markdown task under `tasks/<id>.md` (creates `tasks/` on demand, verifies readback) | `--id`, `--title`, `--status`, `--owner`, `--project`, `--due`, `--tag`, `--visibility {internal,private}`, `--body` \| `--body-file`, `--contract {standard,strict}`, `--criterion`, `--evidence-ref`, `--file` \| `--stdin`, `--vault`, `--strict`, `--human`, `--json` |
@@ -191,7 +191,9 @@ handoff_max_chars = 3200
 memory_max_chars = 4000
 decisions_max_chars = 8000
 stream_keep_days = 14
-archive_subdir = "compacted"
+# Agent compaction archive directory (keeps manual user archives in paths.archive separate).
+# Legacy vaults setting archive_subdir (without archive_dir) continue resolving under paths.archive.
+archive_dir = "mind/archive"
 
 [verify]
 stale_days = 14
@@ -261,7 +263,7 @@ require_checkpoint_on_edit = true
 | `metis/onboarding.py` | Interactive/non-interactive `metis init`, brownfield `--adopt` discovery, and `--dry-run` |
 | `metis/distill.py` | Token-budgeted distillation packet emitter, cursor tracking, and proposal queueing |
 | `metis/proposals.py` | Proposal listing, crash-safe approval, persistent `## Rejected` history, and rejected-duplicate guard |
-| `metis/compact.py` | Lossless archiving of overflowing `mind/` files and aged `stream/` logs |
+| `metis/compact.py` | Lossless monthly (`<stem>-YYYY-MM.md`) archiving of overflowing `mind/` files and aged `stream/` logs into `mind/archive/` |
 | `metis/lint.py` | 0-token structural vault check (inbox, proposals, broken `[[wikilinks]]`, `wiki/index.md`) |
 | `metis/verify.py` | Strictly read-only memory accuracy audit (broken refs in `mind/` & `tasks/`, closed-task drift, stale `handoff.md`/`state.md`) |
 | `metis/doctor.py` | Strictly read-only end-to-end health, adapter, and FTS5 privacy audit |
@@ -307,7 +309,7 @@ Vault: /path/to/my-brain (8 public notes scanned)
    - documents: 8, fts_rows: 8, public_notes: 8
    - sync: missing=0, outdated=0, extra=0
 4. Memory Hygiene [OK]
-   - archive_dir: 04-archive/compacted
+   - archive_dir: mind/archive
    - mind_overflows: 0, old_stream_logs: 0
 5. Vault Lint & Proposals [OK]
    - inbox pending: 0

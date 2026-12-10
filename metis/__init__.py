@@ -35,6 +35,7 @@ from metis.compact import (
 from metis.config import (
     CONFIG_FILENAME,
     DEFAULT_CHECKPOINTS_FILENAME,
+    DEFAULT_COMPACT_ARCHIVE_DIR,
     DEFAULT_COMPACT_ARCHIVE_SUBDIR,
     DEFAULT_DECISIONS_MAX_CHARS,
     DEFAULT_DECISIONS_MAX_ENTRIES,
@@ -233,7 +234,7 @@ from metis.writer import (
     resolve_note_path,
 )
 
-__version__ = "0.6.7"
+__version__ = "0.6.8"
 
 __all__ = [
     "ALLOWED_PROPOSAL_TARGETS",
@@ -254,6 +255,7 @@ __all__ = [
     "DAILY_OUTCOMES_NOTICE",
     "DEFAULT_BRIEF_DAYS",
     "DEFAULT_CHECKPOINTS_FILENAME",
+    "DEFAULT_COMPACT_ARCHIVE_DIR",
     "DEFAULT_COMPACT_ARCHIVE_SUBDIR",
     "DEFAULT_DECISIONS_MAX_CHARS",
     "DEFAULT_DECISIONS_MAX_ENTRIES",

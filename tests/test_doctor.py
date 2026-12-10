@@ -55,7 +55,7 @@ def _snapshot_tree(root: Path) -> dict[str, tuple[str, int, str]]:
 
 class TestDoctorExportsAndTemplate(unittest.TestCase):
     def test_public_exports_and_version_0_3_0(self) -> None:
-        self.assertEqual(metis.__version__, "0.6.7")
+        self.assertEqual(metis.__version__, "0.6.8")
         self.assertIs(metis.ConfigAudit, ConfigAudit)
         self.assertIs(metis.DoctorReport, DoctorReport)
         self.assertIs(metis.HookAdapterAudit, HookAdapterAudit)
@@ -507,10 +507,12 @@ class TestDoctor(unittest.TestCase):
                     ({"file": "mind/state.md", "total_entries": 4, "overflow_entries": 2},),
                 )
                 self.assertEqual(report.memory_hygiene.old_stream_count, 1)
+                self.assertEqual(report.memory_hygiene.archive_dir, "mind/archive")
                 self.assertIn("metis compact", report.memory_hygiene.recommendation)
 
                 rendered = format_doctor_report(report)
                 self.assertIn("Metis Doctor [OK]", rendered)
+                self.assertIn("archive_dir: mind/archive", rendered)
                 self.assertIn("STALE", rendered)
                 self.assertIn("COMPACT RECOMMENDED", rendered)
                 self.assertIn("metis index", rendered)
@@ -714,14 +716,20 @@ class TestDoctor(unittest.TestCase):
                 for rogue in ("private./old.md", "private:ads.md", "private/deleted.md"):
                     self.assertIn(rogue, r_leaks.search_index.privacy_leaks)
 
-                # 3. Private compact archive_dir must be a hard error (not silent OK!).
-                bad_vault = Path(tmp) / "bad-archive"
-                _write(bad_vault / CONFIG_FILENAME, "[paths]\narchive = 'private/archive'\n")
-                bad_cfg = load_config(bad_vault, require_file=True)
-                r_hygiene = run_doctor(bad_cfg, probe_python=False)
-                self.assertTrue(r_hygiene.memory_hygiene.has_issues)
-                self.assertTrue(r_hygiene.has_issues)
-                self.assertIn("4. Memory Hygiene [ISSUES FOUND]", format_doctor_report(r_hygiene))
+                # 3. Private compact archive_dir (via compact.archive_dir or paths.mind) must be a hard error.
+                for bad_idx, bad_toml in enumerate(
+                    (
+                        "[compact]\narchive_dir = 'private/compacted'\n",
+                        "[paths]\nmind = 'private/mind'\n",
+                    )
+                ):
+                    bad_vault = Path(tmp) / f"bad-archive-{bad_idx}"
+                    _write(bad_vault / CONFIG_FILENAME, bad_toml)
+                    bad_cfg = load_config(bad_vault, require_file=True)
+                    r_hygiene = run_doctor(bad_cfg, probe_python=False)
+                    self.assertTrue(r_hygiene.memory_hygiene.has_issues)
+                    self.assertTrue(r_hygiene.has_issues)
+                    self.assertIn("4. Memory Hygiene [ISSUES FOUND]", format_doctor_report(r_hygiene))
 
                 # 4. Hook edge cases: Antigravity matcher wrapper -> hard error; enabled: false -> warning;
                 #    Claude hooks: null -> hard error; NUL byte in python_cmd -> clean issue (no crash).

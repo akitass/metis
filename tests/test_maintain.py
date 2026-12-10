@@ -177,10 +177,12 @@ class TestMaintain(unittest.TestCase):
                 self.assertIsNotNone(report.index_stats)
                 self.assertFalse(report.doctor.search_index.stale)
                 self.assertEqual(report.doctor.search_index.privacy_leaks, ())
-                # Compaction archived overflowing state entry and old stream log.
+                # Compaction archived overflowing state entry and old stream log into custom mind/archive.
+                self.assertEqual(report.compact.archive_dir, "brain/archive")
                 self.assertEqual(report.compact.total_archived_entries, 1)
                 self.assertEqual(report.compact.total_moved_streams, 1)
                 self.assertFalse((vault / "journal" / "2020-01-01-dev.md").exists())
+                self.assertFalse((vault / "old").exists())
                 # Privacy respected: only public `drop/fikir.md` counted (not `drop/sakli.md` or `gizli/ozel.md`).
                 self.assertEqual(report.summary.inbox_pending, 1)
                 self.assertEqual(report.summary.proposals_pending, 1)
@@ -251,7 +253,7 @@ class TestMaintain(unittest.TestCase):
             state_dir = Path(tmp) / "state"
             _write(
                 priv_arch_vault / CONFIG_FILENAME,
-                "[vault]\nname = 'PrivArch'\n[privacy]\nexclude_paths = ['04-archive/compacted']\n",
+                "[vault]\nname = 'PrivArch'\n[privacy]\nexclude_paths = ['mind/archive']\n",
             )
             with mock.patch.dict(os.environ, {STATE_DIR_ENV_VAR: str(state_dir)}):
                 cfg_pa = load_config(priv_arch_vault, require_file=True)

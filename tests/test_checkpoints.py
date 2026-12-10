@@ -561,7 +561,8 @@ class TestDoctorWorkspaceBoundary(unittest.TestCase):
             comp = compact_vault(cfg, dry_run=False, now=t2)
             self.assertIn("stream/2026-11-01.md", comp.moved_files)
             self.assertFalse(old_daily.exists())
-            self.assertTrue((vault / "04-archive" / "compacted" / "stream" / "2026-11-01.md").is_file())
+            self.assertTrue((vault / "mind" / "archive" / "stream" / "2026-11-01.md").is_file())
+            self.assertFalse((vault / "04-archive").exists())
             self.assertTrue(daily_file.is_file())
 
             # Private daily file (`visibility: private` frontmatter) must never be written to.

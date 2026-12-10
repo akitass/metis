@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 from metis.__main__ import main as cli_main
-from metis.compact import compact_vault, format_compact_report
+from metis.compact import _extract_entry_month, compact_vault, format_compact_report
 from metis.config import CONFIG_FILENAME, load_config
 
 
@@ -45,12 +45,14 @@ class TestCompact(unittest.TestCase):
             )
 
             cfg = load_config(vault, require_file=True)
-            r1 = compact_vault(cfg)
+            now = datetime(2026, 12, 15, 10, 0, tzinfo=timezone.utc)
+            r1 = compact_vault(cfg, now=now)
             self.assertEqual(r1.total_archived_entries, 2)
             self.assertEqual(len(r1.mind_results), 1)
             res = r1.mind_results[0]
             self.assertEqual(res.file, "mind/state.md")
-            self.assertEqual(res.archive_file, "04-archive/compacted/state-archive.md")
+            self.assertEqual(res.archive_file, "mind/archive/state-2026-12.md")
+            self.assertEqual(res.archive_files, ("mind/archive/state-2026-12.md",))
             self.assertEqual(res.total_entries, 5)
             self.assertEqual(res.archived_entries, 2)
             self.assertEqual(res.kept_entries, 3)
@@ -66,17 +68,20 @@ class TestCompact(unittest.TestCase):
             self.assertIn("Entry 4", main_text)
             self.assertIn("Entry 5", main_text)
 
-            archive_path = cfg.compact_archive_dir / "state-archive.md"
+            archive_path = cfg.compact_archive_dir / "state-2026-12.md"
             archive_text = archive_path.read_text(encoding="utf-8")
+            self.assertTrue(archive_text.startswith("# Archive — mind/state.md (2026-12)\n\n"))
             self.assertEqual(archive_text.count("<!-- metis-entry:"), 2)
             self.assertIn("Entry 1: oldest item with Turkish chars ğ ş ü ö ç ı İ", archive_text)
             self.assertIn("indented continuation line", archive_text)
             self.assertIn("- nested fake bullet inside fence", archive_text)
+            self.assertFalse((vault / "04-archive").exists())
 
             # Re-running produces zero changes and zero duplicates.
-            r2 = compact_vault(cfg)
+            r2 = compact_vault(cfg, now=now)
             self.assertEqual(r2.total_archived_entries, 0)
             self.assertFalse(r2.mind_results[0].changed)
+            self.assertEqual(r2.mind_results[0].archive_files, ())
             self.assertEqual(archive_path.read_text(encoding="utf-8"), archive_text)
 
             # Simulate crash recovery: re-add Entry 1+2 back into state.md while archive already has markers.
@@ -84,9 +89,10 @@ class TestCompact(unittest.TestCase):
                 cfg.state_file,
                 "# Active State\n\n" + "\n".join(bullets) + "\n",
             )
-            r3 = compact_vault(cfg)
+            r3 = compact_vault(cfg, now=now)
             self.assertEqual(r3.mind_results[0].archived_entries, 0)
             self.assertEqual(r3.mind_results[0].already_archived, 2)
+            self.assertEqual(r3.mind_results[0].archive_files, ("mind/archive/state-2026-12.md",))
             self.assertEqual(archive_path.read_text(encoding="utf-8"), archive_text)
 
     def test_compacts_h2_sections_ignoring_fenced_headings(self) -> None:
@@ -128,6 +134,8 @@ class TestCompact(unittest.TestCase):
             self.assertEqual(res.total_entries, 3)
             self.assertEqual(res.archived_entries, 1)
             self.assertEqual(res.kept_entries, 2)
+            self.assertEqual(res.archive_file, "mind/archive/decisions-2026-10.md")
+            self.assertEqual(res.archive_files, ("mind/archive/decisions-2026-10.md",))
 
             kept_text = cfg.decisions_file.read_text(encoding="utf-8")
             self.assertIn("## Fake heading inside preamble code block", kept_text)
@@ -135,7 +143,7 @@ class TestCompact(unittest.TestCase):
             self.assertIn("## 2026-11-01 Decision Two", kept_text)
             self.assertIn("## 2026-12-01 Decision Three", kept_text)
 
-            archive_text = (cfg.compact_archive_dir / "decisions-archive.md").read_text(encoding="utf-8")
+            archive_text = (cfg.compact_archive_dir / "decisions-2026-10.md").read_text(encoding="utf-8")
             self.assertIn("## 2026-10-01 Decision One", archive_text)
             self.assertIn("### Context", archive_text)
             self.assertIn("## Fake heading inside entry 1 code block", archive_text)
@@ -259,17 +267,18 @@ class TestCompact(unittest.TestCase):
             )
             cfg = load_config(vault, require_file=True)
 
-            report = compact_vault(cfg)
+            now = datetime(2026, 12, 15, 10, 0, tzinfo=timezone.utc)
+            report = compact_vault(cfg, now=now)
             self.assertEqual(report.total_archived_entries, 0)
             self.assertEqual(report.total_moved_streams, 0)
             self.assertEqual(cfg.state_file.read_text(encoding="utf-8"), priv_state)
             self.assertTrue(priv_stream.exists())
-            self.assertFalse((cfg.compact_archive_dir / "state-archive.md").exists())
+            self.assertFalse((cfg.compact_archive_dir / "state-2026-12.md").exists())
 
             # Private compact_archive_dir must fail closed.
             _write(
                 vault / CONFIG_FILENAME,
-                '[privacy]\nexclude_paths = ["04-archive/compacted"]\n',
+                '[privacy]\nexclude_paths = ["mind/archive"]\n',
             )
             cfg_priv_arch = load_config(vault, require_file=True)
             with self.assertRaises(ValueError):
@@ -295,7 +304,7 @@ class TestCompact(unittest.TestCase):
                     ]
                 ),
             )
-            _write(vault / "brain" / "now.md", "# Now\n\n- A\n- B\n- C\n")
+            _write(vault / "brain" / "now.md", "# Now\n\n- 2026-11-01 A\n- 2026-12-01 B\n- 2026-12-02 C\n")
             _write(vault / "logs" / "2020-01-01-dev.md", "# Old log\n")
 
             buf_dry = io.StringIO()
@@ -307,6 +316,8 @@ class TestCompact(unittest.TestCase):
             self.assertEqual(d_dry["archive_dir"], "old/vault-history")
             self.assertEqual(d_dry["total_archived_entries"], 1)
             self.assertEqual(d_dry["total_moved_streams"], 1)
+            self.assertEqual(d_dry["mind_results"][0]["archive_file"], "old/vault-history/now-2026-11.md")
+            self.assertEqual(d_dry["mind_results"][0]["archive_files"], ["old/vault-history/now-2026-11.md"])
             self.assertFalse((vault / "old" / "vault-history").exists())
 
             buf_run = io.StringIO()
@@ -315,7 +326,8 @@ class TestCompact(unittest.TestCase):
             self.assertEqual(rc_run, 0)
             d_run = json.loads(buf_run.getvalue())
             self.assertFalse(d_run["dry_run"])
-            self.assertTrue((vault / "old" / "vault-history" / "now-archive.md").is_file())
+            self.assertEqual(d_run["mind_results"][0]["archive_files"], ["old/vault-history/now-2026-11.md"])
+            self.assertTrue((vault / "old" / "vault-history" / "now-2026-11.md").is_file())
             self.assertTrue((vault / "old" / "vault-history" / "logs" / "2020-01-01-dev.md").is_file())
 
     def test_duplicate_bullets_subheadings_unindented_fences_and_stream_code_fences(self) -> None:
@@ -352,7 +364,7 @@ class TestCompact(unittest.TestCase):
             )
             # 3) Stream collision containing fenced code blocks with [[example]] must remain lossless
             #    and not break `metis doctor` (run_lint).
-            dest_stream = vault / "04-archive" / "compacted" / "stream" / "2026-11-01-dev.md"
+            dest_stream = vault / "mind" / "archive" / "stream" / "2026-11-01-dev.md"
             _write(
                 dest_stream,
                 "# Stream\n```md\n[[old-example]]\n```\n- Done\n",
@@ -367,7 +379,7 @@ class TestCompact(unittest.TestCase):
 
             state_res = next(r for r in report.mind_results if r.file == "mind/state.md")
             self.assertEqual(state_res.archived_entries, 2)
-            state_archive = (cfg.compact_archive_dir / "state-archive.md").read_text(encoding="utf-8")
+            state_archive = (cfg.compact_archive_dir / "state-2026-12.md").read_text(encoding="utf-8")
             self.assertEqual(state_archive.count("- Checked CI"), 2)
             self.assertIn("- Current Focus", cfg.state_file.read_text(encoding="utf-8"))
 
@@ -441,9 +453,10 @@ class TestCompact(unittest.TestCase):
             _write(vault / "mind" / "memory.md", big_mem)
 
             cfg = load_config(vault, require_file=True)
+            fixed_now = datetime(2026, 12, 15, 10, 0, tzinfo=timezone.utc)
 
             # Dry-run verifies zero disk writes and accurate char counts.
-            dry = compact_vault(cfg, dry_run=True)
+            dry = compact_vault(cfg, dry_run=True, now=fixed_now)
             dry_state = next(r for r in dry.mind_results if r.file == "mind/state.md")
             self.assertTrue(dry_state.changed)
             self.assertEqual(dry_state.archived_entries, 2)
@@ -454,13 +467,13 @@ class TestCompact(unittest.TestCase):
             self.assertFalse(cfg.compact_archive_dir.exists())
 
             # Live run archives oldest complete blocks cleanly.
-            live = compact_vault(cfg, dry_run=False)
+            live = compact_vault(cfg, dry_run=False, now=fixed_now)
             state_res = next(r for r in live.mind_results if r.file == "mind/state.md")
             self.assertTrue(state_res.changed)
             self.assertEqual(state_res.archived_entries, 2)
             self.assertEqual(state_res.kept_entries, 1)
             self.assertEqual(cfg.state_file.read_text(encoding="utf-8"), f"# Active State\n\n{e3}\n")
-            state_arch = (cfg.compact_archive_dir / "state-archive.md").read_text(encoding="utf-8")
+            state_arch = (cfg.compact_archive_dir / "state-2026-12.md").read_text(encoding="utf-8")
             self.assertIn("continuation line 1", state_arch)
             self.assertIn("continuation line 2", state_arch)
             self.assertNotIn("Newest giant bullet", state_arch)
@@ -469,6 +482,11 @@ class TestCompact(unittest.TestCase):
             self.assertTrue(dec_res.changed)
             self.assertEqual(dec_res.archived_entries, 2)
             self.assertEqual(dec_res.kept_entries, 1)
+            self.assertEqual(
+                dec_res.archive_files,
+                ("mind/archive/decisions-2026-10.md", "mind/archive/decisions-2026-11.md"),
+            )
+            self.assertEqual(dec_res.archive_file, "mind/archive/decisions-2026-11.md")
             self.assertLessEqual(dec_res.kept_chars, 120)
             dec_text = cfg.decisions_file.read_text(encoding="utf-8")
             self.assertIn("## 2026-12-01 Third", dec_text)
@@ -481,7 +499,7 @@ class TestCompact(unittest.TestCase):
             self.assertEqual(cfg.memory_file.read_text(encoding="utf-8"), big_mem)
 
             # Second run is 100% idempotent even though state.md still has 1 entry > state_max_chars!
-            again = compact_vault(cfg, dry_run=False)
+            again = compact_vault(cfg, dry_run=False, now=fixed_now)
             state_again = next(r for r in again.mind_results if r.file == "mind/state.md")
             self.assertFalse(state_again.changed)
             self.assertEqual(state_again.archived_entries, 0)
@@ -611,6 +629,361 @@ class TestCompact(unittest.TestCase):
             again = compact_vault(cfg, dry_run=False)
             self.assertEqual(again.total_archived_entries, 0)
             self.assertEqual(again.total_promoted_decisions, 0)
+
+    def test_monthly_archives_all_mind_files_and_keeps_user_archive_untouched(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            _write(
+                vault / CONFIG_FILENAME,
+                "\n".join(
+                    [
+                        "[compact]",
+                        "handoff_max_entries = 1",
+                        "state_max_entries = 1",
+                        "memory_max_entries = 1",
+                        "decisions_max_entries = 1",
+                        "stream_keep_days = 7",
+                    ]
+                )
+                + "\n",
+            )
+            manual_note = _write(vault / "04-archive" / "manual-project-notes.md", "# User Archive\nKeep intact.\n")
+            _write(
+                vault / "mind" / "handoff.md",
+                "# Handoff\n\n## 2026-10-12 09:00 · claude · sess1111\n- Old card.\n\n"
+                "## 2026-11-05 10:00 · codex · sess2222\n- Active card.\n",
+            )
+            _write(
+                vault / "mind" / "state.md",
+                "# State\n\n- [2026-10-03] Old focus\n- [2026-11-02] New focus\n",
+            )
+            _write(
+                vault / "mind" / "memory.md",
+                "# Memory\n\n- [2026-10-20] Old fact\n- [2026-11-18] Current fact\n",
+            )
+            _write(
+                vault / "mind" / "decisions.md",
+                "# Decisions\n\n## 2026-10-01 ADR-1\nUse stdlib.\n\n## 2026-11-01 ADR-2\nMonthly archives.\n",
+            )
+            _write(vault / "stream" / "2026-10-05-dev.md", "# Stream\n- Old log.\n")
+
+            cfg = load_config(vault, require_file=True)
+            now = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
+            rep = compact_vault(cfg, now=now)
+
+            self.assertEqual(rep.archive_dir, "mind/archive")
+            self.assertEqual(rep.total_archived_entries, 4)
+            self.assertEqual(rep.total_moved_streams, 1)
+
+            for stem in ("handoff", "state", "memory", "decisions"):
+                monthly = vault / "mind" / "archive" / f"{stem}-2026-10.md"
+                self.assertTrue(monthly.is_file(), f"Missing {monthly}")
+                self.assertIn(f"# Archive — mind/{stem}.md (2026-10)", monthly.read_text(encoding="utf-8"))
+
+            self.assertTrue((vault / "mind" / "archive" / "stream" / "2026-10-05-dev.md").is_file())
+            self.assertFalse((vault / "04-archive" / "compacted").exists())
+            self.assertEqual(manual_note.read_text(encoding="utf-8"), "# User Archive\nKeep intact.\n")
+
+            # Calling compact_vault with now=None falls back cleanly to current UTC month.
+            _write(vault / "mind" / "state.md", "# State\n\n- Undated overflow entry\n- Current entry\n")
+            rep_utc = compact_vault(cfg)
+            state_utc = next(r for r in rep_utc.mind_results if r.file == "mind/state.md")
+            self.assertRegex(state_utc.archive_file, r"^mind/archive/state-\d{4}-\d{2}\.md$")
+            self.assertTrue((vault / state_utc.archive_file).is_file())
+
+    def test_multi_month_overflow_split_crash_recovery_dry_run_and_json(self) -> None:
+        from metis._io import atomic_write_text as real_atomic_write
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            _write(
+                vault / CONFIG_FILENAME,
+                "[compact]\nhandoff_max_entries = 1\nstate_max_entries = 1\n",
+            )
+            handoff_orig = "\n".join(
+                [
+                    "# Session Handoff",
+                    "",
+                    "## 2026-10-04 08:00 · claude · sess1001",
+                    "- October card A.",
+                    "",
+                    "## 2026-10-21 15:00 · claude · sess1002",
+                    "- October card B.",
+                    "",
+                    "## 2026-11-09 11:00 · codex · sess1101",
+                    "- November card.",
+                    "",
+                    "## 2026-12-01 09:00 · codex · sess1201",
+                    "- Active December card.",
+                    "",
+                ]
+            )
+            _write(vault / "mind" / "handoff.md", handoff_orig)
+            _write(
+                vault / "mind" / "state.md",
+                "# State\n\n"
+                "- Old state item\n  date: 2026-10-14\n"
+                "- Newer state item\n  date: 2026-11-02\n"
+                "- Current state item\n",
+            )
+            cfg = load_config(vault, require_file=True)
+            now = datetime(2026, 12, 15, 10, 0, tzinfo=timezone.utc)
+
+            # 1) --dry-run --json makes zero writes and lists sorted archive_files.
+            buf_dry = io.StringIO()
+            with redirect_stdout(buf_dry):
+                rc_dry = cli_main(["compact", "--vault", str(vault), "--strict", "--dry-run", "--json"])
+            self.assertEqual(rc_dry, 0)
+            dry_json = json.loads(buf_dry.getvalue())
+            handoff_dry = next(r for r in dry_json["mind_results"] if r["file"] == "mind/handoff.md")
+            self.assertEqual(
+                handoff_dry["archive_files"],
+                ["mind/archive/handoff-2026-10.md", "mind/archive/handoff-2026-11.md"],
+            )
+            self.assertEqual(handoff_dry["archive_file"], "mind/archive/handoff-2026-11.md")
+            self.assertEqual(handoff_dry["archived_entries"], 3)
+            self.assertEqual(handoff_dry["already_archived"], 0)
+            self.assertFalse((vault / "mind" / "archive").exists())
+            self.assertEqual(cfg.handoff_file.read_text(encoding="utf-8"), handoff_orig)
+
+            # 2) Simulate crash during second monthly file write (2026-11) -> main file untouched!
+            write_calls = 0
+
+            def fail_on_second_write(path: Path, content: str) -> None:
+                nonlocal write_calls
+                write_calls += 1
+                if path.name == "handoff-2026-11.md":
+                    raise OSError("simulated disk write failure on second month")
+                real_atomic_write(path, content)
+
+            with mock.patch("metis.compact.atomic_write_text", side_effect=fail_on_second_write):
+                with self.assertRaises(OSError):
+                    compact_vault(cfg, now=now)
+
+            self.assertTrue((vault / "mind" / "archive" / "handoff-2026-10.md").is_file())
+            self.assertFalse((vault / "mind" / "archive" / "handoff-2026-11.md").exists())
+            self.assertEqual(cfg.handoff_file.read_text(encoding="utf-8"), handoff_orig)
+
+            # 3) Dry-run after partial crash reports accurate already_archived=2 for 2026-10 and archived_entries=1 for 2026-11.
+            dry_after_crash = compact_vault(cfg, dry_run=True, now=now)
+            h_dry_crash = next(r for r in dry_after_crash.mind_results if r.file == "mind/handoff.md")
+            self.assertEqual(h_dry_crash.already_archived, 2)
+            self.assertEqual(h_dry_crash.archived_entries, 1)
+            self.assertEqual(
+                h_dry_crash.archive_files,
+                ("mind/archive/handoff-2026-10.md", "mind/archive/handoff-2026-11.md"),
+            )
+
+            # 4) Recovery live run skips already_archived 2026-10 entries, writes 2026-11, and trims main files.
+            live = compact_vault(cfg, dry_run=False, now=now)
+            h_live = next(r for r in live.mind_results if r.file == "mind/handoff.md")
+            self.assertTrue(h_live.changed)
+            self.assertEqual(h_live.already_archived, 2)
+            self.assertEqual(h_live.archived_entries, 1)
+            self.assertEqual(
+                h_live.archive_files,
+                ("mind/archive/handoff-2026-10.md", "mind/archive/handoff-2026-11.md"),
+            )
+            oct_text = (vault / "mind" / "archive" / "handoff-2026-10.md").read_text(encoding="utf-8")
+            nov_text = (vault / "mind" / "archive" / "handoff-2026-11.md").read_text(encoding="utf-8")
+            self.assertIn("sess1001", oct_text)
+            self.assertIn("sess1002", oct_text)
+            self.assertNotIn("sess1101", oct_text)
+            self.assertEqual(oct_text.count("<!-- metis-entry:"), 2)
+            self.assertIn("sess1101", nov_text)
+            self.assertEqual(nov_text.count("<!-- metis-entry:"), 1)
+            self.assertNotIn("sess1001", cfg.handoff_file.read_text(encoding="utf-8"))
+            self.assertIn("sess1201", cfg.handoff_file.read_text(encoding="utf-8"))
+
+            s_live = next(r for r in live.mind_results if r.file == "mind/state.md")
+            self.assertEqual(
+                s_live.archive_files,
+                ("mind/archive/state-2026-10.md", "mind/archive/state-2026-11.md"),
+            )
+            self.assertIn("Old state item", (vault / "mind" / "archive" / "state-2026-10.md").read_text(encoding="utf-8"))
+            self.assertIn("Newer state item", (vault / "mind" / "archive" / "state-2026-11.md").read_text(encoding="utf-8"))
+
+            # 5) Re-run is 100% idempotent.
+            again = compact_vault(cfg, dry_run=False, now=now)
+            self.assertEqual(again.total_archived_entries, 0)
+            self.assertFalse(any(r.changed for r in again.mind_results))
+
+    def test_extract_entry_month_fences_prose_metadata_and_invalid_dates(self) -> None:
+        fallback = datetime(2026, 12, 15, 23, 30, tzinfo=timezone.utc).date()
+
+        # Header full date & year-month.
+        self.assertEqual(_extract_entry_month("## 2026-10-05 Summary", fallback), "2026-10")
+        self.assertEqual(_extract_entry_month("## 2026-09 Monthly Notes", fallback), "2026-09")
+
+        # Invalid calendar dates (including Feb 31 and month 13) must NOT mis-bucket to 2026-02 / 2026-13.
+        for bad_entry in (
+            "- Undated entry without dates",
+            "## 2026-02-31 Invalid Feb date",
+            "## 2026-13-01 Invalid month",
+            "## 2026-02-29 Non-leap year",
+            "## 1899-05-01 Out of range year",
+            "## 2101-01-01 Out of range future year",
+            "- Undated header\n  Remember 2021-04-12 in prose body.",
+            "## Undated heading\n```yaml\ndate: 2020-01-15\n```\n",
+            "- Undated bullet\n  ```md\n  - date: 2020-01-15\n  ```\n",
+            "## Undated heading\ndate: 2026-02-31\n",
+            "## Undated heading\ndate: 2026-13-01\n",
+        ):
+            self.assertEqual(
+                _extract_entry_month(bad_entry, fallback),
+                "2026-12",
+                f"Expected fallback month for: {bad_entry!r}",
+            )
+
+        # Unfenced metadata date lines (both YYYY-MM-DD and YYYY-MM, case-insensitive) work.
+        self.assertEqual(
+            _extract_entry_month("## Undated heading\nDate: 2026-08-19\n- Body", fallback),
+            "2026-08",
+        )
+        self.assertEqual(
+            _extract_entry_month("- Undated bullet\n  - date: 2026-07\n  detail", fallback),
+            "2026-07",
+        )
+
+        # End-to-end compaction verifies fenced/invalid dates go to fallback month (never 2020-01 or 2026-02).
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            _write(vault / CONFIG_FILENAME, "[compact]\ndecisions_max_entries = 1\n")
+            _write(
+                vault / "mind" / "decisions.md",
+                "\n".join(
+                    [
+                        "# Decisions",
+                        "",
+                        "## 2026-02-31 Bad Calendar Header",
+                        "```yaml",
+                        "date: 2020-01-15",
+                        "```",
+                        "Prose reference to 2021-05-01.",
+                        "",
+                        "## 2026-13-01 Bad Month Header",
+                        "Body text.",
+                        "",
+                        "## 2026-12-10 Active Decision",
+                        "Keep active.",
+                        "",
+                    ]
+                ),
+            )
+            cfg = load_config(vault, require_file=True)
+            rep = compact_vault(cfg, now=datetime(2026, 12, 15, tzinfo=timezone.utc))
+            dec_res = next(r for r in rep.mind_results if r.file == "mind/decisions.md")
+            self.assertEqual(dec_res.archive_files, ("mind/archive/decisions-2026-12.md",))
+            self.assertFalse((vault / "mind" / "archive" / "decisions-2026-02.md").exists())
+            self.assertFalse((vault / "mind" / "archive" / "decisions-2020-01.md").exists())
+
+    def test_stream_recursion_guard_when_archive_dir_inside_stream(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            _write(
+                vault / CONFIG_FILENAME,
+                '[compact]\nstream_keep_days = 7\narchive_dir = "stream/archive"\n',
+            )
+            old_active = _write(vault / "stream" / "2020-01-01-dev.md", "# Active Old\n- move once\n")
+            already_arch = _write(
+                vault / "stream" / "archive" / "stream" / "2019-05-01-old.md",
+                "# Already Archived\n- must not nest\n",
+            )
+            cfg = load_config(vault, require_file=True)
+            now = datetime(2026, 12, 15, 10, 0, tzinfo=timezone.utc)
+
+            r1 = compact_vault(cfg, now=now)
+            self.assertEqual(r1.moved_files, ("stream/2020-01-01-dev.md",))
+            self.assertEqual(r1.kept_files, ())
+            self.assertFalse(old_active.exists())
+            self.assertTrue((vault / "stream" / "archive" / "stream" / "2020-01-01-dev.md").is_file())
+            self.assertTrue(already_arch.is_file())
+            self.assertFalse((vault / "stream" / "archive" / "stream" / "archive").exists())
+
+            r2 = compact_vault(cfg, now=now)
+            self.assertEqual(r2.moved_files, ())
+            self.assertEqual(r2.kept_files, ())
+            self.assertFalse((vault / "stream" / "archive" / "stream" / "archive").exists())
+
+    def test_v068_bug_hunter_utc_now_file_archive_dir_and_multimonth_decision_crash_recovery(
+        self,
+    ) -> None:
+        from datetime import timedelta
+        import metis.compact as compact_mod
+        from metis.doctor import run_doctor
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) Non-UTC `now` crossing month boundary converts to UTC before bucketing undated entries.
+            vault = Path(tmp) / "vault_tz"
+            _write(vault / CONFIG_FILENAME, "[compact]\nstate_max_entries = 1\n")
+            _write(vault / "mind" / "state.md", "# State\n\n- Undated old bullet\n- Latest bullet\n")
+            cfg = load_config(vault, require_file=True)
+            now_plus3 = datetime(2026, 12, 1, 1, 0, tzinfo=timezone(timedelta(hours=3)))  # 2026-11-30T22:00Z
+            rep_tz = compact_vault(cfg, now=now_plus3)
+            st_res = next(r for r in rep_tz.mind_results if r.file == "mind/state.md")
+            self.assertEqual(st_res.archive_files, ("mind/archive/state-2026-11.md",))
+            self.assertTrue((vault / "mind" / "archive" / "state-2026-11.md").is_file())
+            self.assertFalse((vault / "mind" / "archive" / "state-2026-12.md").exists())
+
+            # 2) Regular file at `compact_archive_dir` fails closed with ValueError (and doctor catches it cleanly).
+            vault_file = Path(tmp) / "vault_file"
+            _write(vault_file / CONFIG_FILENAME, "[compact]\nstate_max_entries = 1\n")
+            _write(vault_file / "mind" / "state.md", "# State\n\n- Old\n- New\n")
+            _write(vault_file / "mind" / "archive", "not a directory\n")
+            cfg_file = load_config(vault_file, require_file=True)
+            with self.assertRaises(ValueError):
+                compact_vault(cfg_file, dry_run=True)
+            with self.assertRaises(ValueError):
+                compact_vault(cfg_file, dry_run=False)
+            doc = run_doctor(cfg_file, probe_python=False)
+            self.assertTrue(doc.memory_hygiene.has_issues)
+
+            # 3) Multi-month handoff crash recovery WITH Decision promotion leaves zero duplicates.
+            vault_rec = Path(tmp) / "vault_rec"
+            _write(vault_rec / CONFIG_FILENAME, "[compact]\nhandoff_max_entries = 1\n")
+            handoff_initial = (
+                "# Handoff\n\n"
+                "## 2026-10-05 09:00 · claude · sessaaaa\n"
+                "- **Decision:** Keep monthly archives.\n\n"
+                "## 2026-11-12 10:00 · codex · sessbbbb\n"
+                "- **Decision:** Isolate mind/archive.\n\n"
+                "## 2026-12-01 11:00 · hermes · sesscccc\n"
+                "- Active card.\n"
+            )
+            _write(vault_rec / "mind" / "handoff.md", handoff_initial)
+            cfg_rec = load_config(vault_rec, require_file=True)
+
+            real_atomic = compact_mod.atomic_write_text
+            calls = {"n": 0}
+
+            def fail_on_second_month(path: Path, text: str) -> None:
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise OSError("Simulated crash on second monthly archive")
+                real_atomic(path, text)
+
+            with mock.patch.object(compact_mod, "atomic_write_text", side_effect=fail_on_second_month):
+                with self.assertRaises(OSError):
+                    compact_vault(cfg_rec, now=datetime(2026, 12, 10, tzinfo=timezone.utc))
+
+            # Source handoff untouched; first monthly file persisted.
+            self.assertEqual((vault_rec / "mind" / "handoff.md").read_text(encoding="utf-8"), handoff_initial)
+            self.assertTrue((vault_rec / "mind" / "archive" / "handoff-2026-10.md").is_file())
+            self.assertFalse((vault_rec / "mind" / "archive" / "handoff-2026-11.md").exists())
+
+            # Re-run recovers cleanly: skips already-archived Oct entry, archives Nov, promotes both decisions once.
+            rec_rep = compact_vault(cfg_rec, now=datetime(2026, 12, 10, tzinfo=timezone.utc))
+            h_res = next(r for r in rec_rep.mind_results if r.file == "mind/handoff.md")
+            self.assertEqual(h_res.already_archived, 1)
+            self.assertEqual(h_res.archived_entries, 1)
+            self.assertEqual(h_res.promoted_decisions, 2)
+            self.assertEqual(
+                h_res.archive_files,
+                ("mind/archive/handoff-2026-10.md", "mind/archive/handoff-2026-11.md"),
+            )
+            dec_text = cfg_rec.decisions_file.read_text(encoding="utf-8")
+            self.assertEqual(dec_text.count("Keep monthly archives."), 1)
+            self.assertEqual(dec_text.count("Isolate mind/archive."), 1)
 
 
 if __name__ == "__main__":

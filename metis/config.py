@@ -35,6 +35,7 @@ DEFAULT_STATE_MAX_CHARS = 3200
 DEFAULT_MEMORY_MAX_CHARS = 4000
 DEFAULT_DECISIONS_MAX_CHARS = 8000
 DEFAULT_STREAM_KEEP_DAYS = 14
+DEFAULT_COMPACT_ARCHIVE_DIR = ""
 DEFAULT_COMPACT_ARCHIVE_SUBDIR = "compacted"
 DEFAULT_CHECKPOINTS_FILENAME = "checkpoints.jsonl"
 DEFAULT_LEARNINGS_FILENAME = "learnings.jsonl"
@@ -135,7 +136,8 @@ class CompactConfig:
     memory_max_chars: int = DEFAULT_MEMORY_MAX_CHARS
     decisions_max_chars: int = DEFAULT_DECISIONS_MAX_CHARS
     stream_keep_days: int = DEFAULT_STREAM_KEEP_DAYS
-    archive_subdir: str = DEFAULT_COMPACT_ARCHIVE_SUBDIR
+    archive_dir: str = DEFAULT_COMPACT_ARCHIVE_DIR
+    archive_subdir: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -148,6 +150,7 @@ class CompactConfig:
             "memory_max_chars": self.memory_max_chars,
             "decisions_max_chars": self.decisions_max_chars,
             "stream_keep_days": self.stream_keep_days,
+            "archive_dir": self.archive_dir,
             "archive_subdir": self.archive_subdir,
         }
 
@@ -231,25 +234,52 @@ class VaultConfig:
 
     @property
     def compact_archive_dir(self) -> Path:
-        """Resolved archive subdirectory for lossless compaction outputs."""
-        subdir = _validate_relative_subdir(
-            self.compact.archive_subdir,
-            label="compact.archive_subdir",
-        )
-        # Validate it resolves strictly inside `archive_dir` and inside `vault_root`.
-        inside_archive = _resolve_within_root(
-            self.archive_dir,
-            subdir,
-            label="compact.archive_subdir",
+        """Resolved archive directory for lossless compaction outputs."""
+        if self.compact.archive_dir:
+            subdir = _validate_relative_subdir(
+                self.compact.archive_dir,
+                label="compact.archive_dir",
+            )
+            return _resolve_within_root(
+                self.vault_root,
+                subdir,
+                label="compact.archive_dir",
+            )
+        if self.compact.archive_subdir:
+            subdir = _validate_relative_subdir(
+                self.compact.archive_subdir,
+                label="compact.archive_subdir",
+            )
+            # Validate legacy `archive_subdir` resolves strictly inside `archive_dir` and `vault_root`.
+            inside_archive = _resolve_within_root(
+                self.archive_dir,
+                subdir,
+                label="compact.archive_subdir",
+            )
+            resolved = _resolve_within_root(
+                self.vault_root,
+                f"{self.paths.archive}/{subdir}",
+                label="compact.archive_subdir",
+            )
+            if resolved != inside_archive:
+                raise ConfigError(
+                    "Configuration field 'compact.archive_subdir' must resolve inside 'paths.archive'."
+                )
+            return resolved
+
+        inside_mind = _resolve_within_root(
+            self.mind_dir,
+            "archive",
+            label="compact.archive_dir",
         )
         resolved = _resolve_within_root(
             self.vault_root,
-            f"{self.paths.archive}/{subdir}",
-            label="compact.archive_subdir",
+            f"{self.paths.mind}/archive",
+            label="compact.archive_dir",
         )
-        if resolved != inside_archive:
+        if resolved != inside_mind:
             raise ConfigError(
-                "Configuration field 'compact.archive_subdir' must resolve inside 'paths.archive'."
+                "Configuration field 'compact.archive_dir' must resolve inside 'paths.mind'."
             )
         return resolved
 
@@ -490,6 +520,7 @@ class VaultConfig:
                 "profile_weight": self.session_start.profile_weight,
             },
             "compact": self.compact.to_dict(),
+            "compact_archive_dir": str(self.compact_archive_dir),
             "verify": {"stale_days": self.verify.stale_days},
             "hooks": {
                 "stream_trace": self.hooks.stream_trace,
@@ -504,6 +535,14 @@ def _validate_relative_subdir(rel_path: str, *, label: str) -> str:
     """Validate that `rel_path` is a clean relative subdirectory without traversal."""
     if not isinstance(rel_path, str) or not rel_path.strip():
         raise ConfigError(f"Configuration field '{label}' must be a non-empty string.")
+    if any(ord(ch) < 32 or ch == ":" for ch in rel_path):
+        raise ConfigError(
+            f"Configuration field '{label}' contains invalid path characters: {rel_path!r}"
+        )
+    if rel_path != rel_path.rstrip(" \t"):
+        raise ConfigError(
+            f"Configuration field '{label}' must not have trailing whitespace: {rel_path!r}"
+        )
 
     cleaned = rel_path.strip().replace("\\", "/")
     candidate_rel = Path(cleaned)
@@ -520,6 +559,13 @@ def _validate_relative_subdir(rel_path: str, *, label: str) -> str:
         raise ConfigError(
             f"Configuration field '{label}' must name a subdirectory, got: {rel_path!r}"
         )
+    for seg in stripped.split("/"):
+        if not seg:
+            continue
+        if seg in (".", "..") or seg.endswith(".") or seg != seg.rstrip(" \t"):
+            raise ConfigError(
+                f"Configuration field '{label}' contains an invalid path segment {seg!r}: {rel_path!r}"
+            )
     return stripped
 
 
@@ -857,14 +903,21 @@ def load_config(
         stream_keep_days=_get_positive_int(
             compact_tbl, "stream_keep_days", DEFAULT_STREAM_KEEP_DAYS, section="compact"
         ),
-        archive_subdir=_validate_relative_subdir(
-            _get_str(
-                compact_tbl,
-                "archive_subdir",
-                DEFAULT_COMPACT_ARCHIVE_SUBDIR,
-                section="compact",
-            ),
-            label="compact.archive_subdir",
+        archive_dir=(
+            _validate_relative_subdir(
+                compact_tbl["archive_dir"],
+                label="compact.archive_dir",
+            )
+            if "archive_dir" in compact_tbl
+            else DEFAULT_COMPACT_ARCHIVE_DIR
+        ),
+        archive_subdir=(
+            _validate_relative_subdir(
+                compact_tbl["archive_subdir"],
+                label="compact.archive_subdir",
+            )
+            if "archive_subdir" in compact_tbl
+            else ""
         ),
     )
 
@@ -978,9 +1031,13 @@ def render_default_config_toml(
     p = paths or VaultPaths()
     m = MindFiles()
     w = WikiFiles()
+    mind_rel = p.mind.strip().replace("\\", "/")
+    while mind_rel.startswith("./"):
+        mind_rel = mind_rel[2:]
+    mind_rel = mind_rel.strip("/") or "mind"
     protected_toml = ", ".join(
         _toml_quote(item)
-        for item in (f"{p.mind}/{m.profile}", f"{p.mind}/{m.decisions}")
+        for item in (f"{mind_rel}/{m.profile}", f"{mind_rel}/{m.decisions}")
     )
     return "\n".join(
         [
@@ -1051,7 +1108,8 @@ def render_default_config_toml(
             f"memory_max_chars = {DEFAULT_MEMORY_MAX_CHARS}",
             f"decisions_max_chars = {DEFAULT_DECISIONS_MAX_CHARS}",
             f"stream_keep_days = {DEFAULT_STREAM_KEEP_DAYS}",
-            f"archive_subdir = {_toml_quote(DEFAULT_COMPACT_ARCHIVE_SUBDIR)}",
+            "# Agent compaction archive directory (keeps manual user archives in paths.archive separate).",
+            f"archive_dir = {_toml_quote(f'{mind_rel}/archive')}",
             "",
             "[verify]",
             f"stale_days = {DEFAULT_VERIFY_STALE_DAYS}",

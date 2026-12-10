@@ -341,8 +341,13 @@ class TestHandoffAndRulesV04(unittest.TestCase):
             self.assertIn("from handoff aaaa1111", dec_text)
             self.assertNotIn("Ignored inside code fence", dec_text)
 
-            archive_text = (vault / "04-archive" / "compacted" / "handoff-archive.md").read_text(encoding="utf-8")
+            archive_text = (vault / "mind" / "archive" / "handoff-2026-12.md").read_text(encoding="utf-8")
             self.assertIn("## 2026-12-08 12:00 · claude · aaaa1111", archive_text)
+            self.assertEqual(
+                live_report.mind_results[0].archive_files,
+                ("mind/archive/handoff-2026-12.md",),
+            )
+            self.assertFalse((vault / "04-archive").exists())
 
             # Re-running compact is 100% idempotent (zero duplicate decisions).
             again = compact_vault(cfg, dry_run=False, now=t3)

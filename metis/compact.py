@@ -41,6 +41,12 @@ _ENTRY_MARKER_RE = re.compile(r"<!--\s*metis-entry:([0-9a-f]{12}(?:#\d+)?)\s*-->
 _DECISION_MARKER_RE = re.compile(r"<!--\s*metis-decision:([0-9a-f]{12})\s*-->")
 _STREAM_CHUNK_MARKER_RE = re.compile(r"<!--\s*metis-stream-chunk:([0-9a-f]{12})\s*-->")
 _STREAM_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})(?=$|[-_. ])")
+_ENTRY_FULL_DATE_RE = re.compile(r"(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)")
+_ENTRY_YEAR_MONTH_RE = re.compile(r"(?<!\d)(\d{4})-(\d{2})(?!\d|-\d)")
+_ENTRY_META_DATE_RE = re.compile(
+    r"^\s*(?:[-*]\s+)?date:\s*(\d{4})-(\d{2})(?:-(\d{2}))?(?!\d|-\d)",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -59,11 +65,13 @@ class MindCompactResult:
     kept_chars: int = 0
     max_entries: int = 0
     max_chars: int = 0
+    archive_files: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "file": self.file,
             "archive_file": self.archive_file,
+            "archive_files": list(self.archive_files),
             "total_entries": self.total_entries,
             "archived_entries": self.archived_entries,
             "kept_entries": self.kept_entries,
@@ -358,6 +366,69 @@ def _promote_handoff_decisions(
     return len(new_lines)
 
 
+def _extract_entry_month(entry: str, fallback_today: date) -> str:
+    """Extract `YYYY-MM` from an entry's header or metadata `date:` line, else `fallback_today`."""
+    first_line = entry.split("\n", 1)[0]
+    for match in _ENTRY_FULL_DATE_RE.finditer(first_line):
+        y, mo, d = int(match.group(1)), int(match.group(2)), int(match.group(3))
+        if 1900 <= y <= 2100:
+            try:
+                date(y, mo, d)
+            except ValueError:
+                continue
+            return f"{y:04d}-{mo:02d}"
+
+    for match in _ENTRY_YEAR_MONTH_RE.finditer(first_line):
+        y, mo = int(match.group(1)), int(match.group(2))
+        if 1900 <= y <= 2100 and 1 <= mo <= 12:
+            return f"{y:04d}-{mo:02d}"
+
+    lines = entry.split("\n")
+    fence_indents = fence_indent_mask(lines)
+    for idx, line in enumerate(lines):
+        if idx == 0 or fence_indents[idx] >= 0:
+            continue
+        match = _ENTRY_META_DATE_RE.match(line)
+        if not match:
+            continue
+        y, mo = int(match.group(1)), int(match.group(2))
+        if not (1900 <= y <= 2100):
+            continue
+        if match.group(3) is not None:
+            try:
+                date(y, mo, int(match.group(3)))
+            except ValueError:
+                continue
+        elif not (1 <= mo <= 12):
+            continue
+        return f"{y:04d}-{mo:02d}"
+
+    return fallback_today.strftime("%Y-%m")
+
+
+def _validate_archive_target_file(
+    guard: PrivacyGuard,
+    archive_file: Path,
+    root: Path,
+) -> str:
+    """Validate a monthly archive target path fail-closed before calling `rel_posix`."""
+    if archive_file.is_symlink():
+        raise ValueError(f"Compaction archive file cannot be a symlink: {archive_file.name}")
+    if (
+        guard.is_private_path(archive_file)
+        or guard.is_hidden_path(archive_file)
+        or not guard.is_within_vault(archive_file)
+    ):
+        raise ValueError(
+            f"Compaction archive path resolves inside a private, hidden, or external path: {archive_file.name}"
+        )
+    archive_rel = rel_posix(archive_file, root)
+    if archive_file.exists():
+        if archive_file.is_dir() or guard.is_private_file(archive_file):
+            raise ValueError(f"Compaction archive file is private or invalid: {archive_rel}")
+    return archive_rel
+
+
 def _compact_single_mind_file(
     config: VaultConfig,
     guard: PrivacyGuard,
@@ -378,16 +449,14 @@ def _compact_single_mind_file(
 
     root = config.vault_root.resolve()
     source_rel = rel_posix(source_file, root)
-    archive_file = config.compact_archive_dir / f"{source_file.stem}-archive.md"
-    archive_rel = rel_posix(archive_file, root)
-
-    if guard.is_private_path(archive_file) or guard.is_hidden_path(archive_file):
+    archive_dir = config.compact_archive_dir
+    if guard.is_private_path(archive_dir) or guard.is_hidden_path(archive_dir):
         raise ValueError(
-            f"Compaction archive path resolves inside a private or hidden path: {archive_rel}"
+            f"Compaction archive path resolves inside a private or hidden path: {rel_posix(archive_dir, root)}"
         )
-    if archive_file.exists() or archive_file.is_symlink():
-        if archive_file.is_dir() or guard.is_private_file(archive_file):
-            raise ValueError(f"Compaction archive file is private or invalid: {archive_rel}")
+
+    effective_today = today if today is not None else datetime.now(timezone.utc).date()
+    fallback_month = effective_today.strftime("%Y-%m")
 
     raw_text = source_file.read_text(encoding="utf-8-sig")
     raw_normalized = raw_text.replace("\r\n", "\n").replace("\r", "\n")
@@ -408,9 +477,12 @@ def _compact_single_mind_file(
             overflow_count += 1
 
     if overflow_count == 0:
+        default_archive_file = archive_dir / f"{source_file.stem}-{fallback_month}.md"
+        default_archive_rel = _validate_archive_target_file(guard, default_archive_file, root)
         return MindCompactResult(
             file=source_rel,
-            archive_file=archive_rel,
+            archive_file=default_archive_rel,
+            archive_files=(),
             total_entries=total,
             archived_entries=0,
             kept_entries=total,
@@ -427,45 +499,48 @@ def _compact_single_mind_file(
     updated_main = _render_mind_document(parsed, overflow_count)
     kept_chars = len(updated_main)
 
-    existing_archive_text = ""
-    if archive_file.exists():
-        existing_archive_text = (
-            archive_file.read_text(encoding="utf-8-sig")
-            .replace("\r\n", "\n")
-            .replace("\r", "\n")
-        )
-
-    existing_markers = set(_ENTRY_MARKER_RE.findall(existing_archive_text))
-    new_blocks: list[str] = []
-    new_fingerprints: list[str] = []
-    already_archived = 0
-    batch_counts: dict[str, int] = {}
-
+    buckets: dict[str, list[str]] = {}
     for entry in overflow:
-        occ = batch_counts.get(entry, 0) + 1
-        batch_counts[entry] = occ
-        fp = _entry_fingerprint(entry, occ)
-        if fp in existing_markers:
-            already_archived += 1
-            continue
-        existing_markers.add(fp)
-        new_fingerprints.append(fp)
-        new_blocks.append(f"<!-- metis-entry:{fp} -->\n{entry}")
+        month_str = _extract_entry_month(entry, effective_today)
+        buckets.setdefault(month_str, []).append(entry)
 
-    promoted_decisions = 0
-    if promote_decisions and overflow:
-        if dry_run:
-            promoted_decisions = _promote_handoff_decisions(
-                config,
-                guard,
-                overflow,
-                dry_run=True,
-                today=today or datetime.now(timezone.utc).date(),
+    targeted_archive_rels: list[str] = []
+    pending_writes: list[tuple[Path, str, list[str]]] = []
+    total_new_blocks = 0
+    already_archived = 0
+
+    for month_str in sorted(buckets.keys()):
+        month_archive_file = archive_dir / f"{source_file.stem}-{month_str}.md"
+        month_archive_rel = _validate_archive_target_file(guard, month_archive_file, root)
+
+        targeted_archive_rels.append(month_archive_rel)
+
+        existing_archive_text = ""
+        if month_archive_file.exists():
+            existing_archive_text = (
+                month_archive_file.read_text(encoding="utf-8-sig")
+                .replace("\r\n", "\n")
+                .replace("\r", "\n")
             )
 
-    if not dry_run:
-        # Step 1 (crash-safe): write and verify archive file FIRST.
+        existing_markers = set(_ENTRY_MARKER_RE.findall(existing_archive_text))
+        new_blocks: list[str] = []
+        new_fingerprints: list[str] = []
+        batch_counts: dict[str, int] = {}
+
+        for entry in buckets[month_str]:
+            occ = batch_counts.get(entry, 0) + 1
+            batch_counts[entry] = occ
+            fp = _entry_fingerprint(entry, occ)
+            if fp in existing_markers:
+                already_archived += 1
+                continue
+            existing_markers.add(fp)
+            new_fingerprints.append(fp)
+            new_blocks.append(f"<!-- metis-entry:{fp} -->\n{entry}")
+
         if new_blocks:
+            total_new_blocks += len(new_blocks)
             if existing_archive_text.strip():
                 updated_archive = (
                     existing_archive_text.rstrip("\n")
@@ -475,16 +550,31 @@ def _compact_single_mind_file(
                 )
             else:
                 updated_archive = (
-                    f"# Archive — {source_rel}\n\n"
+                    f"# Archive — {source_rel} ({month_str})\n\n"
                     + "\n\n".join(new_blocks)
                     + "\n"
                 )
-            atomic_write_text(archive_file, updated_archive)
-            verified_text = archive_file.read_text(encoding="utf-8")
+            pending_writes.append((month_archive_file, updated_archive, new_fingerprints))
+
+    promoted_decisions = 0
+    if promote_decisions and overflow and dry_run:
+        promoted_decisions = _promote_handoff_decisions(
+            config,
+            guard,
+            overflow,
+            dry_run=True,
+            today=effective_today,
+        )
+
+    if not dry_run:
+        # Step 1 (crash-safe): write and verify ALL targeted monthly archive files FIRST.
+        for month_archive_file, updated_archive, new_fingerprints in pending_writes:
+            atomic_write_text(month_archive_file, updated_archive)
+            verified_text = month_archive_file.read_text(encoding="utf-8")
             verified_markers = set(_ENTRY_MARKER_RE.findall(verified_text))
             missing = [fp for fp in new_fingerprints if fp not in verified_markers]
             if missing:
-                raise OSError(f"Failed to verify archived entries in {archive_file}: {missing}")
+                raise OSError(f"Failed to verify archived entries in {month_archive_file}: {missing}")
 
         # Step 1b: promote unique decisions from archived handoff cards before trimming handoff.md.
         if promote_decisions and overflow:
@@ -493,17 +583,19 @@ def _compact_single_mind_file(
                 guard,
                 overflow,
                 dry_run=False,
-                today=today or datetime.now(timezone.utc).date(),
+                today=effective_today,
             )
 
         # Step 2: only after archive (and decision promotion) succeeds, rewrite trimmed main file atomically.
         atomic_write_text(source_file, updated_main)
 
+    archive_files_tuple = tuple(sorted(targeted_archive_rels))
     return MindCompactResult(
         file=source_rel,
-        archive_file=archive_rel,
+        archive_file=archive_files_tuple[-1],
+        archive_files=archive_files_tuple,
         total_entries=total,
-        archived_entries=len(new_blocks),
+        archived_entries=total_new_blocks,
         kept_entries=kept_count,
         already_archived=already_archived,
         changed=True,
@@ -542,6 +634,7 @@ def _compact_stream_files(
 
     root = config.vault_root.resolve()
     stream_dir_resolved = stream_dir.resolve()
+    compact_archive_resolved = config.compact_archive_dir.resolve()
     cutoff = today - timedelta(days=config.compact.stream_keep_days)
     # Preserve full relative `paths.stream` path under compact_archive_dir (no flattening).
     stream_rel_dir = Path(rel_posix(stream_dir_resolved, root))
@@ -551,6 +644,12 @@ def _compact_stream_files(
     kept: list[str] = []
 
     for stream_file in guard.iter_public_markdown(stream_dir):
+        try:
+            stream_file_resolved = stream_file.resolve()
+        except OSError:
+            continue
+        if stream_file_resolved.is_relative_to(compact_archive_resolved):
+            continue
         rel_src = rel_posix(stream_file, root)
         file_date = _extract_stream_file_date(stream_file.name)
         if file_date is None or file_date >= cutoff:
@@ -653,9 +752,20 @@ def compact_vault(
         raise ValueError(
             "Configured compact archive directory resolves private, hidden, or outside vault."
         )
+    if (archive_dir.exists() or archive_dir.is_symlink()) and (
+        archive_dir.is_symlink() or not archive_dir.is_dir()
+    ):
+        raise ValueError(
+            "Configured compact archive directory must be a real directory, not a file or symlink."
+        )
 
     root = config.vault_root.resolve()
-    today = (now if now is not None else datetime.now(timezone.utc)).date()
+    if now is None:
+        today = datetime.now(timezone.utc).date()
+    elif now.tzinfo is not None:
+        today = now.astimezone(timezone.utc).date()
+    else:
+        today = now.replace(tzinfo=timezone.utc).date()
 
     mind_specs = (
         (
