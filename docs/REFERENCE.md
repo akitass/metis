@@ -154,6 +154,7 @@ rules = "rules.md"
 handoff = "handoff.md"
 
 [wiki_files]
+# Set index = "" to disable wiki index catalog checks.
 index = "index.md"
 
 [privacy]

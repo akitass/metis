@@ -1846,6 +1846,176 @@ class TestHooks(unittest.TestCase):
             tiny_ctx = build_session_context(cfg, max_tokens=70)
             self.assertLessEqual(estimate_tokens(tiny_ctx), 75)
 
+    def test_session_start_treats_empty_template_mind_files_as_empty_and_redistributes_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            _write(vault / CONFIG_FILENAME, '[vault]\nname = "BudgetVault"\n')
+
+            long_rules = "# User Rules\n" + "\n".join(
+                f"- Rule {i:02d}: keep outputs concise and strictly verified across platforms."
+                for i in range(1, 25)
+            )
+            long_profile = "# User Profile\n" + "\n".join(
+                f"- Trait {i:02d}: prefers grounded engineering trade-offs over filler."
+                for i in range(1, 25)
+            )
+            _write(vault / "mind" / "rules.md", long_rules + "\n")
+            _write(vault / "mind" / "profile.md", long_profile + "\n")
+
+            # Baseline with memory/state/handoff absent on disk.
+            cfg = load_config(vault, require_file=True)
+            fixed_now = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+            ctx_absent = build_session_context(cfg, max_tokens=260, now=fixed_now)
+
+            # Create starter template files containing only headings + single/multi-line HTML comments.
+            _write(
+                vault / "mind" / "memory.md",
+                "---\nupdated: 2026-12-10\n---\n"
+                "# Long-Term Memory\n\n"
+                "<!-- Distilled, token-bounded facts live here. -->\n\n"
+                "## Core Facts\n"
+                "<!--\nMulti-line placeholder comment.\n-->\n",
+            )
+            _write(
+                vault / "mind" / "state.md",
+                "# Active State <!-- inline comment -->\n\n### Pending\n",
+            )
+            _write(
+                vault / "mind" / "handoff.md",
+                "# Session Handoff\n\n<!-- One card per session -->\n",
+            )
+
+            ctx_templates = build_session_context(cfg, max_tokens=260, now=fixed_now)
+            self.assertNotIn("## Long-Term Memory", ctx_templates)
+            self.assertNotIn("## Active State", ctx_templates)
+            self.assertNotIn("## Session Handoff", ctx_templates)
+            # Identical budget distribution as when the empty template files do not exist at all.
+            self.assertEqual(ctx_templates, ctx_absent)
+
+            # Once real content is added to memory.md, it IS included and reduces rules' share under tight budget.
+            _write(
+                vault / "mind" / "memory.md",
+                "# Long-Term Memory\n\n<!-- Distilled facts -->\n- Real durable fact: stdlib only.\n",
+            )
+            ctx_populated = build_session_context(cfg, max_tokens=260, now=fixed_now)
+            self.assertIn("## Long-Term Memory", ctx_populated)
+            self.assertIn("Real durable fact: stdlib only.", ctx_populated)
+            rules_block_template = ctx_templates.split("## User Rules\n", 1)[1].split("\n\n## ", 1)[0]
+            rules_block_populated = ctx_populated.split("## User Rules\n", 1)[1].split("\n\n## ", 1)[0]
+            self.assertGreater(len(rules_block_template), len(rules_block_populated))
+
+            # Non-heading content like `#obsidian-tag` or text beside an HTML comment is NOT stripped as empty.
+            _write(vault / "mind" / "state.md", "# Active State\n<!-- note --> #focus-now\n")
+            ctx_tag = build_session_context(cfg, max_tokens=600, now=fixed_now)
+            self.assertIn("## Active State", ctx_tag)
+            self.assertIn("#focus-now", ctx_tag)
+
+            # Scoped rules file that leaves only comments/headings after project filtering is omitted cleanly.
+            _write(
+                vault / "mind" / "rules.md",
+                "# User Rules\n<!-- template hint -->\n- [scope: other] Only for other project.\n",
+            )
+            ctx_filtered_empty = build_session_context(
+                cfg, max_tokens=600, now=fixed_now, active_project="metis"
+            )
+            self.assertNotIn("## User Rules", ctx_filtered_empty)
+
+    def test_session_start_sorts_handoff_cards_newest_first_regardless_of_file_order(self) -> None:
+        from metis.handoff import HandoffCard
+        from metis.hooks import _sort_handoff_cards_newest_first
+
+        card_old = "## 2026-12-08 09:15 · codex · old00001\n- Oldest session work.\n"
+        card_mid = "## 2026-12-09 14:30 · antigravity · mid00002\n- Middle session work.\n"
+        card_new = "## 2026-12-10 18:45 · claude · new00003\n- Most recent session work.\n"
+        card_bad_ts = "## 2026-99-99 99:99 · manual · bad00004\n- Unparseable date card.\n"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            _write(vault / CONFIG_FILENAME, '[vault]\nname = "HandoffOrder"\n')
+            cfg = load_config(vault, require_file=True)
+            fixed_now = datetime(2026, 12, 10, 19, 0, tzinfo=timezone.utc)
+
+            # 1) Prepended newest-at-top order in file: must keep newest first (not reverse it!).
+            _write(
+                vault / "mind" / "handoff.md",
+                "# Session Handoff\n\n" + "\n".join([card_new, card_mid, card_old]),
+            )
+            ctx_top = build_session_context(cfg, max_tokens=800, now=fixed_now)
+            self.assertLess(ctx_top.index("new00003"), ctx_top.index("mid00002"))
+            self.assertLess(ctx_top.index("mid00002"), ctx_top.index("old00001"))
+
+            # 2) Appended oldest-at-top order in file: must still put newest first.
+            _write(
+                vault / "mind" / "handoff.md",
+                "# Session Handoff\n\n" + "\n".join([card_old, card_mid, card_new]),
+            )
+            ctx_bottom = build_session_context(cfg, max_tokens=800, now=fixed_now)
+            self.assertLess(ctx_bottom.index("new00003"), ctx_bottom.index("mid00002"))
+            self.assertLess(ctx_bottom.index("mid00002"), ctx_bottom.index("old00001"))
+
+            # 3) Mixed/out-of-order + unparseable timestamp: dated newest->oldest, undated/invalid last.
+            _write(
+                vault / "mind" / "handoff.md",
+                "# Session Handoff\n\n" + "\n".join([card_bad_ts, card_mid, card_new, card_old]),
+            )
+            ctx_mixed = build_session_context(cfg, max_tokens=800, now=fixed_now)
+            self.assertLess(ctx_mixed.index("new00003"), ctx_mixed.index("mid00002"))
+            self.assertLess(ctx_mixed.index("mid00002"), ctx_mixed.index("old00001"))
+            self.assertLess(ctx_mixed.index("old00001"), ctx_mixed.index("bad00004"))
+
+            # 4) Under a tight budget, newest card survives regardless of file order (top vs bottom).
+            for label, cards_order in (
+                ("top", [card_new, card_mid, card_old]),
+                ("bottom", [card_old, card_mid, card_new]),
+                ("middle", [card_old, card_new, card_mid]),
+            ):
+                _write(
+                    vault / "mind" / "handoff.md",
+                    "# Session Handoff\n\n" + "\n".join(cards_order),
+                )
+                tight = build_session_context(cfg, max_tokens=95, now=fixed_now)
+                self.assertIn("new00003", tight, f"Newest card missing for order={label}")
+                self.assertNotIn("old00001", tight, f"Oldest card leaked first for order={label}")
+
+        # 5) Direct helper check with explicitly undated HandoffCard objects -> undated always last.
+        undated_1 = HandoffCard(
+            timestamp="",
+            label="notes",
+            session_id="und00001",
+            heading="## Undated Notes · notes · und00001",
+            body="- Keep last 1.",
+            raw="## Undated Notes · notes · und00001\n- Keep last 1.",
+        )
+        dated_older = HandoffCard(
+            timestamp="2026-12-09 08:00",
+            label="codex",
+            session_id="dat00001",
+            heading="## 2026-12-09 08:00 · codex · dat00001",
+            body="- Older.",
+            raw="## 2026-12-09 08:00 · codex · dat00001\n- Older.",
+        )
+        dated_newer = HandoffCard(
+            timestamp="2026-12-10 09:00",
+            label="claude",
+            session_id="dat00002",
+            heading="## 2026-12-10 09:00 · claude · dat00002",
+            body="- Newer.",
+            raw="## 2026-12-10 09:00 · claude · dat00002\n- Newer.",
+        )
+        undated_2 = HandoffCard(
+            timestamp="",
+            label="extra",
+            session_id="und00002",
+            heading="## Another Undated",
+            body="- Keep last 2.",
+            raw="## Another Undated\n- Keep last 2.",
+        )
+        ordered = _sort_handoff_cards_newest_first([undated_1, dated_older, undated_2, dated_newer])
+        self.assertEqual(
+            [c.session_id for c in ordered],
+            ["dat00002", "dat00001", "und00001", "und00002"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

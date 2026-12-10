@@ -629,10 +629,25 @@ def read_wiki_catalog(
 
     guard = PrivacyGuard(config)
     index_file = config.wiki_index_file
-    root = config.vault_root.resolve()
-    index_rel = _rel_posix(index_file, root)
     also_queries = _normalize_also_queries(also)
     note_lang = config.note_language.strip()
+
+    if index_file is None:
+        return SearchResponse(
+            strategy="wiki_index",
+            query=query,
+            max_tokens=budget,
+            tokens_used=0,
+            truncated=False,
+            total_matches=0,
+            catalog_path="",
+            catalog_text="",
+            also=also_queries,
+            note_language=note_lang,
+        )
+
+    root = config.vault_root.resolve()
+    index_rel = _rel_posix(index_file, root)
 
     text = guard.read_public_text(index_file) if index_file.is_file() else None
     if text is None or (not include_rejected and is_rejected_text(text)):
@@ -734,7 +749,7 @@ def retrieve(
     # Auto mode:
     # - Empty query on a small vault with an existing `wiki/index.md` -> lightweight catalog (0 DB).
     # - Non-empty query -> incremental SQLite FTS5 for accurate full-text + BM25 snippets.
-    if not has_query and config.wiki_index_file.is_file():
+    if not has_query and config.wiki_index_file is not None and config.wiki_index_file.is_file():
         guard = PrivacyGuard(config)
         public_count = sum(1 for _ in guard.iter_public_markdown())
         if public_count <= small_vault_threshold:

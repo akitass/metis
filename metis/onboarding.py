@@ -463,7 +463,11 @@ def render_vault_agents_markdown(
         proposals_file=config.mind_files.proposals,
         rules_file=config.mind_files.rules,
         handoff_file=config.mind_files.handoff,
-        wiki_index_file=f"{config.paths.wiki}/{config.wiki_files.index}",
+        wiki_index_file=(
+            f"{config.paths.wiki}/{config.wiki_files.index}"
+            if config.wiki_files.index.strip()
+            else f"{config.paths.wiki}/"
+        ),
     )
 
 
@@ -521,7 +525,7 @@ def _render_starter_files(
         root / "AGENTS.md": agents_md,
         root / "CLAUDE.md": claude_md,
     }
-    if scaffold:
+    if scaffold and config.wiki_index_file is not None:
         starters[config.wiki_index_file] = "# Wiki Index\n\n<!-- Catalog of compiled wiki pages. -->\n"
     return starters
 

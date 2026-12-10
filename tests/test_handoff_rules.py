@@ -314,9 +314,10 @@ class TestHandoffAndRulesV04(unittest.TestCase):
             self.assertEqual([c.session_id for c in cards_after_fence], ["aaaa1111", "bbbb2222"])
             self.assertNotIn("\n## Details\n", cfg.handoff_file.read_text(encoding="utf-8-sig"))
 
-            # SessionStart orders newest handoff card (`bbbb2222` / last card) first under tight budget.
+            # SessionStart orders newest handoff card (`aaaa1111`, updated at 12:00 > `bbbb2222` at 11:00)
+            # first under tight budget regardless of file position.
             ctx_handoff = build_session_context(cfg, max_tokens=120)
-            self.assertIn("bbbb2222", ctx_handoff)
+            self.assertIn("aaaa1111", ctx_handoff)
 
             # Dry-run reports 2 promoted decisions (`Use SQL.` + `Storage`, deduping `Keep stdlib only.`) with zero writes!
             dry_report = compact_vault(cfg, dry_run=True, now=t3)

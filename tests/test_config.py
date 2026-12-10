@@ -371,6 +371,37 @@ class TestConfig(unittest.TestCase):
                 ["mind/profile.md", "mind/memory.md"],
             )
 
+    def test_optional_wiki_index_allows_empty_and_preserves_default(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            vault.mkdir()
+
+            # Default remains "index.md" when omitted.
+            cfg_default = load_config(vault)
+            self.assertEqual(cfg_default.wiki_files.index, "index.md")
+            self.assertEqual(cfg_default.wiki_index_file, (vault / "wiki" / "index.md").resolve())
+
+            # Explicit empty or whitespace-only string disables wiki index.
+            for raw_val in ('""', '"   "'):
+                (vault / CONFIG_FILENAME).write_text(
+                    f"[wiki_files]\nindex = {raw_val}\n",
+                    encoding="utf-8",
+                )
+                cfg_disabled = load_config(vault, require_file=True)
+                self.assertEqual(cfg_disabled.wiki_files.index, "")
+                self.assertIsNone(cfg_disabled.wiki_index_file)
+
+            # Non-string, traversal, or directory-only values are still rejected.
+            for bad_toml in (
+                "[wiki_files]\nindex = false\n",
+                "[wiki_files]\nindex = 123\n",
+                '[wiki_files]\nindex = "../../outside.md"\n',
+                '[wiki_files]\nindex = "."\n',
+            ):
+                (vault / CONFIG_FILENAME).write_text(bad_toml, encoding="utf-8")
+                with self.assertRaises(ConfigError, msg=f"Should reject: {bad_toml}"):
+                    load_config(vault, require_file=True)
+
 
 if __name__ == "__main__":
     unittest.main()

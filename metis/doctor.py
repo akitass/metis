@@ -1601,7 +1601,9 @@ def format_doctor_report(report: DoctorReport) -> str:
     for link in lr.broken_links:
         lines.append(f"     * {link.source}:{link.line} -> {link.raw}")
     wi = lr.wiki_index
-    if not wi.index_exists and wi.wiki_page_count > 0:
+    if wi.disabled:
+        lines.append("   - wiki index: disabled")
+    elif not wi.index_exists and wi.wiki_page_count > 0:
         lines.append(
             f"   - wiki index: MISSING ({wi.index_path}; {wi.wiki_page_count} pages unindexed)"
         )

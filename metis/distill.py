@@ -266,7 +266,11 @@ def collect_distill_bundle(
         truncated=truncated_bundle,
         items=tuple(items),
         skipped_unchanged=skipped_unchanged,
-        existing_wiki_index=_safe_snapshot(config.wiki_index_file, 600),
+        existing_wiki_index=(
+            _safe_snapshot(config.wiki_index_file, 600)
+            if config.wiki_index_file is not None
+            else ""
+        ),
         existing_memory=_safe_snapshot(config.memory_file, 600),
         existing_state=_safe_snapshot(config.state_file, 400),
         pending_proposals_count=len(_count_pending_proposals(guard)),
@@ -457,14 +461,20 @@ def render_distill_prompt(bundle: DistillBundle, config: VaultConfig) -> str:
     """Render a thin, English distillation packet for any CLI agent harness."""
     root = config.vault_root.resolve()
     wiki_rel = _rel_posix(config.wiki_dir, root)
-    wiki_index_rel = _rel_posix(config.wiki_index_file, root)
+    wiki_index_rel = (
+        _rel_posix(config.wiki_index_file, root)
+        if config.wiki_index_file is not None
+        else ""
+    )
     memory_rel = _rel_posix(config.memory_file, root)
     state_rel = _rel_posix(config.state_file, root)
     archive_rel = _rel_posix(config.archive_dir, root)
     proposals_rel = _rel_posix(config.proposals_file, root)
     protected_list = config.protected_files
 
-    allowed_targets = [f"`{wiki_rel}/` pages + `{wiki_index_rel}`"]
+    allowed_targets = [
+        f"`{wiki_rel}/` pages + `{wiki_index_rel}`" if wiki_index_rel else f"`{wiki_rel}/` pages"
+    ]
     if not is_protected_distill_target(config, config.memory_file):
         allowed_targets.append(f"concise `{memory_rel}`")
     if not is_protected_distill_target(config, config.state_file):
@@ -503,7 +513,7 @@ def render_distill_prompt(bundle: DistillBundle, config: VaultConfig) -> str:
         f"- Proposals awaiting user approval: {bundle.pending_proposals_count}",
     ]
 
-    if bundle.existing_wiki_index:
+    if bundle.existing_wiki_index and wiki_index_rel:
         lines.extend(["", f"## Current `{wiki_index_rel}`", bundle.existing_wiki_index])
     if bundle.existing_memory:
         lines.extend(["", f"## Current `{memory_rel}`", bundle.existing_memory])

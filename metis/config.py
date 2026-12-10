@@ -308,12 +308,19 @@ class VaultConfig:
         )
 
     @property
-    def wiki_index_file(self) -> Path:
-        return _resolve_within_root(
+    def wiki_index_file(self) -> Path | None:
+        if not self.wiki_files.index.strip():
+            return None
+        resolved = _resolve_within_root(
             self.vault_root,
             f"{self.paths.wiki}/{self.wiki_files.index}",
             label="wiki_files.index",
         )
+        if resolved == self.wiki_dir:
+            raise ConfigError(
+                "Configuration field 'wiki_files.index' must name a file inside 'paths.wiki' or be empty to disable."
+            )
+        return resolved
 
     @property
     def private_paths(self) -> tuple[Path, ...]:
@@ -653,7 +660,7 @@ def load_config(
 
     defaults_wiki = WikiFiles()
     wiki_files = WikiFiles(
-        index=_get_str(wiki_tbl, "index", defaults_wiki.index, section="wiki_files"),
+        index=_get_optional_str(wiki_tbl, "index", defaults_wiki.index, section="wiki_files"),
     )
 
     exclude_paths = _get_str_list(privacy_tbl, "exclude_paths", (), section="privacy")
@@ -906,6 +913,7 @@ def render_default_config_toml(
             f"handoff = {_toml_quote(m.handoff)}",
             "",
             "[wiki_files]",
+            '# Set index = "" to disable wiki index catalog checks.',
             f"index = {_toml_quote(w.index)}",
             "",
             "[privacy]",

@@ -51,9 +51,12 @@ class WikiIndexDrift:
     wiki_page_count: int
     missing_from_index: tuple[str, ...] = ()
     stale_in_index: tuple[str, ...] = ()
+    disabled: bool = False
 
     @property
     def has_drift(self) -> bool:
+        if self.disabled:
+            return False
         if not self.index_exists and self.wiki_page_count > 0:
             return True
         return bool(self.missing_from_index or self.stale_in_index)
@@ -117,6 +120,7 @@ class LintReport:
                 for item in self.broken_links
             ],
             "wiki_index": {
+                "disabled": self.wiki_index.disabled,
                 "index_path": self.wiki_index.index_path,
                 "index_exists": self.wiki_index.index_exists,
                 "wiki_page_count": self.wiki_index.wiki_page_count,
@@ -309,9 +313,17 @@ def _extract_index_targets(index_text: str) -> list[str]:
 def _check_wiki_index(guard: PrivacyGuard) -> WikiIndexDrift:
     """Compare public pages in `wiki_dir` against references in `wiki/index.md`."""
     cfg = guard.config
+    index_file = cfg.wiki_index_file
+    if index_file is None:
+        return WikiIndexDrift(
+            index_path="",
+            index_exists=False,
+            wiki_page_count=0,
+            disabled=True,
+        )
+
     root = cfg.vault_root.resolve()
     wiki_dir = cfg.wiki_dir
-    index_file = cfg.wiki_index_file
     index_rel = _rel_posix(index_file, root)
     wiki_dir_rel = _rel_posix(wiki_dir, root)
 
@@ -452,7 +464,9 @@ def format_lint_report(report: LintReport) -> str:
         lines.append(f"  - {link.source}:{link.line} -> {link.raw}")
 
     wi = report.wiki_index
-    if not wi.index_exists and wi.wiki_page_count > 0:
+    if wi.disabled:
+        lines.append("Wiki index: disabled")
+    elif not wi.index_exists and wi.wiki_page_count > 0:
         lines.append(
             f"Wiki index drift: MISSING ({wi.index_path} not found; {wi.wiki_page_count} wiki pages unindexed)"
         )

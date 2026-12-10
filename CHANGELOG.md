@@ -2,6 +2,17 @@
 
 All notable changes to Metis are documented in this file.
 
+## [0.6.6] - 2026-12-10
+
+### Fixed
+- **Optional wiki index catalog (`[wiki_files].index = ""`, `metis/config.py`, `metis/lint.py`, `metis/doctor.py`):**
+  - Allowed `[wiki_files].index = ""` to explicitly disable the wiki index catalog while keeping `"index.md"` as the default (`VaultConfig.wiki_index_file` returns `None` when disabled).
+  - `_check_wiki_index` now skips catalog drift checks when disabled (`disabled = True`, `has_drift = False`), `metis doctor` reports `wiki index: disabled` with zero issues, and `distill`, `onboarding`, `schedule`, and `search` safely handle a disabled wiki index.
+- **Empty template `mind/` files ignored in `SessionStart` budget (`metis/hooks.py`):**
+  - `_read_mind_body` and `build_session_context` now treat `mind/` files whose body is empty after stripping HTML comments (`<!-- ... -->`) and standalone Markdown headings (`# ...`) as empty so untouched starter templates (such as `mind/memory.md`) do not consume token-budget share that should be redistributed to populated sections.
+- **Chronological `SessionStart` handoff ordering (`metis/hooks.py`):**
+  - Replaced blind `reversed(cards)` in `build_session_context` with newest-first sorting by the `YYYY-MM-DD HH:MM` timestamp in each handoff card header (keeping undated or unparseable cards last), ensuring the most recent session always appears first regardless of whether cards are prepended, appended, or updated in place.
+
 ## [0.6.5] - 2026-12-10
 
 ### Added

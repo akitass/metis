@@ -225,6 +225,47 @@ class TestLint(unittest.TestCase):
                 rc_broken = cli_main(["lint", "--vault", str(vault)])
             self.assertEqual(rc_broken, 1)
 
+    def test_disabled_wiki_index_skips_catalog_check_and_downstream_calls(self) -> None:
+        from metis.distill import collect_distill_bundle, render_distill_prompt
+        from metis.schedule import generate_schedule_template
+        from metis.search import retrieve
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            _write(vault / CONFIG_FILENAME, '[wiki_files]\nindex = ""\n')
+            _write(vault / "wiki" / "orphan-one.md", "# Orphan One\nReal wiki content.\n")
+            _write(vault / "wiki" / "orphan-two.md", "# Orphan Two\nSee [[orphan-one]].\n")
+
+            cfg = load_config(vault, require_file=True)
+            self.assertIsNone(cfg.wiki_index_file)
+
+            report = run_lint(cfg)
+            self.assertFalse(report.has_issues)
+            self.assertTrue(report.wiki_index.disabled)
+            self.assertFalse(report.wiki_index.has_drift)
+            self.assertEqual(report.wiki_index.index_path, "")
+            self.assertFalse(report.wiki_index.index_exists)
+            self.assertEqual(report.wiki_index.missing_from_index, ())
+            self.assertEqual(report.wiki_index.stale_in_index, ())
+            self.assertIn("Wiki index: disabled", format_lint_report(report))
+
+            payload = report.to_dict()
+            self.assertTrue(payload["ok"])
+            self.assertTrue(payload["wiki_index"]["disabled"])
+            self.assertFalse(payload["wiki_index"]["has_drift"])
+
+            # Downstream helpers handle disabled wiki_index_file without crashing.
+            cat = retrieve(cfg, mode="index")
+            self.assertEqual(cat.total_matches, 0)
+            self.assertEqual(cat.catalog_path, "")
+            bundle = collect_distill_bundle(cfg)
+            self.assertEqual(bundle.existing_wiki_index, "")
+            prompt = render_distill_prompt(bundle, cfg)
+            self.assertIn("`wiki/` pages", prompt)
+            sched = generate_schedule_template(cfg, fmt="hermes")
+            self.assertIn("`wiki/`", sched.template)
+            self.assertNotIn("index.md", sched.template)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -192,14 +192,20 @@ def _build_hermes_schedule(
     inbox_rel = rel_posix(config.inbox_dir, vault_root)
     stream_rel = rel_posix(config.stream_dir, vault_root)
     wiki_rel = rel_posix(config.wiki_dir, vault_root)
-    wiki_index_rel = rel_posix(config.wiki_index_file, vault_root)
+    wiki_index_rel = (
+        rel_posix(config.wiki_index_file, vault_root)
+        if config.wiki_index_file is not None
+        else ""
+    )
     memory_rel = rel_posix(config.memory_file, vault_root)
     state_rel = rel_posix(config.state_file, vault_root)
     profile_rel = rel_posix(config.profile_file, vault_root)
     decisions_rel = rel_posix(config.decisions_file, vault_root)
     proposals_rel = rel_posix(config.proposals_file, vault_root)
 
-    direct_targets = [f"`{wiki_rel}/` (+ `{wiki_index_rel}`)"]
+    direct_targets = [
+        f"`{wiki_rel}/` (+ `{wiki_index_rel}`)" if wiki_index_rel else f"`{wiki_rel}/`"
+    ]
     if not is_protected_distill_target(config, config.memory_file):
         direct_targets.append(f"`{memory_rel}`")
     if not is_protected_distill_target(config, config.state_file):

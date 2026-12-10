@@ -55,7 +55,7 @@ def _snapshot_tree(root: Path) -> dict[str, tuple[str, int, str]]:
 
 class TestDoctorExportsAndTemplate(unittest.TestCase):
     def test_public_exports_and_version_0_3_0(self) -> None:
-        self.assertEqual(metis.__version__, "0.6.5")
+        self.assertEqual(metis.__version__, "0.6.6")
         self.assertIs(metis.ConfigAudit, ConfigAudit)
         self.assertIs(metis.DoctorReport, DoctorReport)
         self.assertIs(metis.HookAdapterAudit, HookAdapterAudit)
@@ -752,6 +752,35 @@ class TestDoctor(unittest.TestCase):
                 self.assertTrue(any("disabled (enabled: false)" in w for w in r_hooks.warnings))
                 self.assertTrue(any("matcher/hooks wrapper" in e for e in r_hooks.hooks["antigravity"].issues))
                 self.assertTrue(any("Invalid 'hooks' section" in e for e in r_hooks.hooks["claude"].issues))
+
+    def test_doctor_reports_disabled_wiki_index_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            state_dir = Path(tmp) / "state"
+            _write(
+                vault / CONFIG_FILENAME,
+                '[vault]\nname = "NoIndexVault"\n[wiki_files]\nindex = ""\n',
+            )
+            _write(vault / "wiki" / "topic-a.md", "# Topic A\nStandalone wiki note.\n")
+            _write(vault / "wiki" / "topic-b.md", "# Topic B\nReferences [[topic-a]].\n")
+
+            with mock.patch.dict(os.environ, {STATE_DIR_ENV_VAR: str(state_dir)}):
+                cfg = load_config(vault, require_file=True)
+                report = run_doctor(cfg, probe_python=False)
+                self.assertFalse(report.has_issues)
+                self.assertEqual(report.errors, ())
+                self.assertTrue(report.lint.wiki_index.disabled)
+                self.assertFalse(report.lint.wiki_index.has_drift)
+
+                formatted = format_doctor_report(report)
+                self.assertIn("Metis Doctor [OK]", formatted)
+                self.assertIn("wiki index: disabled", formatted)
+
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    rc = cli_main(["doctor", "--vault", str(vault), "--strict", "--no-python-probe"])
+                self.assertEqual(rc, 0)
+                self.assertIn("wiki index: disabled", out.getvalue())
 
 
 if __name__ == "__main__":

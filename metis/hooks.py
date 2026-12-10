@@ -56,6 +56,7 @@ from metis.checkpoints import (
 from metis.config import VaultConfig, find_vault_root
 from metis.frontmatter import is_rejected_frontmatter, parse_frontmatter
 from metis.handoff import (
+    HandoffCard,
     detect_active_project,
     extract_rule_scopes,
     filter_rules_for_project,
@@ -78,6 +79,9 @@ STOP_GATE_STATE_FILENAME = "stop-gate-state.json"
 _DEVICE_SLUG_RE = re.compile(r"[^a-zA-Z0-9_-]+")
 _WHITESPACE_RE = re.compile(r"\s+")
 _OFF_THE_RECORD_RE = re.compile(r"\boff[\s-]+the[\s-]+record\b", re.IGNORECASE)
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_MD_HEADING_LINE_RE = re.compile(r"^[ \t]*#{1,6}(?:[ \t]+.*|[ \t]*)$")
+_HANDOFF_TIMESTAMP_RE = re.compile(r"(?<!\d)(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})(?!\d)")
 _OPEN_TASK_STATUS_ORDER = {status: idx for idx, status in enumerate(OPEN_TASK_STATUSES)}
 _MAX_GATE_SESSIONS = 64
 
@@ -125,6 +129,45 @@ def resolve_vault_from_hook_payload(
     )
 
 
+def _strip_mind_template_boilerplate(body: str) -> str:
+    """Strip HTML comments and standalone Markdown headings to detect empty template files."""
+    without_comments = _HTML_COMMENT_RE.sub("", body)
+    meaningful_lines = [
+        line
+        for line in without_comments.splitlines()
+        if line.strip() and not _MD_HEADING_LINE_RE.match(line)
+    ]
+    return "\n".join(meaningful_lines).strip()
+
+
+def _parse_handoff_card_timestamp(card: HandoffCard) -> datetime | None:
+    """Extract a `YYYY-MM-DD HH:MM` timestamp from a handoff card header, or None if missing/invalid."""
+    for raw in (card.heading, card.timestamp):
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        match = _HANDOFF_TIMESTAMP_RE.search(raw)
+        if not match:
+            continue
+        try:
+            return datetime.strptime(f"{match.group(1)} {match.group(2)}", "%Y-%m-%d %H:%M")
+        except ValueError:
+            continue
+    return None
+
+
+def _sort_handoff_cards_newest_first(cards: list[HandoffCard]) -> list[HandoffCard]:
+    """Order handoff cards newest-first by `YYYY-MM-DD HH:MM` header timestamp; undated cards last."""
+
+    def _sort_key(item: tuple[int, HandoffCard]) -> tuple[int, tuple[int, int, int, int, int], int]:
+        idx, card = item
+        ts = _parse_handoff_card_timestamp(card)
+        if ts is None:
+            return (1, (0, 0, 0, 0, 0), idx)
+        return (0, (-ts.year, -ts.month, -ts.day, -ts.hour, -ts.minute), idx)
+
+    return [card for _, card in sorted(enumerate(cards), key=_sort_key)]
+
+
 def _read_mind_body(guard: PrivacyGuard, path: Path) -> str:
     if not path.is_file():
         return ""
@@ -134,7 +177,10 @@ def _read_mind_body(guard: PrivacyGuard, path: Path) -> str:
     fm = parse_frontmatter(text)
     if is_rejected_frontmatter(fm.data):
         return ""
-    return fm.body.strip()
+    body = fm.body.strip()
+    if not body or not _strip_mind_template_boilerplate(body):
+        return ""
+    return body
 
 
 def _build_open_tasks_section(config: VaultConfig, guard: PrivacyGuard) -> str:
@@ -264,11 +310,15 @@ def build_session_context(
         body = _read_mind_body(guard, file_path)
         if is_rules and body:
             body = filter_rules_for_project(body, active_project)
+            if not _strip_mind_template_boilerplate(body):
+                body = ""
         elif file_path == config.handoff_file and body:
             cards = parse_handoff_cards(body)
             if cards:
-                # Present newest session cards first so budget truncation keeps the most recent work.
-                body = "\n\n".join(card.raw for card in reversed(cards))
+                # Present newest session cards first by header timestamp so budget truncation
+                # always keeps the most recent session regardless of file insertion order.
+                ordered_cards = _sort_handoff_cards_newest_first(cards)
+                body = "\n\n".join(card.raw for card in ordered_cards)
         if body:
             loaded.append((title, body, weight))
 
