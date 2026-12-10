@@ -2,6 +2,14 @@
 
 All notable changes to Metis are documented in this file.
 
+## [0.6.9] - 2026-12-10
+
+### Fixed
+- **Chronological oldest-first selection in `metis compact` (`metis/compact.py`):**
+  - Replaced blind positional prefix slicing (`entries[:overflow_count]`) with chronological oldest-first entry selection based on entry timestamps (`YYYY-MM-DD[ HH:MM[:SS]]` / `YYYY-MM` in entry headers or unfenced `date:` metadata lines, with stable document-order tie-breaking for equal or undated entries).
+  - Reverse-chronological files such as `mind/handoff.md` (newest card at the top) now archive their oldest cards instead of their newest cards under both `*_max_entries` and `*_max_chars` caps while preserving the original order of kept active entries (keeping at least 1 newest entry).
+  - Updated `_render_mind_document` to remove arbitrary archived entry indices with clean single blank-line separation while keeping monthly bucketing (`mind/archive/<stem>-YYYY-MM.md`), `**Decision:**` promotion, `<!-- metis-entry:<12-hex> -->` idempotency, `metis doctor`, `--dry-run`, and `--json` fully consistent.
+
 ## [0.6.8] - 2026-12-10
 
 ### Changed

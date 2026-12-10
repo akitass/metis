@@ -12,7 +12,12 @@ from pathlib import Path
 from unittest import mock
 
 from metis.__main__ import main as cli_main
-from metis.compact import _extract_entry_month, compact_vault, format_compact_report
+from metis.compact import (
+    _extract_entry_month,
+    _extract_entry_timestamp,
+    compact_vault,
+    format_compact_report,
+)
 from metis.config import CONFIG_FILENAME, load_config
 
 
@@ -984,6 +989,509 @@ class TestCompact(unittest.TestCase):
             dec_text = cfg_rec.decisions_file.read_text(encoding="utf-8")
             self.assertEqual(dec_text.count("Keep monthly archives."), 1)
             self.assertEqual(dec_text.count("Isolate mind/archive."), 1)
+
+    def test_extract_entry_timestamp_formats_validation_and_fences(self) -> None:
+        self.assertEqual(
+            _extract_entry_timestamp("## 2026-12-08 14:30 · claude · abcd1234"),
+            (2026, 12, 8, 14, 30, 0),
+        )
+        self.assertEqual(
+            _extract_entry_timestamp("## 2026-12-08T14:30:45Z"),
+            (2026, 12, 8, 14, 30, 45),
+        )
+        self.assertEqual(
+            _extract_entry_timestamp("- [2026-12-08 09:15] Completed"),
+            (2026, 12, 8, 9, 15, 0),
+        )
+        self.assertEqual(
+            _extract_entry_timestamp("- [2026-11-01] Date-only bullet"),
+            (2026, 11, 1, 0, 0, 0),
+        )
+        self.assertEqual(
+            _extract_entry_timestamp("## 2026-09 Monthly Notes"),
+            (2026, 9, 0, 0, 0, 0),
+        )
+        # Earlier invalid date does not block a later valid date on first_line.
+        self.assertEqual(
+            _extract_entry_timestamp("## 2026-02-31 bad vs 2026-12-08 07:05 good"),
+            (2026, 12, 8, 7, 5, 0),
+        )
+        # Invalid attached time keeps valid date with (0, 0, 0) time.
+        self.assertEqual(
+            _extract_entry_timestamp("## 2026-12-08 25:99 invalid time"),
+            (2026, 12, 8, 0, 0, 0),
+        )
+        # Unfenced metadata date lines with and without time.
+        self.assertEqual(
+            _extract_entry_timestamp("## Undated heading\n  Date: 2026-08-19T14:30:15\n- Body"),
+            (2026, 8, 19, 14, 30, 15),
+        )
+        self.assertEqual(
+            _extract_entry_timestamp("- Undated bullet\n  - date: 2026-07\n  detail"),
+            (2026, 7, 0, 0, 0, 0),
+        )
+        # Fenced metadata, arbitrary prose dates, and out-of-range/invalid dates return None.
+        for bad in (
+            "- Undated bullet\n  Remember 2021-04-12 in prose.",
+            "## Undated\n```yaml\ndate: 2020-01-15 10:00\n```\n",
+            "## 2026-02-31 12:00 Invalid calendar",
+            "## 1899-12-31 Too old",
+            "## 2101-01-01 Too far",
+        ):
+            self.assertIsNone(_extract_entry_timestamp(bad), f"Expected None for {bad!r}")
+
+    def test_reverse_chronological_handoff_archives_oldest_first_for_entries_and_chars(self) -> None:
+        from metis.doctor import run_doctor
+
+        card_d = "\n".join(
+            [
+                "## 2026-12-10 16:00 · hermes · dddd4444",
+                "- **Decision (Active):** Keep newest active.",
+                "- Latest summary.",
+            ]
+        )
+        card_c = "\n".join(
+            [
+                "## 2026-12-03 09:30 · codex · cccc3333",
+                "- Mid-recent summary.",
+            ]
+        )
+        card_b = "\n".join(
+            [
+                "## 2026-11-28 18:00 · claude · bbbb2222",
+                "- **Decision (MonthSplit):** Route each card to its own month.",
+                "- November later card.",
+            ]
+        )
+        card_a = "\n".join(
+            [
+                "## 2026-11-10 08:00 · claude · aaaa1111",
+                "- **Decision:** Archive oldest cards first.",
+                "- November earlier card.",
+            ]
+        )
+        reverse_handoff = f"# Session Handoff\n\n{card_d}\n\n{card_c}\n\n{card_b}\n\n{card_a}\n"
+        expected_kept = f"# Session Handoff\n\n{card_d}\n\n{card_c}\n"
+        now = datetime(2026, 12, 12, 10, 0, tzinfo=timezone.utc)
+
+        for mode_label, config_body in (
+            ("entries", "[compact]\nhandoff_max_entries = 2\nhandoff_max_chars = 0\n"),
+            (
+                "chars",
+                f"[compact]\nhandoff_max_entries = 10\nhandoff_max_chars = {len(expected_kept)}\n",
+            ),
+        ):
+            with self.subTest(mode=mode_label), tempfile.TemporaryDirectory() as tmp:
+                vault = Path(tmp) / "vault"
+                _write(vault / CONFIG_FILENAME, config_body)
+                _write(vault / "mind" / "handoff.md", reverse_handoff)
+                cfg = load_config(vault, require_file=True)
+
+                # Doctor + CLI --dry-run --json parity before live compaction.
+                doc_before = run_doctor(cfg, probe_python=False, now=now)
+                self.assertTrue(doc_before.memory_hygiene.needs_compact)
+                self.assertEqual(
+                    doc_before.memory_hygiene.mind_overflows,
+                    ({"file": "mind/handoff.md", "total_entries": 4, "overflow_entries": 2},),
+                )
+
+                buf_dry = io.StringIO()
+                with redirect_stdout(buf_dry):
+                    rc_dry = cli_main(["compact", "--vault", str(vault), "--strict", "--dry-run", "--json"])
+                self.assertEqual(rc_dry, 0)
+                dry_json = json.loads(buf_dry.getvalue())
+                self.assertEqual(dry_json["total_archived_entries"], 2)
+                self.assertEqual(dry_json["total_promoted_decisions"], 2)
+                h_dry = next(r for r in dry_json["mind_results"] if r["file"] == "mind/handoff.md")
+                self.assertEqual(h_dry["kept_entries"], 2)
+                self.assertEqual(h_dry["archive_files"], ["mind/archive/handoff-2026-11.md"])
+                self.assertFalse((vault / "mind" / "archive").exists())
+                self.assertFalse((vault / "mind" / "decisions.md").exists())
+
+                # Live CLI --json run archives oldest 2 cards (aaaa1111 then bbbb2222) and keeps newest 2 in original order.
+                buf_live = io.StringIO()
+                with redirect_stdout(buf_live):
+                    rc_live = cli_main(["compact", "--vault", str(vault), "--strict", "--json"])
+                self.assertEqual(rc_live, 0)
+                live_json = json.loads(buf_live.getvalue())
+                self.assertEqual(live_json["total_archived_entries"], 2)
+                self.assertEqual(live_json["total_promoted_decisions"], 2)
+
+                kept_text = cfg.handoff_file.read_text(encoding="utf-8")
+                self.assertEqual(kept_text, expected_kept)
+                self.assertLess(kept_text.index("dddd4444"), kept_text.index("cccc3333"))
+
+                arch_text = (vault / "mind" / "archive" / "handoff-2026-11.md").read_text(encoding="utf-8")
+                self.assertIn("aaaa1111", arch_text)
+                self.assertIn("bbbb2222", arch_text)
+                self.assertNotIn("cccc3333", arch_text)
+                self.assertNotIn("dddd4444", arch_text)
+                self.assertLess(arch_text.index("aaaa1111"), arch_text.index("bbbb2222"))
+
+                dec_text = cfg.decisions_file.read_text(encoding="utf-8")
+                self.assertIn("Archive oldest cards first.", dec_text)
+                self.assertIn("Route each card to its own month.", dec_text)
+                self.assertNotIn("Keep newest active.", dec_text)
+                self.assertLess(
+                    dec_text.index("Archive oldest cards first."),
+                    dec_text.index("Route each card to its own month."),
+                )
+
+                # Doctor and repeat run confirm 100% parity & idempotency.
+                doc_after = run_doctor(cfg, probe_python=False, now=now)
+                self.assertFalse(doc_after.memory_hygiene.needs_compact)
+                self.assertEqual(doc_after.memory_hygiene.mind_overflows, ())
+                repeat = compact_vault(cfg, now=now)
+                self.assertEqual(repeat.total_archived_entries, 0)
+                self.assertEqual(repeat.total_promoted_decisions, 0)
+                self.assertFalse(any(r.changed for r in repeat.mind_results))
+
+    def test_chronological_decisions_archives_oldest_first_under_entries_and_chars(self) -> None:
+        entries = [
+            "## 2026-09-01 ADR-1\nOldest September decision.",
+            "## 2026-10-12 ADR-2\nSecond October decision.",
+            "## 2026-11-05 ADR-3\nThird November decision.",
+            "## 2026-12-01 ADR-4\nNewest December decision.",
+        ]
+        decisions_doc = "# Decisions\n\n" + "\n\n".join(entries) + "\n"
+        expected_kept = "# Decisions\n\n" + "\n\n".join(entries[2:]) + "\n"
+
+        for mode_label, config_body in (
+            ("entries", "[compact]\ndecisions_max_entries = 2\ndecisions_max_chars = 0\n"),
+            (
+                "chars",
+                f"[compact]\ndecisions_max_entries = 10\ndecisions_max_chars = {len(expected_kept)}\n",
+            ),
+        ):
+            with self.subTest(mode=mode_label), tempfile.TemporaryDirectory() as tmp:
+                vault = Path(tmp) / "vault"
+                _write(vault / CONFIG_FILENAME, config_body)
+                _write(vault / "mind" / "decisions.md", decisions_doc)
+                cfg = load_config(vault, require_file=True)
+
+                rep = compact_vault(cfg, now=datetime(2026, 12, 15, tzinfo=timezone.utc))
+                res = next(r for r in rep.mind_results if r.file == "mind/decisions.md")
+                self.assertTrue(res.changed)
+                self.assertEqual(res.archived_entries, 2)
+                self.assertEqual(res.kept_entries, 2)
+                self.assertEqual(
+                    res.archive_files,
+                    ("mind/archive/decisions-2026-09.md", "mind/archive/decisions-2026-10.md"),
+                )
+                self.assertEqual(cfg.decisions_file.read_text(encoding="utf-8"), expected_kept)
+                self.assertIn(
+                    "ADR-1",
+                    (vault / "mind" / "archive" / "decisions-2026-09.md").read_text(encoding="utf-8"),
+                )
+                self.assertIn(
+                    "ADR-2",
+                    (vault / "mind" / "archive" / "decisions-2026-10.md").read_text(encoding="utf-8"),
+                )
+
+    def test_scrambled_dates_and_same_day_timestamps_archive_oldest_with_clean_spacing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            _write(
+                vault / CONFIG_FILENAME,
+                "[compact]\ndecisions_max_entries = 2\nhandoff_max_entries = 1\nstate_max_entries = 1\n",
+            )
+            # 1) Scrambled months (Nov, Sep, Dec, Oct) -> removes non-adjacent middle (Sep) & trailing (Oct)
+            #    while preserving clean blank-line separation between Nov and Dec.
+            _write(
+                vault / "mind" / "decisions.md",
+                "\n".join(
+                    [
+                        "# Decisions",
+                        "",
+                        "## 2026-11-15 Nov Entry",
+                        "Keep November.",
+                        "",
+                        "## 2026-09-03 Sep Entry",
+                        "Archive September first.",
+                        "",
+                        "## 2026-12-01 Dec Entry",
+                        "Keep December.",
+                        "",
+                        "## 2026-10-20 Oct Entry",
+                        "Archive October second.",
+                        "",
+                    ]
+                ),
+            )
+            # 2) Same-day HH:MM and YYYY-MM-DDTHH:MM:SS ordering in scrambled handoff cards.
+            _write(
+                vault / "mind" / "handoff.md",
+                "\n".join(
+                    [
+                        "# Session Handoff",
+                        "",
+                        "## 2026-12-08T18:30:00Z · hermes · eve33333",
+                        "- Evening ISO card.",
+                        "",
+                        "## 2026-12-08 09:00 · claude · mor11111",
+                        "- Morning card (oldest same-day).",
+                        "",
+                        "## 2026-12-08 14:15 · codex · aft22222",
+                        "- Afternoon card.",
+                        "",
+                    ]
+                ),
+            )
+            # 3) Scrambled unfenced `date:` metadata lines with same-day timestamps in state bullets.
+            _write(
+                vault / "mind" / "state.md",
+                "\n".join(
+                    [
+                        "# Active State",
+                        "",
+                        "- Latest task",
+                        "  date: 2026-12-05T18:00:00",
+                        "- Earliest task",
+                        "  date: 2026-12-05 09:00",
+                        "- Middle task",
+                        "  date: 2026-12-05 13:30",
+                        "",
+                    ]
+                ),
+            )
+
+            cfg = load_config(vault, require_file=True)
+            rep = compact_vault(cfg, now=datetime(2026, 12, 15, tzinfo=timezone.utc))
+            self.assertEqual(rep.total_archived_entries, 6)
+
+            dec_kept = cfg.decisions_file.read_text(encoding="utf-8")
+            self.assertEqual(
+                dec_kept,
+                "# Decisions\n\n## 2026-11-15 Nov Entry\nKeep November.\n\n## 2026-12-01 Dec Entry\nKeep December.\n",
+            )
+            self.assertNotIn("\n\n\n", dec_kept)
+            self.assertIn(
+                "Sep Entry",
+                (vault / "mind" / "archive" / "decisions-2026-09.md").read_text(encoding="utf-8"),
+            )
+            self.assertIn(
+                "Oct Entry",
+                (vault / "mind" / "archive" / "decisions-2026-10.md").read_text(encoding="utf-8"),
+            )
+
+            h_kept = cfg.handoff_file.read_text(encoding="utf-8")
+            self.assertIn("eve33333", h_kept)
+            self.assertNotIn("mor11111", h_kept)
+            self.assertNotIn("aft22222", h_kept)
+            h_arch = (vault / "mind" / "archive" / "handoff-2026-12.md").read_text(encoding="utf-8")
+            self.assertLess(h_arch.index("mor11111"), h_arch.index("aft22222"))
+
+            s_kept = cfg.state_file.read_text(encoding="utf-8")
+            self.assertIn("Latest task", s_kept)
+            self.assertNotIn("Earliest task", s_kept)
+            self.assertNotIn("Middle task", s_kept)
+            s_arch = (vault / "mind" / "archive" / "state-2026-12.md").read_text(encoding="utf-8")
+            self.assertLess(s_arch.index("Earliest task"), s_arch.index("Middle task"))
+
+    def test_mixed_dated_undated_tie_breaking_and_reverse_min_one_giant_newest_entry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            _write(
+                vault / CONFIG_FILENAME,
+                "\n".join(
+                    [
+                        "[compact]",
+                        "state_max_entries = 2",
+                        "memory_max_entries = 1",
+                        "decisions_max_entries = 2",
+                        "handoff_max_entries = 10",
+                        "handoff_max_chars = 120",
+                    ]
+                )
+                + "\n",
+            )
+            # 1) Mixed dated + undated: dated historical items archive oldest-first while timeless bullets stay active.
+            _write(
+                vault / "mind" / "state.md",
+                "\n".join(
+                    [
+                        "# Active State",
+                        "",
+                        "- Timeless active rule A",
+                        "- [2026-11-20] Dated historical B",
+                        "- [2026-10-05] Dated historical A",
+                        "- Timeless active rule B",
+                        "",
+                    ]
+                ),
+            )
+            # 2) Purely undated: backward-compatible top-down FIFO.
+            _write(
+                vault / "mind" / "memory.md",
+                "# Memory\n\n- Undated 1\n- Undated 2\n- Undated 3\n",
+            )
+            # 3) Equal-timestamp tie-breaking: first occurrence in file archives before later equal-timestamp entry.
+            _write(
+                vault / "mind" / "decisions.md",
+                "\n".join(
+                    [
+                        "# Decisions",
+                        "",
+                        "## 2026-11-01 First same-day",
+                        "One.",
+                        "",
+                        "## 2026-11-02 Newer day",
+                        "Two.",
+                        "",
+                        "## 2026-11-01 Second same-day",
+                        "Three.",
+                        "",
+                    ]
+                ),
+            )
+            # 4) Reverse-chronological min-1 newest entry preserved at TOP even when alone > handoff_max_chars.
+            giant_newest = "## 2026-12-10 15:00 · claude · new11111\n- Giant newest card: " + ("x" * 180)
+            small_older = "## 2026-12-01 09:00 · codex · old22222\n- Small older card."
+            _write(
+                vault / "mind" / "handoff.md",
+                f"# Session Handoff\n\n{giant_newest}\n\n{small_older}\n",
+            )
+
+            cfg = load_config(vault, require_file=True)
+            now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+            rep = compact_vault(cfg, now=now)
+
+            self.assertEqual(
+                cfg.state_file.read_text(encoding="utf-8"),
+                "# Active State\n\n- Timeless active rule A\n- Timeless active rule B\n",
+            )
+            self.assertIn(
+                "Dated historical A",
+                (vault / "mind" / "archive" / "state-2026-10.md").read_text(encoding="utf-8"),
+            )
+            self.assertIn(
+                "Dated historical B",
+                (vault / "mind" / "archive" / "state-2026-11.md").read_text(encoding="utf-8"),
+            )
+
+            self.assertEqual(
+                cfg.memory_file.read_text(encoding="utf-8"),
+                "# Memory\n\n- Undated 3\n",
+            )
+            mem_arch = (vault / "mind" / "archive" / "memory-2026-12.md").read_text(encoding="utf-8")
+            self.assertLess(mem_arch.index("Undated 1"), mem_arch.index("Undated 2"))
+
+            dec_kept = cfg.decisions_file.read_text(encoding="utf-8")
+            self.assertNotIn("First same-day", dec_kept)
+            self.assertIn("Newer day", dec_kept)
+            self.assertIn("Second same-day", dec_kept)
+            self.assertLess(dec_kept.index("Newer day"), dec_kept.index("Second same-day"))
+            self.assertIn(
+                "First same-day",
+                (vault / "mind" / "archive" / "decisions-2026-11.md").read_text(encoding="utf-8"),
+            )
+
+            h_res = next(r for r in rep.mind_results if r.file == "mind/handoff.md")
+            self.assertTrue(h_res.changed)
+            self.assertEqual(h_res.archived_entries, 1)
+            self.assertEqual(h_res.kept_entries, 1)
+            self.assertGreater(h_res.kept_chars, 120)
+            self.assertEqual(
+                cfg.handoff_file.read_text(encoding="utf-8"),
+                f"# Session Handoff\n\n{giant_newest}\n",
+            )
+            h_arch = (vault / "mind" / "archive" / "handoff-2026-12.md").read_text(encoding="utf-8")
+            self.assertIn("old22222", h_arch)
+            self.assertNotIn("new11111", h_arch)
+
+            # Repeat run stays 100% idempotent even though kept giant newest card exceeds handoff_max_chars.
+            again = compact_vault(cfg, now=now)
+            self.assertEqual(again.total_archived_entries, 0)
+            self.assertFalse(any(r.changed for r in again.mind_results))
+
+    def test_v069_bug_hunter_iso_offsets_header_ym_shadowing_quoted_bold_meta_and_malformed_seconds(
+        self,
+    ) -> None:
+        from metis.compact import _extract_entry_timestamp
+
+        # 1) ISO-8601 timezone offsets normalize to UTC (while space-separated ranges like 09:00-10:00 stay safe).
+        self.assertEqual(
+            _extract_entry_timestamp("## 2026-12-01T01:00:00+03:00 · claude · old11111"),
+            (2026, 11, 30, 22, 0, 0),
+        )
+        self.assertEqual(
+            _extract_entry_timestamp("## 2026-11-30T23:30:00Z · codex · new22222"),
+            (2026, 11, 30, 23, 30, 0),
+        )
+        self.assertEqual(
+            _extract_entry_timestamp("## 2026-12-08 09:00-10:00 Standup"),
+            (2026, 12, 8, 9, 0, 0),
+        )
+        # Single-digit hour parses cleanly; malformed 3-digit seconds do not backtrack into 09:30:00.
+        self.assertEqual(
+            _extract_entry_timestamp("## 2026-12-08 9:30 Morning note"),
+            (2026, 12, 8, 9, 30, 0),
+        )
+        self.assertEqual(
+            _extract_entry_timestamp("## 2026-12-08 09:30:451 Malformed seconds"),
+            (2026, 12, 8, 0, 0, 0),
+        )
+        # Quoted, bolded, and hyphen-suffixed `date:` metadata lines parse cleanly.
+        self.assertEqual(
+            _extract_entry_timestamp("- Item\n  - date: \"2025-01-10\""),
+            (2025, 1, 10, 0, 0, 0),
+        )
+        self.assertEqual(
+            _extract_entry_timestamp("- Item\n  - **Date:** 2026-11-02 14:30"),
+            (2026, 11, 2, 14, 30, 0),
+        )
+        self.assertEqual(
+            _extract_entry_timestamp("- Item\n  date: 2026-12-08-01"),
+            (2026, 12, 8, 0, 0, 0),
+        )
+        # Header-only YYYY-MM does NOT shadow a more specific unfenced `date: YYYY-MM-DD`.
+        self.assertEqual(
+            _extract_entry_timestamp("## 2026-11 API Refactor\n  date: 2026-11-25\n- Newer."),
+            (2026, 11, 25, 0, 0, 0),
+        )
+
+        # End-to-end compaction verifies offset ordering, monthly UTC bucketing, header-YM override, and quoted date:.
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            _write(
+                vault / CONFIG_FILENAME,
+                "[compact]\nhandoff_max_entries = 1\ndecisions_max_entries = 1\nstate_max_entries = 1\n",
+            )
+            _write(
+                vault / "mind" / "handoff.md",
+                "# Handoff\n\n"
+                "## 2026-12-01T01:00:00+03:00 · claude · old11111\n- Older in UTC.\n\n"
+                "## 2026-11-30T23:30:00Z · codex · new22222\n- Newer in UTC.\n",
+            )
+            _write(
+                vault / "mind" / "decisions.md",
+                "# Decisions\n\n"
+                "## 2026-11 API Refactor\n  date: 2026-11-25\n- Newer Nov 25 decision.\n\n"
+                "## 2026-11-10 Hotfix\n- Older Nov 10 decision.\n",
+            )
+            _write(
+                vault / "mind" / "state.md",
+                "# State\n\n"
+                "- Historical 2025 item\n  - date: \"2025-01-10\"\n"
+                "- [2026-12-10] Current item\n",
+            )
+            cfg = load_config(vault, require_file=True)
+            rep = compact_vault(cfg, now=datetime(2026, 12, 15, tzinfo=timezone.utc))
+
+            # Handoff: old11111 (2026-11-30 22:00 UTC) archived to 2026-11; new22222 kept!
+            h_res = next(r for r in rep.mind_results if r.file == "mind/handoff.md")
+            self.assertEqual(h_res.archive_files, ("mind/archive/handoff-2026-11.md",))
+            self.assertIn("new22222", cfg.handoff_file.read_text(encoding="utf-8"))
+            self.assertNotIn("old11111", cfg.handoff_file.read_text(encoding="utf-8"))
+
+            # Decisions: Nov 10 archived, Nov 25 (with YYYY-MM header + full date:) kept!
+            self.assertIn("API Refactor", cfg.decisions_file.read_text(encoding="utf-8"))
+            self.assertNotIn("Hotfix", cfg.decisions_file.read_text(encoding="utf-8"))
+
+            # State: quoted 2025-01-10 archived to 2025-01, 2026-12-10 kept!
+            self.assertIn("Current item", cfg.state_file.read_text(encoding="utf-8"))
+            self.assertNotIn("Historical 2025", cfg.state_file.read_text(encoding="utf-8"))
+            self.assertTrue((vault / "mind" / "archive" / "state-2025-01.md").is_file())
 
 
 if __name__ == "__main__":

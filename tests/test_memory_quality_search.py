@@ -438,7 +438,7 @@ class TestCrossLanguageSearchAndPersonAliases(unittest.TestCase):
 
     def test_template_migration_doc_and_version_boundary(self) -> None:
         repo_root = Path(__file__).resolve().parent.parent
-        self.assertEqual(metis.__version__, "0.6.8")
+        self.assertEqual(metis.__version__, "0.6.9")
         self.assertTrue((repo_root / "docs" / "MIGRATION.md").is_file())
 
         with tempfile.TemporaryDirectory() as tmp:

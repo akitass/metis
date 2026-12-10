@@ -319,30 +319,31 @@ class TestHandoffAndRulesV04(unittest.TestCase):
             ctx_handoff = build_session_context(cfg, max_tokens=120)
             self.assertIn("aaaa1111", ctx_handoff)
 
-            # Dry-run reports 2 promoted decisions (`Use SQL.` + `Storage`, deduping `Keep stdlib only.`) with zero writes!
+            # Dry-run archives older card `bbbb2222` (11:00), keeping newer `aaaa1111` (12:00),
+            # and reports 1 promoted decision (`Use clean spacing.`) with zero writes!
             dry_report = compact_vault(cfg, dry_run=True, now=t3)
             self.assertEqual(dry_report.total_archived_entries, 1)
-            self.assertEqual(dry_report.total_promoted_decisions, 2)
-            self.assertNotIn("checkpoints.jsonl", cfg.decisions_file.read_text(encoding="utf-8"))
+            self.assertEqual(dry_report.total_promoted_decisions, 1)
+            self.assertNotIn("Use clean spacing.", cfg.decisions_file.read_text(encoding="utf-8"))
             self.assertEqual(len(parse_handoff_cards(cfg.handoff_file.read_text(encoding="utf-8"))), 2)
 
-            # Live compact archives oldest card (aaaa1111), promotes both unique decisions, keeps bbbb2222.
+            # Live compact archives older card (bbbb2222 at 11:00), promotes its UI decision,
+            # and keeps newer card (aaaa1111 at 12:00) active in mind/handoff.md.
             live_report = compact_vault(cfg, dry_run=False, now=t3)
             self.assertEqual(live_report.total_archived_entries, 1)
-            self.assertEqual(live_report.total_promoted_decisions, 2)
+            self.assertEqual(live_report.total_promoted_decisions, 1)
 
             remaining_cards = parse_handoff_cards(cfg.handoff_file.read_text(encoding="utf-8"))
-            self.assertEqual([c.session_id for c in remaining_cards], ["bbbb2222"])
+            self.assertEqual([c.session_id for c in remaining_cards], ["aaaa1111"])
 
             dec_text = cfg.decisions_file.read_text(encoding="utf-8")
-            self.assertEqual(dec_text.lower().count("keep stdlib only"), 1)
-            self.assertIn("**Decision:** Use SQL.", dec_text)
-            self.assertIn("**Decision (Storage):** Store checkpoints in stream/checkpoints.jsonl.", dec_text)
-            self.assertIn("from handoff aaaa1111", dec_text)
-            self.assertNotIn("Ignored inside code fence", dec_text)
+            self.assertIn("**Decision (UI):** Use clean spacing.", dec_text)
+            self.assertIn("from handoff bbbb2222", dec_text)
+            self.assertNotIn("checkpoints.jsonl", dec_text)
 
             archive_text = (vault / "mind" / "archive" / "handoff-2026-12.md").read_text(encoding="utf-8")
-            self.assertIn("## 2026-12-08 12:00 · claude · aaaa1111", archive_text)
+            self.assertIn("## 2026-12-08 11:00 · codex · bbbb2222", archive_text)
+            self.assertNotIn("## 2026-12-08 12:00 · claude · aaaa1111", archive_text)
             self.assertEqual(
                 live_report.mind_results[0].archive_files,
                 ("mind/archive/handoff-2026-12.md",),
@@ -354,6 +355,48 @@ class TestHandoffAndRulesV04(unittest.TestCase):
             self.assertEqual(again.total_archived_entries, 0)
             self.assertEqual(again.total_promoted_decisions, 0)
             self.assertEqual(cfg.decisions_file.read_text(encoding="utf-8"), dec_text)
+
+            # Add a newer third session card `cccc3333` at t4 (13:00): compact now archives `aaaa1111` (12:00),
+            # promoting `Use SQL.` + `Storage`, deduping `Keep stdlib only.` (count == 1), and ignoring fenced decisions.
+            t4 = datetime(2026, 12, 8, 13, 0, tzinfo=timezone.utc)
+            upsert_handoff_card(
+                cfg,
+                session_id="cccc3333-third-session",
+                label="hermes",
+                body="- Active follow-up session.\n",
+                now=t4,
+            )
+
+            dry_report_t4 = compact_vault(cfg, dry_run=True, now=t4)
+            self.assertEqual(dry_report_t4.total_archived_entries, 1)
+            self.assertEqual(dry_report_t4.total_promoted_decisions, 2)
+            self.assertNotIn("checkpoints.jsonl", cfg.decisions_file.read_text(encoding="utf-8"))
+            self.assertEqual(len(parse_handoff_cards(cfg.handoff_file.read_text(encoding="utf-8"))), 2)
+
+            live_report_t4 = compact_vault(cfg, dry_run=False, now=t4)
+            self.assertEqual(live_report_t4.total_archived_entries, 1)
+            self.assertEqual(live_report_t4.total_promoted_decisions, 2)
+
+            remaining_cards_t4 = parse_handoff_cards(cfg.handoff_file.read_text(encoding="utf-8"))
+            self.assertEqual([c.session_id for c in remaining_cards_t4], ["cccc3333"])
+
+            dec_text_t4 = cfg.decisions_file.read_text(encoding="utf-8")
+            self.assertEqual(dec_text_t4.lower().count("keep stdlib only"), 1)
+            self.assertIn("**Decision (UI):** Use clean spacing.", dec_text_t4)
+            self.assertIn("**Decision:** Use SQL.", dec_text_t4)
+            self.assertIn("**Decision (Storage):** Store checkpoints in stream/checkpoints.jsonl.", dec_text_t4)
+            self.assertIn("from handoff aaaa1111", dec_text_t4)
+            self.assertNotIn("Ignored inside code fence", dec_text_t4)
+
+            archive_text_t4 = (vault / "mind" / "archive" / "handoff-2026-12.md").read_text(encoding="utf-8")
+            self.assertIn("## 2026-12-08 11:00 · codex · bbbb2222", archive_text_t4)
+            self.assertIn("## 2026-12-08 12:00 · claude · aaaa1111", archive_text_t4)
+            self.assertLess(archive_text_t4.index("bbbb2222"), archive_text_t4.index("aaaa1111"))
+
+            again_t4 = compact_vault(cfg, dry_run=False, now=t4)
+            self.assertEqual(again_t4.total_archived_entries, 0)
+            self.assertEqual(again_t4.total_promoted_decisions, 0)
+            self.assertEqual(cfg.decisions_file.read_text(encoding="utf-8"), dec_text_t4)
 
     def test_v03_backward_compatibility_and_init_adopt_support(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -41,10 +42,17 @@ _ENTRY_MARKER_RE = re.compile(r"<!--\s*metis-entry:([0-9a-f]{12}(?:#\d+)?)\s*-->
 _DECISION_MARKER_RE = re.compile(r"<!--\s*metis-decision:([0-9a-f]{12})\s*-->")
 _STREAM_CHUNK_MARKER_RE = re.compile(r"<!--\s*metis-stream-chunk:([0-9a-f]{12})\s*-->")
 _STREAM_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})(?=$|[-_. ])")
-_ENTRY_FULL_DATE_RE = re.compile(r"(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)")
+_ENTRY_FULL_DATE_RE = re.compile(
+    r"(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)"
+    r"(?:(\s+|[Tt])(\d{1,2}):(\d{2})(?:(?::(\d{2}))(?!\d)|(?!:\d|\d))"
+    r"(?:\s*([Zz]|[+-]\d{2}:?\d{2})(?!\d))?)?"
+)
 _ENTRY_YEAR_MONTH_RE = re.compile(r"(?<!\d)(\d{4})-(\d{2})(?!\d|-\d)")
 _ENTRY_META_DATE_RE = re.compile(
-    r"^\s*(?:[-*]\s+)?date:\s*(\d{4})-(\d{2})(?:-(\d{2}))?(?!\d|-\d)",
+    r"""^\s*(?:[-*]\s+)?(?:\*\*)?date(?::\*\*|\*\*:|:)\s*(["']?)"""
+    r"""(\d{4})-(\d{2})"""
+    r"""(?:(?:-(\d{2})(?!\d)(?:(\s+|[Tt])(\d{1,2}):(\d{2})(?:(?::(\d{2}))(?!\d)|(?!:\d|\d))(?:\s*([Zz]|[+-]\d{2}:?\d{2})(?!\d))?)?)|(?!\d|-\d))"""
+    r"""\1""",
     re.IGNORECASE,
 )
 
@@ -164,7 +172,7 @@ def _parse_mind_document(text: str) -> _ParsedMindDoc:
             while trimmed_end > start and not body_lines[trimmed_end - 1].strip():
                 trimmed_end -= 1
             entries.append("\n".join(body_lines[start:trimmed_end]))
-            spans.append((start, end))
+            spans.append((start, trimmed_end))
         return _ParsedMindDoc(
             fm_lines=fm_lines,
             body_lines=body_lines,
@@ -235,12 +243,12 @@ def _parse_mind_document(text: str) -> _ParsedMindDoc:
     )
 
 
-def _render_mind_document(parsed: _ParsedMindDoc, overflow_count: int) -> str:
-    """Remove only the exact line spans of the oldest `overflow_count` entries."""
+def _render_mind_document(parsed: _ParsedMindDoc, archive_indices: set[int]) -> str:
+    """Remove only the exact line spans of entries whose index is in `archive_indices`."""
     removed_indices: set[int] = set()
-    for start, end in parsed.spans[:overflow_count]:
-        for line_idx in range(start, end):
-            removed_indices.add(line_idx)
+    for idx, (start, end) in enumerate(parsed.spans):
+        if idx in archive_indices:
+            removed_indices.update(range(start, end))
 
     remaining_body: list[str] = []
     for idx, line in enumerate(parsed.body_lines):
@@ -248,7 +256,7 @@ def _render_mind_document(parsed: _ParsedMindDoc, overflow_count: int) -> str:
             continue
         remaining_body.append(line)
 
-    # Collapse runs of 3+ consecutive blank lines left by removed spans into 1 blank line.
+    # Collapse runs of 2+ consecutive blank lines left by removed spans into 1 blank line.
     cleaned_body: list[str] = []
     blank_run = 0
     for line in remaining_body:
@@ -366,9 +374,63 @@ def _promote_handoff_decisions(
     return len(new_lines)
 
 
-def _extract_entry_month(entry: str, fallback_today: date) -> str:
-    """Extract `YYYY-MM` from an entry's header or metadata `date:` line, else `fallback_today`."""
-    first_line = entry.split("\n", 1)[0]
+def _build_utc_timestamp(
+    year: int,
+    month: int,
+    day: int,
+    sep: str | None,
+    hour_str: str | None,
+    minute_str: str | None,
+    second_str: str | None,
+    tz_str: str | None,
+) -> tuple[int, int, int, int, int, int]:
+    """Validate optional HH:MM[:SS] + ISO timezone offset and normalize to a UTC tuple."""
+    if hour_str is None or minute_str is None:
+        return (year, month, day, 0, 0, 0)
+    hour = int(hour_str)
+    minute = int(minute_str)
+    second = int(second_str) if second_str is not None else 0
+    if not (0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= second <= 59):
+        return (year, month, day, 0, 0, 0)
+
+    if tz_str:
+        tz_clean = tz_str.strip()
+        if tz_clean.upper() == "Z":
+            return (year, month, day, hour, minute, second)
+        # Apply explicit ISO offsets without misinterpreting space-separated time ranges like `09:00-10:00`.
+        apply_offset = (
+            tz_clean.startswith("+")
+            or (sep is not None and sep.upper() == "T")
+            or second_str is not None
+        )
+        if apply_offset and len(tz_clean) in (5, 6) and tz_clean[0] in ("+", "-"):
+            digits = tz_clean[1:].replace(":", "")
+            if len(digits) == 4 and digits.isdigit():
+                tz_h, tz_m = int(digits[:2]), int(digits[2:])
+                if 0 <= tz_h <= 23 and 0 <= tz_m <= 59:
+                    sign = 1 if tz_clean[0] == "+" else -1
+                    offset = timezone(timedelta(hours=sign * tz_h, minutes=sign * tz_m))
+                    utc_dt = datetime(
+                        year, month, day, hour, minute, second, tzinfo=offset
+                    ).astimezone(timezone.utc)
+                    return (
+                        utc_dt.year,
+                        utc_dt.month,
+                        utc_dt.day,
+                        utc_dt.hour,
+                        utc_dt.minute,
+                        utc_dt.second,
+                    )
+
+    return (year, month, day, hour, minute, second)
+
+
+def _extract_entry_timestamp(entry: str) -> tuple[int, int, int, int, int, int] | None:
+    """Extract UTC `(year, month, day, hour, minute, second)` from a dated entry, or `None`."""
+    normalized = entry.replace("\r\n", "\n").replace("\r", "\n")
+    lines = normalized.split("\n")
+    first_line = lines[0] if lines else ""
+
     for match in _ENTRY_FULL_DATE_RE.finditer(first_line):
         y, mo, d = int(match.group(1)), int(match.group(2)), int(match.group(3))
         if 1900 <= y <= 2100:
@@ -376,14 +438,25 @@ def _extract_entry_month(entry: str, fallback_today: date) -> str:
                 date(y, mo, d)
             except ValueError:
                 continue
-            return f"{y:04d}-{mo:02d}"
+            return _build_utc_timestamp(
+                y,
+                mo,
+                d,
+                match.group(4),
+                match.group(5),
+                match.group(6),
+                match.group(7),
+                match.group(8),
+            )
 
+    header_ym: tuple[int, int, int, int, int, int] | None = None
     for match in _ENTRY_YEAR_MONTH_RE.finditer(first_line):
         y, mo = int(match.group(1)), int(match.group(2))
         if 1900 <= y <= 2100 and 1 <= mo <= 12:
-            return f"{y:04d}-{mo:02d}"
+            header_ym = (y, mo, 0, 0, 0, 0)
+            break
 
-    lines = entry.split("\n")
+    meta_ym: tuple[int, int, int, int, int, int] | None = None
     fence_indents = fence_indent_mask(lines)
     for idx, line in enumerate(lines):
         if idx == 0 or fence_indents[idx] >= 0:
@@ -391,19 +464,49 @@ def _extract_entry_month(entry: str, fallback_today: date) -> str:
         match = _ENTRY_META_DATE_RE.match(line)
         if not match:
             continue
-        y, mo = int(match.group(1)), int(match.group(2))
+        y, mo = int(match.group(2)), int(match.group(3))
         if not (1900 <= y <= 2100):
             continue
-        if match.group(3) is not None:
+        if match.group(4) is not None:
+            d = int(match.group(4))
             try:
-                date(y, mo, int(match.group(3)))
+                date(y, mo, d)
             except ValueError:
                 continue
-        elif not (1 <= mo <= 12):
-            continue
-        return f"{y:04d}-{mo:02d}"
+            return _build_utc_timestamp(
+                y,
+                mo,
+                d,
+                match.group(5),
+                match.group(6),
+                match.group(7),
+                match.group(8),
+                match.group(9),
+            )
+        if 1 <= mo <= 12 and meta_ym is None:
+            meta_ym = (y, mo, 0, 0, 0, 0)
 
+    return header_ym or meta_ym
+
+
+def _extract_entry_month(entry: str, fallback_today: date) -> str:
+    """Extract `YYYY-MM` from an entry's header or metadata `date:` line, else `fallback_today`."""
+    ts = _extract_entry_timestamp(entry)
+    if ts is not None:
+        return f"{ts[0]:04d}-{ts[1]:02d}"
     return fallback_today.strftime("%Y-%m")
+
+
+def _order_entry_indices_oldest_first(entries: Sequence[str]) -> list[int]:
+    """Return entry indices sorted oldest-first; undated entries stay after dated entries in original order."""
+
+    def _sort_key(idx: int) -> tuple[int, tuple[int, int, int, int, int, int], int]:
+        ts = _extract_entry_timestamp(entries[idx])
+        if ts is not None:
+            return (0, ts, idx)
+        return (1, (0, 0, 0, 0, 0, 0), idx)
+
+    return sorted(range(len(entries)), key=_sort_key)
 
 
 def _validate_archive_target_file(
@@ -464,14 +567,16 @@ def _compact_single_mind_file(
     parsed = _parse_mind_document(raw_normalized)
     total = len(parsed.entries)
 
+    ordered_oldest_first = _order_entry_indices_oldest_first(parsed.entries)
     overflow_count = max(0, total - max_entries)
     if max_chars > 0 and total > 1:
         while overflow_count < total - 1:
-            candidate_chars = (
-                current_chars
-                if overflow_count == 0
-                else len(_render_mind_document(parsed, overflow_count))
-            )
+            if overflow_count == 0:
+                candidate_chars = current_chars
+            else:
+                candidate_chars = len(
+                    _render_mind_document(parsed, set(ordered_oldest_first[:overflow_count]))
+                )
             if candidate_chars <= max_chars:
                 break
             overflow_count += 1
@@ -494,9 +599,11 @@ def _compact_single_mind_file(
             max_chars=max_chars,
         )
 
-    overflow = parsed.entries[:overflow_count]
+    overflow_indices = ordered_oldest_first[:overflow_count]
+    archive_index_set = set(overflow_indices)
+    overflow = [parsed.entries[i] for i in overflow_indices]
     kept_count = total - overflow_count
-    updated_main = _render_mind_document(parsed, overflow_count)
+    updated_main = _render_mind_document(parsed, archive_index_set)
     kept_chars = len(updated_main)
 
     buckets: dict[str, list[str]] = {}
