@@ -40,13 +40,13 @@ Two safety nets cover sessions that never reach a clean stop. Before Claude Code
 
 ### Option A — Let your AI agent set it up
 
-Open your vault folder (fresh or existing Obsidian vault) in your AI client and paste:
+Open your vault folder in your AI client (an empty folder, an existing Obsidian vault, or a vault that already runs Metis) and paste one sentence:
 
 ```text
-Install Metis from https://github.com/akitass/metis into this Obsidian vault.
-Follow the agent setup instructions in the README, show me a dry-run preview first
-if notes already exist, and verify the installation with `metis doctor --strict`.
+Read https://raw.githubusercontent.com/akitass/metis/main/INSTALL.md and set up (or upgrade) my Metis vault in this folder.
 ```
+
+[`INSTALL.md`](INSTALL.md) is a deterministic protocol for agents: it checks Python 3.11+, installs Metis, detects whether the folder is empty, an Obsidian vault (`metis init --adopt`), or an existing Metis vault (`metis upgrade`), shows a dry-run preview before writing, asks at most 3 onboarding questions in your language when your profile is empty, and finishes with `metis doctor --strict` and a setup receipt.
 
 <details>
 <summary><strong>Instructions for AI agents</strong></summary>
@@ -55,7 +55,7 @@ if notes already exist, and verify the installation with `metis doctor --strict`
 2. **Always pass `--non-interactive`** so setup never blocks waiting for terminal input.
 3. **Preview first** when adopting an existing vault:
    `metis init --vault <path> --adopt --dry-run --non-interactive --adapter <client>`
-   Show the preview and wait for confirmation before running without `--dry-run`. (Omit `--adopt` for a fresh vault.)
+   Show the preview and wait for confirmation before running without `--dry-run`. (Omit `--adopt` for a fresh vault.) For a vault that already has a Metis `config.toml`, use `metis upgrade --vault <path> --dry-run` instead, then run it without `--dry-run`.
 4. **Verify** with `metis doctor --vault <path> --strict --json` and confirm `"ok"` is `true`.
 5. **Sandboxed environments:** If a sandbox blocks writing `search.sqlite3` outside the vault during `init`/`setup`, Metis logs a non-fatal warning and auto-builds the index on the next `SessionStart` hook (or when the user runs `metis index --vault <path>`).
 
@@ -128,10 +128,16 @@ uv tool upgrade metis                                             # if installed
 pip install --upgrade git+https://github.com/akitass/metis.git    # if installed with pip
 
 metis --version                                                   # verify installed version
-metis setup --vault ~/my-vault --adapter <client>                 # refresh hooks after major updates
+metis upgrade --vault ~/my-vault --dry-run                        # preview the vault upgrade (writes nothing)
+metis upgrade --vault ~/my-vault                                  # apply it
 ```
 
-Upgrading from a version before `0.8.0`? Your existing hooks keep working. Re-run `metis hook install --adapter claude` (or `metis setup`) to add the optional `PreCompact` reminder; until you do, `metis doctor` only prints an upgrade hint.
+`metis upgrade` brings an existing vault up to the installed version without touching your notes:
+
+- **`config.toml`:** adds only missing keys (with their current effective values and a short comment). Your existing settings and comments stay byte-for-byte; a missing `config.toml` is generated from your folder layout.
+- **Hooks:** refreshes Metis entries for the clients already installed in the vault (for example adding Claude Code's `PreCompact`), keeps the Python command they already use, and preserves every non-Metis hook. Add `--adapter <client>` to install another client.
+- **`AGENTS.md` / `CLAUDE.md`:** never overwritten by default; the report only says whether a template update is available. With `--refresh-guides`, the previous files are archived under `<archive>/guides-backup-<timestamp>/` first.
+- **Index & health:** syncs the out-of-vault search index and prints a `metis doctor` summary.
 
 User notes are never overwritten when upgrading. For routine health checks and lossless archiving:
 
@@ -161,14 +167,15 @@ New checkpoints, learnings, and daily logs then go to files suffixed with the de
 
 - **Local files vs. model providers:** Notes remain plain Markdown in your vault and the SQLite FTS5 index stays on your disk outside the vault. Selected public context is injected into your AI client, which sends prompts to its model provider under that provider's terms. `private/` and `visibility: private` control Metis's indexing, hooks, search, and summaries; they are not an OS-level sandbox if an agent has raw filesystem access to the folder.
 - **Zero extra cost, zero daemon:** Metis makes no network calls, requires no API keys, and runs no always-on background service. Hooks only execute briefly at session start, prompt submission, and stop. You can still opt into per-turn tracing anytime (`stream_trace = true` in `config.toml`).
-- **Migrating existing AI memory:** Bringing context from ChatGPT, Claude, or Gemini? Follow the step-by-step workflow in [docs/MIGRATION.md](docs/MIGRATION.md).
+- **Migrating existing AI memory:** Bringing context from ChatGPT, Claude, or Gemini? Run `metis migrate-prompt --source chatgpt` (or `claude`, `gemini`, `generic`). It prints two copy-paste prompts and writes nothing: the first asks the web chat to export what it knows about you with every item labeled `[DIRECT_STATEMENT]` or `[INFERENCE]`; the second tells your vault agent to queue profile and decision items as proposals for your approval, drop unconfirmed inferences, and add only verified technical facts to `mind/memory.md`. See [docs/MIGRATION.md](docs/MIGRATION.md).
 
 ## Reference & license
 
 | Topic | Link |
 | --- | --- |
-| All 36 CLI commands, `config.toml`, and safe `sha256` editing | [docs/REFERENCE.md](docs/REFERENCE.md) |
+| All 38 CLI commands, `config.toml`, and safe `sha256` editing | [docs/REFERENCE.md](docs/REFERENCE.md) |
 | Migrating from ChatGPT, Claude, or Gemini | [docs/MIGRATION.md](docs/MIGRATION.md) |
+| Agent install & upgrade protocol | [INSTALL.md](INSTALL.md) |
 | Release history | [CHANGELOG.md](CHANGELOG.md) |
 | Contributing & bug reports | [CONTRIBUTING.md](CONTRIBUTING.md) · [Issues](https://github.com/akitass/metis/issues) |
 

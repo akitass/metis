@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -197,6 +198,32 @@ def _is_metis_claude_entry(entry: Any) -> bool:
     )
 
 
+# Metis-generated commands always look like `<python> -m metis hook <event> --adapter ...`;
+# the stricter match keeps user commands that merely mention "metis hook" (e.g. `echo`).
+_METIS_HOOK_COMMAND_RE = re.compile(r"\bmetis hook [a-z][a-z_-]*\s+--adapter\b")
+
+
+def _is_metis_claude_handler(handler: Any) -> bool:
+    return isinstance(handler, dict) and bool(
+        _METIS_HOOK_COMMAND_RE.search(str(handler.get("command", "")))
+    )
+
+
+def _strip_metis_claude_handlers(entry: Any) -> tuple[bool, Any]:
+    """Return `(keep, cleaned)`: drop only Metis handlers, keeping user handlers in shared groups."""
+    if not isinstance(entry, dict):
+        return True, entry
+    hooks = entry.get("hooks")
+    if not isinstance(hooks, list) or not any(_is_metis_claude_handler(h) for h in hooks):
+        return True, entry
+    remaining = [h for h in hooks if not _is_metis_claude_handler(h)]
+    if not remaining:
+        return False, None
+    cleaned = dict(entry)
+    cleaned["hooks"] = remaining
+    return True, cleaned
+
+
 def merge_claude_settings_config(
     existing: dict[str, Any] | None,
     *,
@@ -210,11 +237,11 @@ def merge_claude_settings_config(
 
     for event_name, desired_entries in new_hooks.items():
         current_list = hooks_section.get(event_name)
-        preserved = [
-            item
-            for item in (current_list if isinstance(current_list, list) else [])
-            if not _is_metis_claude_entry(item)
-        ]
+        preserved: list[Any] = []
+        for item in current_list if isinstance(current_list, list) else []:
+            keep, cleaned = _strip_metis_claude_handlers(item)
+            if keep:
+                preserved.append(cleaned)
         hooks_section[event_name] = [*preserved, *desired_entries]
 
     merged["hooks"] = hooks_section

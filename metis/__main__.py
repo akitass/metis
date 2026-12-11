@@ -64,10 +64,13 @@ from metis.learn import (
 from metis.lint import format_lint_report, run_lint
 from metis.maintain import format_maintain_report, run_maintain
 from metis.onboarding import (
+    MIGRATE_SOURCES,
     OnboardingAnswers,
     collect_interactive_answers,
     format_init_result,
+    format_migrate_prompt,
     initialize_vault,
+    render_migrate_prompt,
 )
 from metis.proposals import (
     VALID_PROPOSAL_STATUSES,
@@ -97,6 +100,7 @@ from metis.tasks import (
     update_task,
 )
 from metis.verify import format_verify_report, run_verify
+from metis.upgrade import format_upgrade_report, upgrade_vault
 from metis.writer import create_note, edit_note, read_note
 
 
@@ -1150,6 +1154,58 @@ def _cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_upgrade(args: argparse.Namespace) -> int:
+    if args.vault:
+        vault_root = Path(args.vault).expanduser().resolve()
+    else:
+        # Never turn an arbitrary cwd (a code repo, the home folder) into a vault implicitly.
+        discovered = find_vault_root()
+        if discovered is None:
+            raise ValueError(
+                "No Metis vault (config.toml) found from the current directory. "
+                "Pass --vault <path> explicitly to upgrade or create one."
+            )
+        vault_root = discovered
+    if args.adapters is not None and "none" in args.adapters and len(args.adapters) > 1:
+        raise ValueError("--adapter none cannot be combined with other adapters.")
+    adapters = (
+        resolve_install_adapters(args.adapters, allow_none=True)
+        if args.adapters is not None
+        else None
+    )
+    report = upgrade_vault(
+        vault_root,
+        adapters=adapters,
+        python_cmd=args.python,
+        refresh_guides=bool(args.refresh_guides),
+        dry_run=bool(args.dry_run),
+        probe_python=not args.no_python_probe,
+    )
+    if args.json:
+        _print_json_safe(report.to_dict())
+    else:
+        _print_text_safe(format_upgrade_report(report))
+        for warn in report.warnings:
+            msg = f"warning: {warn}"
+            try:
+                print(msg, file=sys.stderr)
+            except UnicodeEncodeError:
+                enc = getattr(sys.stderr, "encoding", None) or "ascii"
+                print(msg.encode(enc, errors="replace").decode(enc), file=sys.stderr)
+    return 0
+
+
+def _cmd_migrate_prompt(args: argparse.Namespace) -> int:
+    vault_root = _resolve_vault_arg(args.vault)
+    cfg = load_config(vault_root, require_file=args.strict)
+    prompt = render_migrate_prompt(cfg, source=args.source, language=args.language)
+    if args.json:
+        _print_json_safe(prompt.to_dict())
+    else:
+        _print_text_safe(format_migrate_prompt(prompt))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="metis",
@@ -1728,6 +1784,72 @@ def build_parser() -> argparse.ArgumentParser:
     )
     init_parser.add_argument("--json", action="store_true", help="Output init summary as JSON.")
     init_parser.set_defaults(func=_cmd_init)
+
+    upgrade_parser = subparsers.add_parser(
+        "upgrade",
+        help="Upgrade an existing vault in place (config keys, hooks, optional guides, index, doctor) without touching notes.",
+    )
+    upgrade_parser.add_argument(
+        "--vault",
+        help="Path to the vault root (defaults to auto-discovery from cwd).",
+    )
+    upgrade_parser.add_argument(
+        "--adapter",
+        dest="adapters",
+        nargs="+",
+        choices=(*INSTALLABLE_ADAPTERS, "all", "none"),
+        default=None,
+        help="Adapters to refresh (default: only adapters already installed in the vault).",
+    )
+    upgrade_parser.add_argument(
+        "--python",
+        default=None,
+        help="Python command for refreshed hooks (default: the command already in each hook, else the current interpreter).",
+    )
+    upgrade_parser.add_argument(
+        "--refresh-guides",
+        action="store_true",
+        help="Rewrite AGENTS.md / CLAUDE.md from the current template after archiving the old copies under paths.archive.",
+    )
+    upgrade_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print every planned action without writing a single byte to disk or SQLite.",
+    )
+    upgrade_parser.add_argument(
+        "--no-python-probe",
+        action="store_true",
+        help="Skip the doctor check that hook Python commands can import metis.",
+    )
+    upgrade_parser.add_argument("--json", action="store_true", help="Output the upgrade report as JSON.")
+    upgrade_parser.set_defaults(func=_cmd_upgrade)
+
+    migrate_parser = subparsers.add_parser(
+        "migrate-prompt",
+        help="Print a read-only two-step prompt for migrating ChatGPT/Claude/Gemini memory into the vault safely.",
+    )
+    migrate_parser.add_argument(
+        "--vault",
+        help="Path to the vault root (defaults to auto-discovery from cwd).",
+    )
+    migrate_parser.add_argument(
+        "--source",
+        choices=MIGRATE_SOURCES,
+        default="generic",
+        help="Web chat the memory comes from (default: generic).",
+    )
+    migrate_parser.add_argument(
+        "--language",
+        default=None,
+        help="Prompt language code (default: config note_language or language; first-class: en, tr).",
+    )
+    migrate_parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Fail if config.toml does not exist in the vault root.",
+    )
+    migrate_parser.add_argument("--json", action="store_true", help="Output both prompt steps as JSON.")
+    migrate_parser.set_defaults(func=_cmd_migrate_prompt)
 
     maintain_parser = subparsers.add_parser(
         "maintain",

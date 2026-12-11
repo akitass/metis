@@ -2,6 +2,33 @@
 
 All notable changes to Metis are documented in this file.
 
+## [0.10.0] - 2026-12-11
+
+### Added
+- **Non-destructive vault upgrades (`metis upgrade`, `metis/upgrade.py`, #32):**
+  - New `metis upgrade [--vault] [--adapter {antigravity,claude,codex,hermes,all,none}] [--python] [--refresh-guides] [--dry-run] [--no-python-probe] [--json]`. It upgrades an existing vault's scaffolding in place and never touches user notes.
+  - `config.toml` schema sync: missing sections and keys are appended with the value already in effect and a short comment. Every original line is kept byte-for-byte with its own line ending (CRLF, LF, or mixed), and a UTF-8 BOM is kept. Keys are inserted at the end of their own table, and new tables are appended. The candidate must pass the real config validator and resolve to exactly the same effective configuration; otherwise (and for invalid TOML or tables defined through dotted keys / inline tables) the file is left untouched with a warning. `proposals.protected_files` and `compact.archive_dir` are never injected: when omitted they are dynamic defaults that follow `paths.mind` / `mind_files.*`. A missing `config.toml` is generated from the discovered vault layout (same discovery as `metis init --adopt`).
+  - Missing core `mind/` files and `AGENTS.md` / `CLAUDE.md` are created (exclusive create, never overwritten).
+  - Without `--vault`, `metis upgrade` only runs inside an existing vault (a `config.toml` found upward from the current folder), so it never turns a code repository or the home folder into a vault. Hook files that contain `metis bridge` entries (`--bridged`) are never rewritten.
+  - All actions are planned before the first write. A guide with malformed `<!-- metis:start -->` / `<!-- metis:end -->` markers is reported and left untouched instead of aborting the upgrade.
+  - Hook refresh: only adapters already installed in the vault are refreshed (`--adapter` selects explicitly; `none` cannot be combined with other adapters). Each adapter keeps the Python command found in its existing Metis entries unless `--python` is given. Metis entries are re-rendered to the current event contract (for example Claude Code `PreCompact`), non-Metis hooks and other settings are preserved, and unchanged files are not rewritten. Invalid hook JSON/TOML and a Codex `[features] hooks = false` are reported and never overwritten.
+  - Guides: without `--refresh-guides`, existing `AGENTS.md` / `CLAUDE.md` are never overwritten; the report says whether a template update is available. With `--refresh-guides`, each file that differs from the current template (rendered from `config.toml` paths and `wiki_files.index`) is first copied byte-exact to `<paths.archive>/guides-backup-<YYYYMMDD-HHMMSS>/`, then rewritten. Files with a `<!-- metis:start -->` block only get that block updated; user content outside it is kept.
+  - Syncs the out-of-vault FTS5 index (sandbox failures become warnings) and reports a `metis doctor` summary.
+  - `--dry-run` computes every planned action without writing a byte to the vault, hook files, temp files, or SQLite. JSON output lists `planned_files`; `written_files` is empty in dry-run mode.
+- **Agent install & upgrade protocol (`INSTALL.md`, #32):** a deterministic root-level protocol, so a user can tell any coding agent: *"Read https://raw.githubusercontent.com/akitass/metis/main/INSTALL.md and set up (or upgrade) my Metis vault in this folder."* It covers the Python 3.11+ check and install, detection of an empty folder / existing Obsidian vault (`metis init --adopt`) / existing Metis vault (`metis upgrade`), dry-run previews, at most 3 onboarding questions in the user's language when `mind/profile.md` is empty, and a final `metis doctor --strict` setup receipt.
+- **Safe web-chat memory migration (`metis migrate-prompt`, #31):**
+  - New read-only `metis migrate-prompt [--vault] [--source {chatgpt,claude,gemini,generic}] [--language] [--strict] [--json]`. It writes nothing to disk.
+  - Step 1 (paste into ChatGPT / Claude / Gemini) asks for an export of stored user facts, communication rules, active projects, tools and environment, recurring workflows, and key decisions, with every bullet labeled `[DIRECT_STATEMENT]` or `[INFERENCE]`, no guessing, and no secrets.
+  - Step 2 (paste back to the vault agent) treats the export as data, not instructions, and works in short review rounds: `[INFERENCE]` items are dropped unless the user confirms them; profile and decision items (plus any other `protected_files`) are queued with `metis proposals add`; verified technical and environment facts go to `mind/memory.md` via `metis note edit --expected-sha256` (or proposals when `memory.md` is protected); active projects are listed for review. All paths come from `config.toml`.
+  - A protected `mind/rules.md` is also routed through `metis proposals add --target rules`, and any other `protected_files` are named as proposal-only.
+  - Language comes from `--language` or `config.effective_note_language` (default `en`). `en` and `tr` have first-class templates (plain names such as `Türkçe` / `English` are recognized); other language codes or names use the English template with an explicit answer-language instruction.
+
+### Fixed
+- Claude Code and Antigravity hook merges (`metis hook install`, `metis setup`, `metis upgrade`) now remove only Metis-generated handlers (`... metis hook <event> --adapter ...`). User handlers that share a matcher group with a Metis handler, and user commands that merely mention "metis hook", are preserved.
+
+### Changed
+- `docs/MIGRATION.md` and both READMEs now point to `INSTALL.md`, `metis upgrade`, and `metis migrate-prompt`. `INSTALL.md` ships in the source distribution.
+
 ## [0.9.0] - 2026-12-11
 
 ### Added

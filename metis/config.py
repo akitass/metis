@@ -834,6 +834,13 @@ def load_config(
     elif require_file:
         raise ConfigError(f"Vault configuration file not found: {config_path}")
 
+    return build_config_from_raw(root, raw)
+
+
+def build_config_from_raw(vault_root: str | Path, raw: dict[str, Any]) -> VaultConfig:
+    """Validate an already-parsed `config.toml` table for `vault_root` (no file I/O)."""
+    root = Path(vault_root).expanduser().resolve()
+    config_path = root / CONFIG_FILENAME
     vault_tbl = _get_table(raw, "vault")
     assistant_tbl = _get_table(raw, "assistant")
     paths_tbl = _get_table(raw, "paths")

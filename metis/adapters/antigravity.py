@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -195,6 +196,16 @@ def _is_metis_antigravity_entry(entry: Any) -> bool:
     return HOOK_COMMAND_MARKER in str(entry.get("command", ""))
 
 
+# Stricter than the doctor marker: user commands that merely mention "metis hook" survive merges.
+_METIS_HOOK_COMMAND_RE = re.compile(r"\bmetis hook [a-z][a-z_-]*\s+--adapter\b")
+
+
+def _is_generated_metis_antigravity_entry(entry: Any) -> bool:
+    return isinstance(entry, dict) and bool(
+        _METIS_HOOK_COMMAND_RE.search(str(entry.get("command", "")))
+    )
+
+
 def merge_antigravity_hooks_config(
     existing: dict[str, Any] | None,
     *,
@@ -220,7 +231,7 @@ def merge_antigravity_hooks_config(
         preserved = [
             item
             for item in (current_list if isinstance(current_list, list) else [])
-            if not _is_metis_antigravity_entry(item)
+            if not _is_generated_metis_antigravity_entry(item)
         ]
         existing_group[event_name] = [*preserved, *desired_entries]
 

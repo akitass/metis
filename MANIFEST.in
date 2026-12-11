@@ -1,2 +1,2 @@
-include CHANGELOG.md CONTRIBUTING.md README.tr.md
+include CHANGELOG.md CONTRIBUTING.md INSTALL.md README.tr.md
 recursive-include docs *.md

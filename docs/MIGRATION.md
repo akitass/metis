@@ -12,6 +12,8 @@ This guide helps you move personal context you have already built up in **ChatGP
 
 ---
 
+> **Fastest path:** run `metis migrate-prompt --source chatgpt` (or `claude`, `gemini`, `generic`; add `--language tr` for Turkish). It prints both prompts below, tailored to your vault's `config.toml` paths and `protected_files`, and never writes to disk. The manual prompts in this guide remain a valid alternative.
+
 ## Step 1 — Export a Structured Summary from Your Current Chat App
 
 Open **ChatGPT**, **Claude**, or **Gemini** and paste this prompt:

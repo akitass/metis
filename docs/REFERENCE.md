@@ -1,6 +1,6 @@
 # Metis Technical Reference
 
-This document holds the full technical reference for Metis: all 36 CLI commands, `config.toml` schema, environment variables, adapter contracts, security and data integrity guarantees, module architecture, and captured terminal outputs.
+This document holds the full technical reference for Metis: all 38 CLI commands, `config.toml` schema, environment variables, adapter contracts, security and data integrity guarantees, module architecture, and captured terminal outputs.
 
 For the overview and 60-second setup, see [README.md](../README.md) ([Türkçe](../README.tr.md)). To migrate existing ChatGPT/Claude/Gemini memory into a Metis vault, see [docs/MIGRATION.md](MIGRATION.md).
 
@@ -19,13 +19,15 @@ For the overview and 60-second setup, see [README.md](../README.md) ([Türkçe](
 
 ---
 
-## Complete CLI Reference (36 Commands)
+## Complete CLI Reference (38 Commands)
 
 All commands accept `--vault <path>`. Most commands auto-discover the vault root upward via `config.toml` and support `--strict` (exit code `2` if `config.toml` is missing). `metis init` defaults `--vault` to the current working directory, and `metis init` / `metis hook` do not take `--strict`.
 
 | Command | Purpose | Key Flags |
 | --- | --- | --- |
 | `metis init` | Bootstrap a new vault (core files + `mind/` by default; `--scaffold` for all folders) or adopt an existing Obsidian vault (`--adopt`, `--dry-run`) | `--vault`, `--non-interactive`, `--name`, `--assistant`, `--language`, `--user`, `--focus`, `--style`, `--adapter {antigravity,claude,codex,hermes,all,none}`, `--python`, `--adopt`, `--dry-run`, `--scaffold`, `--git`, `--force`, `--json` |
+| `metis upgrade` | Non-destructively upgrade an existing vault in place: append missing `config.toml` keys with their current effective values (existing lines untouched; a missing `config.toml` is generated from the discovered layout), create missing core `mind/` files and guides, refresh Metis hook entries of installed adapters (or `--adapter`) while preserving non-Metis hooks, optionally refresh `AGENTS.md` / `CLAUDE.md` after archiving them under `<paths.archive>/guides-backup-<YYYYMMDD-HHMMSS>/`, sync the FTS5 index, and summarize `metis doctor` | `--vault`, `--adapter {antigravity,claude,codex,hermes,all,none}`, `--python`, `--refresh-guides`, `--dry-run`, `--no-python-probe`, `--json` |
+| `metis migrate-prompt` | Read-only two-step prompt for migrating ChatGPT / Claude / Gemini memory: step 1 asks the web chat for an export labeled `[DIRECT_STATEMENT]` / `[INFERENCE]`; step 2 tells the vault agent to queue profile/decision items via `metis proposals add`, drop unconfirmed inferences, and add verified technical facts to `mind/memory.md`. First-class `en` / `tr` templates; other languages get an explicit language instruction | `--vault`, `--source {chatgpt,claude,gemini,generic}`, `--language`, `--strict`, `--json` |
 | `metis setup` | Install harness adapter configs, warm FTS5 index, and probe Python `import metis` | `--vault`, `--adapter {antigravity,claude,codex,hermes,all}`, `--python`, `--no-index`, `--strict`, `--json` |
 | `metis maintain` | Deterministic zero-LLM maintenance (`index` -> `compact` -> `doctor` -> distill queue summary) | `--vault`, `--dry-run`, `--no-python-probe`, `--strict`, `--json` |
 | `metis schedule` | Read-only copy-paste scheduler templates (never modifies OS schedulers or `~/.hermes/`) | `--format {hermes,cron,windows,launchd}`, `--time`, `--vault`, `--python`, `--strict`, `--json` |
@@ -263,7 +265,7 @@ shard_stream_by_device = false
 
 | Module | Responsibility |
 | --- | --- |
-| `metis/__main__.py` | Argparse CLI entrypoint for all 36 commands |
+| `metis/__main__.py` | Argparse CLI entrypoint for all 38 commands |
 | `metis/config.py` | `config.toml` parser, path traversal validation, out-of-vault runtime state paths |
 | `metis/privacy.py` | Fail-closed `PrivacyGuard` (path boundaries, symlinks/junctions, dot-paths, frontmatter visibility) |
 | `metis/frontmatter.py` | Zero-dependency YAML frontmatter parser and `validity: rejected` / `status: rejected` detector |
@@ -278,7 +280,8 @@ shard_stream_by_device = false
 | `metis/adapters/` | Client-specific adapters (`antigravity.py`, `claude.py`, `codex.py`, `hermes.py`, registry in `__init__.py`) |
 | `metis/writer.py` | Safe note `read`, exclusive `create`, and SHA-256 optimistic-locking `edit` |
 | `metis/_io.py` | Same-directory atomic write (`fsync` + `os.replace`) and safe file helpers |
-| `metis/onboarding.py` | Interactive/non-interactive `metis init`, brownfield `--adopt` discovery, and `--dry-run` |
+| `metis/onboarding.py` | Interactive/non-interactive `metis init`, brownfield `--adopt` discovery, `--dry-run`, and the `metis migrate-prompt` generator |
+| `metis/upgrade.py` | Non-destructive in-place vault upgrades (`metis upgrade`): config schema sync, hook refresh, guide backup/refresh |
 | `metis/distill.py` | Token-budgeted distillation packet emitter, cursor tracking, and proposal queueing |
 | `metis/proposals.py` | Proposal listing, crash-safe approval, persistent `## Rejected` history, and rejected-duplicate guard |
 | `metis/compact.py` | Lossless monthly (`<stem>-YYYY-MM.md`) archiving of overflowing `mind/` files and aged `stream/` logs into `mind/archive/` |

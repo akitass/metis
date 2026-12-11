@@ -150,14 +150,18 @@ from metis.maintain import (
 from metis.onboarding import (
     METIS_BLOCK_END,
     METIS_BLOCK_START,
+    MIGRATE_SOURCES,
     AdoptionDiscovery,
     InitResult,
+    MigratePrompt,
     OnboardingAnswers,
     collect_interactive_answers,
     discover_vault_layout,
     format_init_result,
+    format_migrate_prompt,
     initialize_vault,
     merge_marked_metis_block,
+    render_migrate_prompt,
     render_vault_agents_markdown,
 )
 from metis.privacy import PrivacyGuard
@@ -220,6 +224,16 @@ from metis.tasks import (
     validate_strict_evidence,
     validate_task_id,
 )
+from metis.upgrade import (
+    ConfigSyncPlan,
+    GuidePlan,
+    HookRefreshPlan,
+    UpgradeReport,
+    format_upgrade_report,
+    plan_config_sync,
+    plan_hook_refresh,
+    upgrade_vault,
+)
 from metis.verify import (
     BrokenReference,
     ClosedTaskDrift,
@@ -248,7 +262,7 @@ from metis.writer import (
     resolve_note_path,
 )
 
-__version__ = "0.9.0"
+__version__ = "0.10.0"
 
 __all__ = [
     "ALLOWED_PROPOSAL_TARGETS",
@@ -466,4 +480,16 @@ __all__ = [
     "validate_proposal_quote",
     "validate_strict_evidence",
     "validate_task_id",
+    "MIGRATE_SOURCES",
+    "MigratePrompt",
+    "format_migrate_prompt",
+    "render_migrate_prompt",
+    "ConfigSyncPlan",
+    "GuidePlan",
+    "HookRefreshPlan",
+    "UpgradeReport",
+    "format_upgrade_report",
+    "plan_config_sync",
+    "plan_hook_refresh",
+    "upgrade_vault",
 ]

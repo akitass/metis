@@ -40,13 +40,15 @@ Temiz kapanmayan oturumlar için iki güvenlik ağı var. Claude Code bağlamın
 
 ### Seçenek A — AI ajanına kurdur
 
-Kasa klasörünü (yeni bir klasör veya mevcut Obsidian kasan) AI istemcinde aç ve şunu yapıştır:
+Kasa klasörünü AI istemcinde aç (boş bir klasör, mevcut bir Obsidian kasası veya zaten Metis kullanan bir kasa) ve tek cümle yapıştır:
 
 ```text
-https://github.com/akitass/metis adresinden Metis'i bu Obsidian kasasına kur.
-README içindeki ajan kurulum talimatlarını izle, mevcut notlar varsa önce dry-run
-önizlemesini göster ve kurulumu `metis doctor --strict` ile doğrula.
+Read https://raw.githubusercontent.com/akitass/metis/main/INSTALL.md and set up (or upgrade) my Metis vault in this folder.
 ```
+
+(Türkçe de yazabilirsin: *"https://raw.githubusercontent.com/akitass/metis/main/INSTALL.md dosyasını oku ve bu klasördeki Metis kasamı kur (veya güncelle)."*)
+
+[`INSTALL.md`](INSTALL.md) ajanlar için deterministik bir protokoldür: Python 3.11+ kontrolü yapar, Metis'i kurar, klasörün boş mu, bir Obsidian kasası mı (`metis init --adopt`) yoksa mevcut bir Metis kasası mı (`metis upgrade`) olduğunu algılar, yazmadan önce dry-run önizlemesi gösterir, profilin boşsa senin dilinde en fazla 3 tanışma sorusu sorar ve `metis doctor --strict` ile bir kurulum özeti vererek biter.
 
 <details>
 <summary><strong>AI ajanları için kurulum talimatları</strong></summary>
@@ -55,7 +57,7 @@ README içindeki ajan kurulum talimatlarını izle, mevcut notlar varsa önce dr
 2. **Her zaman `--non-interactive` kullan** ki kurulum terminal girdisi bekleyip takılmasın.
 3. **Mevcut kasada önce önizleme göster:**
    `metis init --vault <yol> --adopt --dry-run --non-interactive --adapter <istemci>`
-   Önizlemeyi kullanıcıya göster ve onay aldıktan sonra `--dry-run` olmadan çalıştır. (Boş kasa için `--adopt` kullanma.)
+   Önizlemeyi kullanıcıya göster ve onay aldıktan sonra `--dry-run` olmadan çalıştır. (Boş kasa için `--adopt` kullanma.) Zaten Metis `config.toml` dosyası olan bir kasada bunun yerine `metis upgrade --vault <yol> --dry-run` kullan, ardından `--dry-run` olmadan çalıştır.
 4. **Doğrula:** `metis doctor --vault <yol> --strict --json` çıktısında `"ok": true` olduğunu kontrol et.
 5. **Sandbox ortamları:** Sandbox `init`/`setup` sırasında kasa dışına `search.sqlite3` yazmayı engellerse Metis ölümcül olmayan bir uyarı düşer ve bir sonraki `SessionStart` hook'unda (veya kullanıcı terminalden `metis index --vault <yol>` çalıştırdığında) indeksi otomatik oluşturur.
 
@@ -128,10 +130,16 @@ uv tool upgrade metis                                             # uv ile kurul
 pip install --upgrade git+https://github.com/akitass/metis.git    # pip ile kurulduysa
 
 metis --version                                                   # kurulu sürümü doğrula
-metis setup --vault ~/my-vault --adapter <istemci>                # büyük güncellemelerde hook'ları yenile
+metis upgrade --vault ~/my-vault --dry-run                        # kasa güncellemesini önizle (hiçbir şey yazmaz)
+metis upgrade --vault ~/my-vault                                  # güncellemeyi uygula
 ```
 
-`0.8.0` öncesi bir sürümden mi geçiyorsun? Mevcut hook'ların çalışmaya devam eder. İsteğe bağlı `PreCompact` hatırlatıcısını eklemek için `metis hook install --adapter claude` (veya `metis setup`) komutunu yeniden çalıştır; o zamana kadar `metis doctor` yalnızca bir güncelleme ipucu gösterir.
+`metis upgrade`, mevcut kasayı notlarına dokunmadan kurulu sürüme taşır:
+
+- **`config.toml`:** yalnızca eksik anahtarları ekler (o an geçerli değerleri ve kısa bir açıklamayla). Mevcut ayarların ve yorumların bayt bayt korunur; `config.toml` hiç yoksa klasör yapından üretilir.
+- **Hook'lar:** kasada zaten kurulu istemcilerin Metis girdilerini yeniler (ör. Claude Code için `PreCompact` ekler), kullandıkları Python komutunu korur ve Metis dışındaki tüm hook'lara dokunmaz. Başka bir istemci eklemek için `--adapter <istemci>` ver.
+- **`AGENTS.md` / `CLAUDE.md`:** varsayılan olarak asla üzerine yazılmaz; rapor yalnızca şablon güncellemesi olup olmadığını söyler. `--refresh-guides` ile önceki dosyalar önce `<archive>/guides-backup-<zaman>/` altına arşivlenir.
+- **İndeks ve sağlık:** kasa dışındaki arama indeksini eşitler ve bir `metis doctor` özeti yazdırır.
 
 Güncelleme sırasında kullanıcı notlarına dokunulmaz. Düzenli sağlık kontrolü ve kayıpsız arşivleme için:
 
@@ -161,14 +169,15 @@ Yeni checkpoint'ler, öğrenimler ve günlük kayıtlar cihaz adıyla biten dosy
 
 - **Yerel dosyalar ve model sağlayıcıları:** Notların kasadaki düz Markdown dosyalarında, SQLite FTS5 indeksi ise kasa dışında diskin üzerinde kalır. Sohbette seçilen açık bağlam parçaları AI istemcine verilir; istemcinin kendi model sağlayıcısı ve hesap koşulları geçerlidir. `private/` ve `visibility: private` kuralları Metis'in indeks, hook, arama ve özet katmanlarını yönetir; ajana tüm klasör için doğrudan dosya erişimi verdiysen işletim sistemi düzeyinde bir sandbox oluşturmaz.
 - **Ek maliyet ve daemon yok:** Metis ağ isteği atmaz, API anahtarı istemez ve arka planda sürekli çalışan bir servis kurmaz. Hook'lar yalnızca oturum açılışında, soru gönderiminde ve kapanışta anlık çalışır. İsteyen `config.toml` üzerinden tur kaydını açabilir (`stream_trace = true`).
-- **Mevcut AI hafızasını taşıma:** ChatGPT, Claude veya Gemini'deki geçmişini taşımak için [docs/MIGRATION.md](docs/MIGRATION.md) rehberini izleyebilirsin.
+- **Mevcut AI hafızasını taşıma:** ChatGPT, Claude veya Gemini'deki geçmişini taşımak için `metis migrate-prompt --source chatgpt` (veya `claude`, `gemini`, `generic`) çalıştır. Hiçbir şey yazmadan iki kopyala-yapıştır istemi üretir: ilki web sohbetinden seninle ilgili bildiklerini her maddeyi `[DIRECT_STATEMENT]` veya `[INFERENCE]` olarak etiketleyerek dışa aktarmasını ister; ikincisi kasa ajanına profil ve karar maddelerini onayına sunulacak öneriler olarak kuyruğa almasını, onaylanmamış çıkarımları atmasını ve yalnızca doğrulanmış teknik bilgileri `mind/memory.md` dosyasına eklemesini söyler. Ayrıntılar için [docs/MIGRATION.md](docs/MIGRATION.md).
 
 ## Referans ve lisans
 
 | Konu | Bağlantı |
 | --- | --- |
-| Tüm 36 CLI komutu, `config.toml` ve güvenli `sha256` düzenleme | [docs/REFERENCE.md](docs/REFERENCE.md) |
+| Tüm 38 CLI komutu, `config.toml` ve güvenli `sha256` düzenleme | [docs/REFERENCE.md](docs/REFERENCE.md) |
 | ChatGPT, Claude veya Gemini'den taşıma | [docs/MIGRATION.md](docs/MIGRATION.md) |
+| Ajan kurulum ve güncelleme protokolü | [INSTALL.md](INSTALL.md) |
 | Sürüm geçmişi | [CHANGELOG.md](CHANGELOG.md) |
 | Katkı ve hata bildirimi | [CONTRIBUTING.md](CONTRIBUTING.md) · [Issues](https://github.com/akitass/metis/issues) |
 
