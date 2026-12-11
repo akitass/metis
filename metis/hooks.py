@@ -5,7 +5,9 @@ under `metis/adapters/`. This module
 owns only the core vault logic operating on normalized events:
 - `SessionStart`: privacy-safe hot-context assembly
 - `PreInvocation`: token-budgeted SQLite FTS5 context injection
+- `PreCompact`: non-blocking reminder to persist handoff/checkpoint before compaction
 - `Stop`: deterministic, append-only per-device `stream/` tracing
+- Session ledger (`metis/sessions.py`): one-time orphan-session recovery notices
 - `install_hooks` & `setup_vault_hooks`: non-destructive harness installation
 """
 
@@ -65,7 +67,14 @@ from metis.handoff import (
 )
 from metis.lint import _count_pending_proposals
 from metis.privacy import PrivacyGuard
-from metis.search import estimate_tokens, index_vault, search_vault, truncate_to_tokens
+from metis.sessions import record_session_event, sanitize_session_id, session_start_recovery
+from metis.search import (
+    estimate_tokens,
+    index_vault,
+    search_vault,
+    truncate_to_tokens,
+    water_fill_allocations as _water_fill_allocations,
+)
 from metis.tasks import OPEN_TASK_STATUSES, list_tasks, summarize_open_tasks
 
 DEVICE_ID_ENV_VAR = "METIS_DEVICE_ID"
@@ -250,8 +259,13 @@ def build_session_context(
     max_tokens: int | None = None,
     now: datetime | None = None,
     active_project: str | None = None,
+    recovery_notice: str = "",
 ) -> str:
-    """Build a compact, privacy-safe hot-context packet for `SessionStart`."""
+    """Build a compact, privacy-safe hot-context packet for `SessionStart`.
+
+    `recovery_notice` (a single `- Recovery notice: ...` line) is placed right after
+    `- Pending queue:` / `- Health warning:` and counts against the token budget.
+    """
     budget = max_tokens if max_tokens is not None else config.retrieval.max_tokens
     if budget <= 0:
         return ""
@@ -285,8 +299,10 @@ def build_session_context(
         ]
     )
     header = "\n".join(header_lines)
-    if estimate_tokens(header) >= budget:
-        trimmed, _ = truncate_to_tokens(header, budget)
+    notice_line = _WHITESPACE_RE.sub(" ", recovery_notice or "").strip()
+    notice_suffix = f"\n{notice_line}" if notice_line else ""
+    if estimate_tokens(header + notice_suffix) >= budget:
+        trimmed, _ = truncate_to_tokens(header + notice_suffix, budget)
         return trimmed
 
     # Order prioritizes user rules, latest handoff cards, active state, distilled memory, then profile.
@@ -334,8 +350,9 @@ def build_session_context(
     max_weight = max((w for _, _, w in loaded), default=1.0) or 1.0
     norm_loaded = [(t, b, w / max_weight) for t, b, w in loaded]
 
+    final_header = header + notice_suffix
     rendered_blocks, truncated_titles = _render_session_sections(
-        norm_loaded, budget - estimate_tokens(header)
+        norm_loaded, budget - estimate_tokens(final_header)
     )
 
     # Proactive 1-line health signal: only when a section was cut or `[compact]` caps overflow.
@@ -347,7 +364,12 @@ def build_session_context(
         # The warning line itself consumes budget, so re-render until the reported
         # truncation list is stable (converges in <= 3 passes; lists only grow).
         for _ in range(3):
-            warn_header = header + "\n" + _format_health_warning(truncated_titles, compact_overflows)
+            warn_header = (
+                header
+                + "\n"
+                + _format_health_warning(truncated_titles, compact_overflows)
+                + notice_suffix
+            )
             warn_cost = estimate_tokens(warn_header)
             if warn_cost >= budget:
                 break
@@ -355,15 +377,20 @@ def build_session_context(
             stable = titles == truncated_titles
             rendered_blocks, truncated_titles = blocks, titles
             if stable:
-                header = warn_header
+                final_header = warn_header
                 break
         else:
-            header = header + "\n" + _format_health_warning(truncated_titles, compact_overflows)
+            final_header = (
+                header
+                + "\n"
+                + _format_health_warning(truncated_titles, compact_overflows)
+                + notice_suffix
+            )
             rendered_blocks, _ = _render_session_sections(
-                norm_loaded, budget - estimate_tokens(header)
+                norm_loaded, budget - estimate_tokens(final_header)
             )
 
-    return "".join([header, *rendered_blocks]).strip()
+    return "".join([final_header, *rendered_blocks]).strip()
 
 
 def _format_health_warning(
@@ -376,26 +403,6 @@ def _format_health_warning(
     if compact_overflows:
         reasons.append(f"compact threshold exceeded: {', '.join(compact_overflows)}")
     return f"- Health warning: {'; '.join(reasons)} (run 'metis maintain')"
-
-
-def _water_fill_allocations(needs: list[int], weights: list[float], available: int) -> list[int]:
-    """Distribute `available` tokens by weight; sections needing less than their share
-    take only what they need and their unused headroom flows to the remaining sections."""
-    allocs = [0] * len(needs)
-    active = [i for i in range(len(needs)) if needs[i] > 0]
-    pool = max(0, available)
-    while active:
-        total_w = sum(weights[i] for i in active) or 1.0
-        satisfied = [i for i in active if needs[i] <= pool * (weights[i] / total_w)]
-        if not satisfied:
-            for i in active:
-                allocs[i] = int(pool * (weights[i] / total_w))
-            break
-        for i in satisfied:
-            allocs[i] = needs[i]
-            pool -= needs[i]
-        active = [i for i in active if i not in satisfied]
-    return allocs
 
 
 def _render_session_sections(
@@ -1305,6 +1312,13 @@ def handle_session_start(
     cfg = load_config(vault_root)
     _bootstrap_search_index_if_missing(cfg)
     _record_session_start_watermark(cfg, session_id=event.session_id, now=now)
+    recovery_notice = _session_start_recovery_safe(
+        cfg,
+        session_id=event.session_id,
+        adapter=adapter,
+        now=now,
+        transcript_path=event.transcript_path,
+    )
     explicit_proj = payload.get("project") if isinstance(payload, dict) else ""
     active_project = detect_active_project(
         cfg,
@@ -1316,8 +1330,55 @@ def handle_session_start(
         max_tokens=max_tokens,
         now=now,
         active_project=active_project,
+        recovery_notice=recovery_notice,
     )
     return harness.format_session_start(context)
+
+
+def _session_start_recovery_safe(
+    config: VaultConfig,
+    *,
+    session_id: str,
+    adapter: str,
+    now: datetime | None,
+    transcript_path: str = "",
+) -> str:
+    """Run orphan-session detection without ever failing `SessionStart`."""
+    try:
+        return session_start_recovery(
+            config,
+            session_id=session_id,
+            adapter=adapter,
+            now=now,
+            transcript_path=transcript_path,
+        )
+    except (OSError, ValueError, TypeError, sqlite3.Error):
+        return ""
+
+
+def _record_session_event_safe(
+    config: VaultConfig,
+    session_id: str,
+    *,
+    adapter: str,
+    event: str,
+    now: datetime | None = None,
+    transcript_path: str = "",
+) -> None:
+    """Best-effort session ledger update (sandboxed runtime dirs are silently skipped)."""
+    if not session_id:
+        return
+    try:
+        record_session_event(
+            config,
+            session_id,
+            adapter=adapter,
+            event=event,
+            now=now,
+            transcript_path=transcript_path,
+        )
+    except (OSError, ValueError, TypeError):
+        pass
 
 
 def handle_pre_invocation(
@@ -1328,13 +1389,17 @@ def handle_pre_invocation(
     max_tokens: int | None = None,
     limit: int = DEFAULT_PRE_INVOCATION_LIMIT,
     auto_sync: bool = True,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
     """End-to-end per-turn FTS5 injection hook handler (raises `ValueError` on unknown adapter; fails open to `{}` when no vault or match is found)."""
     from metis.config import load_config
 
     harness = get_adapter(adapter)
     event = harness.parse_pre_invocation(payload)
-    if not event.is_first_turn or not event.query:
+    if not event.is_first_turn:
+        return {}
+    track_turn = bool(event.session_id)
+    if not event.query and not track_turn:
         return {}
 
     vault_root = resolve_vault_root_from_candidates(
@@ -1345,6 +1410,17 @@ def handle_pre_invocation(
         return {}
 
     cfg = load_config(vault_root)
+    if track_turn:
+        _record_session_event_safe(
+            cfg,
+            event.session_id,
+            adapter=adapter,
+            event="turn",
+            now=now,
+            transcript_path=event.transcript_path,
+        )
+    if not event.query:
+        return {}
     explicit_proj = payload.get("project") if isinstance(payload, dict) else ""
     active_project = detect_active_project(
         cfg,
@@ -1408,8 +1484,115 @@ def handle_stop(
             now=now,
         )
         if block_reason:
+            # A blocked Stop keeps the session running, so it is not closed yet.
             return harness.format_stop_block(block_reason)
+        _record_session_event_safe(cfg, event.session_id, adapter=adapter, event="stop", now=now)
     return {}
+
+
+def build_pre_compact_reminder(
+    config: VaultConfig,
+    *,
+    session_id: str = "",
+    adapter: str = "manual",
+    trigger: str = "",
+) -> str:
+    """Build the non-blocking `PreCompact` persistence reminder (paths resolved from config)."""
+    root = config.vault_root.resolve()
+
+    def _rel(path: Path) -> str:
+        try:
+            return rel_posix(path, root)
+        except (OSError, ValueError):
+            return path.name
+
+    handoff_rel = _rel(config.handoff_file)
+    clean_sid = sanitize_session_id(session_id)
+    short_id = _DEVICE_SLUG_RE.sub("", clean_sid)[:8] or "<session_id[:8]>"
+    sess_arg = clean_sid or "<session_id>"
+    harness_arg = _DEVICE_SLUG_RE.sub("", adapter or "")[:32] or "manual"
+    trigger_label = _DEVICE_SLUG_RE.sub("", trigger or "")[:16]
+    protected = tuple(config.protected_files)
+    handoff_protected = any(
+        p.resolve() == config.handoff_file.resolve() for p in config.protected_file_paths
+    )
+
+    lines = [
+        "# Metis Pre-Compact Reminder",
+        (
+            f"Context compaction is starting{f' (trigger: {trigger_label})' if trigger_label else ''}. "
+            "Keep in the compaction summary: unsaved key decisions, active threads, open questions, "
+            "and the vault files changed in this session."
+        ),
+        "Before continuing after compaction, persist anything not yet saved:",
+    ]
+    if handoff_protected:
+        lines.append(
+            f"- `{handoff_rel}` is a protected file: queue your session card update with "
+            f'`metis proposals add --target handoff --summary "..."` instead of editing it.'
+        )
+    else:
+        lines.append(
+            f"- Update only this session's card in `{handoff_rel}` "
+            f"(`## YYYY-MM-DD HH:MM \u00b7 <label> \u00b7 {short_id}`); mark key choices with `**Decision:**`."
+        )
+    lines.append(
+        f'- Record a checkpoint: `metis checkpoint --session {sess_arg} --harness {harness_arg} '
+        f'--summary "..." --ref <path>`.'
+    )
+    if protected:
+        protected_md = ", ".join(f"`{rel}`" for rel in protected)
+        lines.append(
+            f"- Never edit protected files ({protected_md}) directly; queue changes with "
+            '`metis proposals add --target <target> --summary "..."`.'
+        )
+    lines.append(
+        "- If the user asked to stay off the record, skip all handoff, checkpoint, and memory writes."
+    )
+    return "\n".join(lines)
+
+
+def handle_pre_compact(
+    payload: dict[str, Any],
+    *,
+    adapter: str,
+    explicit_vault: str | Path | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any] | str:
+    """End-to-end `PreCompact` hook handler (raises `ValueError` on unknown adapter).
+
+    Never blocks compaction. Returns the adapter-formatted reminder (plain text for
+    Claude Code, whose `PreCompact` stdout feeds the compaction summary), or an empty
+    output when no vault is found or the compaction request is off the record.
+    """
+    from metis.config import load_config
+
+    harness = get_adapter(adapter)
+    event = harness.parse_pre_compact(payload)
+    vault_root = resolve_vault_root_from_candidates(
+        event.vault_candidates,
+        explicit_vault=explicit_vault,
+    )
+    if vault_root is None:
+        return harness.format_pre_compact("")
+    cfg = load_config(vault_root)
+    _record_session_event_safe(
+        cfg,
+        event.session_id,
+        adapter=adapter,
+        event="compact",
+        now=now,
+        transcript_path=event.transcript_path,
+    )
+    if _OFF_THE_RECORD_RE.search(event.custom_instructions or ""):
+        return harness.format_pre_compact("")
+    reminder = build_pre_compact_reminder(
+        cfg,
+        session_id=event.session_id,
+        adapter=adapter,
+        trigger=event.trigger,
+    )
+    return harness.format_pre_compact(reminder)
 
 
 def install_hooks(

@@ -19,10 +19,14 @@ from typing import Any
 
 from metis._io import atomic_write_text
 from metis.adapters import (
+    NormalizedPreCompactEvent,
     NormalizedPreInvocationEvent,
     NormalizedSessionStartEvent,
     NormalizedStopEvent,
     clean_prompt_query,
+    parse_pre_compact_payload,
+    payload_session_id,
+    payload_transcript_path,
     extract_stop_edit_hints,
     format_python_command_for_shell,
 )
@@ -89,6 +93,7 @@ class CodexAdapter:
         return NormalizedSessionStartEvent(
             vault_candidates=_extract_candidates(payload),
             session_id=session_id,
+            transcript_path=payload_transcript_path(payload),
         )
 
     def format_session_start(self, context: str) -> dict[str, Any]:
@@ -110,6 +115,8 @@ class CodexAdapter:
             query=query,
             is_first_turn=True,
             vault_candidates=_extract_candidates(payload),
+            session_id=payload_session_id(payload),
+            transcript_path=payload_transcript_path(payload),
         )
 
     def format_pre_invocation(self, context: str) -> dict[str, Any]:
@@ -160,6 +167,14 @@ class CodexAdapter:
             "decision": "block",
             "reason": reason,
         }
+
+    def parse_pre_compact(self, payload: dict[str, Any]) -> NormalizedPreCompactEvent:
+        return parse_pre_compact_payload(payload, _extract_candidates(payload))
+
+    def format_pre_compact(self, reminder: str) -> str:
+        # Mirrors the Claude-compatible command-hook contract: plain stdout feeds the
+        # compaction summary. Not installed into `.codex/hooks.json` (strict schema).
+        return reminder if reminder.strip() else ""
 
 
 def build_codex_hooks_config(

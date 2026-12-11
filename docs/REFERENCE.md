@@ -19,7 +19,7 @@ For the overview and 60-second setup, see [README.md](../README.md) ([Türkçe](
 
 ---
 
-## Complete CLI Reference (32 Commands)
+## Complete CLI Reference (33 Commands)
 
 All commands accept `--vault <path>`. Most commands auto-discover the vault root upward via `config.toml` and support `--strict` (exit code `2` if `config.toml` is missing). `metis init` defaults `--vault` to the current working directory, and `metis init` / `metis hook` do not take `--strict`.
 
@@ -49,13 +49,14 @@ All commands accept `--vault <path>`. Most commands auto-discover the vault root
 | `metis task update` | Update a task with `--expected-revision` optimistic locking (`revision` -> `N + 1`; exit `2` on conflict) | `--id`, `--expected-revision`, `--title`, `--status`, `--owner`, `--project`, `--due`, `--tag` \| `--clear-tags`, `--visibility`, `--body` \| `--body-file`, `--contract`, `--criterion`, `--evidence-ref` \| `--clear-evidence-refs`, `--include-private`, `--file` \| `--stdin`, `--vault`, `--strict`, `--human`, `--json` |
 | `metis task list` | List tasks with optional status/project/owner filters (hides `visibility: private` by default) | `--status`, `--project`, `--owner`, `--include-private`, `--human`, `--json`, `--vault`, `--strict` |
 | `metis task show <id>` | Show a single task by ID (refuses `visibility: private` unless `--include-private`) | `--include-private`, `--human`, `--json`, `--vault`, `--strict` |
-| `metis distill` (`compile`) | Emit token-budgeted distillation packet, advance cursor (`mark-done`), or queue proposals (`propose`) | `prepare` (`--all`, `--max-tokens`), `mark-done` (`--no-index`), `propose` (`--target <shorthand\|rel-path>`, `--summary`, `--rationale`, `--source`, `--quote`), `--vault`, `--strict`, `--json` |
+| `metis distill` (`compile`) | Emit token-budgeted distillation packet, or with `--review` a human-gated memory maintenance & contradiction review packet (new handoff cards, checkpoints, and stream logs since the cursor plus active `learnings.jsonl` items vs. a `memory`/`rules`/`state`/`decisions` baseline); advance cursor (`mark-done`), or queue proposals (`propose`) | `prepare` (`--all`, `--max-tokens`, `--review`), `mark-done` (`--no-index`), `propose` (`--target <shorthand\|rel-path>`, `--summary`, `--rationale`, `--source`, `--quote`), `--vault`, `--strict`, `--json` |
 | `metis lint` | 0-token structural check (inbox queue, proposals, broken `[[wikilinks]]`, `wiki/index.md` drift) | `--vault`, `--strict`, `--json`, `--fail-on-pending` |
 | `metis verify` | Strictly read-only memory accuracy audit (broken refs in `mind/` & `tasks/`, closed-task drift in `state.md`/`handoff.md`, stale `handoff.md`/`state.md`) | `--stale-days`, `--human`, `--json`, `--vault`, `--strict` |
 | `metis doctor` | Read-only health audit (config boundary, nested `.git` warning, adapters, FTS5 privacy audit, compaction hygiene, tasks integrity, lint) | `--vault`, `--strict`, `--json`, `--fail-on-pending`, `--no-python-probe` |
 | `metis hook session-start` | Emit `SessionStart` hot-context JSON (mind files, public open tasks, and latest public checkpoint safety net; `stdin` payload -> `stdout` JSON, fail-open) | `--adapter {antigravity,claude,codex,hermes}`, `--vault`, `--max-tokens` |
 | `metis hook pre-invocation` | Emit per-turn FTS5 context JSON (`PreInvocation` / `UserPromptSubmit`, fail-open) | `--adapter {antigravity,claude,codex,hermes}`, `--vault`, `--max-tokens`, `--limit`, `--no-sync` |
 | `metis hook stop` | Silently bootstrap a missing FTS5 index; optionally append a privacy-filtered per-device `stream/` trace when `[hooks].stream_trace = true` (off by default); block once with a `metis checkpoint` reminder when vault edits lack a subsequent checkpoint (`[hooks].require_checkpoint_on_edit = true` by default; set `false` to opt out, fail-open) | `--adapter {antigravity,claude,codex,hermes}`, `--vault` |
+| `metis hook pre-compact` | Emit a non-blocking reminder before context compaction: persist unsaved decisions to this session's `mind/handoff.md` card and record a `metis checkpoint` (respects `off the record` and `protected_files`). Claude Code receives plain text, which becomes instructions for the compaction summary; the other adapters receive their usual JSON injection format. Fail-open | `--adapter {antigravity,claude,codex,hermes}`, `--vault` |
 | `metis hook install` | Non-destructively write harness adapter files into a vault | `--adapter {antigravity,claude,codex,hermes,all}`, `--vault`, `--python`, `--json` |
 
 ### Common CLI Examples
@@ -96,6 +97,10 @@ metis learn add --candidate "SQLite FTS5 unicode61 removes Turkish diacritics" -
 metis learn list --scope metis --human
 metis learn dismiss lrn-1234abcd --reason "Promoted to wiki/search.md"
 
+# Human-gated memory maintenance & contradiction review (learnings + handoffs vs. memory baseline)
+metis distill prepare --review --max-tokens 6000
+metis distill prepare --review --json
+
 # Record a source-linked checkpoint and view a 7-day brief
 metis checkpoint --harness claude --session sess-1234abcd --summary "Completed FTS5 tests" --ref 02-projects/metis-roadmap.md --link https://github.com/akitass/metis
 metis brief --days 7 --human
@@ -113,7 +118,7 @@ metis task list --status active --human
 | Adapter | Vault Artifacts Written | Events / Bridge |
 | --- | --- | --- |
 | `antigravity` | `.agents/hooks.json` | `SessionStart`, `PreInvocation`, `Stop` |
-| `claude` | `.claude/settings.json` | `SessionStart`, `UserPromptSubmit`, `Stop` |
+| `claude` | `.claude/settings.json` | `SessionStart`, `UserPromptSubmit`, `Stop` (required) + `PreCompact` (optional since `v0.8.0`; `metis doctor` only hints when it is missing) |
 | `codex` | `.codex/hooks.json`, `.codex/config.toml` (`[features] hooks = true`) | `SessionStart`, `UserPromptSubmit`, `Stop` |
 | `hermes` | `.hermes/skills/metis-memory/SKILL.md`, `.hermes/hooks/metis-memory/HOOK.yaml`, `.hermes/hooks/metis-memory/handler.py` | `SKILL.md` CLI bridge (`metis hook ... --adapter hermes`) + Gateway events (`session:start`, `agent:end`, `session:end`). Never writes `~/.hermes/` or invents a JSON hook file. |
 
@@ -247,7 +252,7 @@ require_checkpoint_on_edit = true
 
 | Module | Responsibility |
 | --- | --- |
-| `metis/__main__.py` | Argparse CLI entrypoint for all 32 commands |
+| `metis/__main__.py` | Argparse CLI entrypoint for all 33 commands |
 | `metis/config.py` | `config.toml` parser, path traversal validation, out-of-vault runtime state paths |
 | `metis/privacy.py` | Fail-closed `PrivacyGuard` (path boundaries, symlinks/junctions, dot-paths, frontmatter visibility) |
 | `metis/frontmatter.py` | Zero-dependency YAML frontmatter parser and `validity: rejected` / `status: rejected` detector |
@@ -256,7 +261,8 @@ require_checkpoint_on_edit = true
 | `metis/checkpoints.py` | On-demand `stream/checkpoints.jsonl` + daily `stream/YYYY-MM-DD.md` recorder (`metis checkpoint`), latest public checkpoint reader, and read-only `metis brief` builder |
 | `metis/learn.py` | On-demand `stream/learnings.jsonl` ledger (`metis learn add|list|dismiss`) with secret/private redaction |
 | `metis/tasks.py` | Markdown task engine (`tasks/<id>.md`) with revision optimistic locking, strict evidence validation, and read-only audits |
-| `metis/hooks.py` | Harness-agnostic `SessionStart`, `PreInvocation`, and `Stop` lifecycle core |
+| `metis/hooks.py` | Harness-agnostic `SessionStart`, `PreInvocation`, `PreCompact`, and `Stop` lifecycle core |
+| `metis/sessions.py` | Out-of-vault session ledger (`session-ledger.json`) and one-time orphan-session `- Recovery notice:` detection |
 | `metis/adapters/` | Client-specific adapters (`antigravity.py`, `claude.py`, `codex.py`, `hermes.py`, registry in `__init__.py`) |
 | `metis/writer.py` | Safe note `read`, exclusive `create`, and SHA-256 optimistic-locking `edit` |
 | `metis/_io.py` | Same-directory atomic write (`fsync` + `os.replace`) and safe file helpers |

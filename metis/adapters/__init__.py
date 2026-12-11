@@ -9,6 +9,7 @@ core outputs back into each harness's expected JSON contract.
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -24,6 +25,7 @@ class NormalizedSessionStartEvent:
 
     vault_candidates: tuple[str, ...] = ()
     session_id: str = ""
+    transcript_path: str = ""
 
 
 @dataclass(frozen=True)
@@ -33,6 +35,19 @@ class NormalizedPreInvocationEvent:
     query: str = ""
     is_first_turn: bool = True
     vault_candidates: tuple[str, ...] = ()
+    session_id: str = ""
+    transcript_path: str = ""
+
+
+@dataclass(frozen=True)
+class NormalizedPreCompactEvent:
+    """Harness-agnostic pre-compaction input (`PreCompact`)."""
+
+    session_id: str = ""
+    trigger: str = ""
+    custom_instructions: str = ""
+    vault_candidates: tuple[str, ...] = ()
+    transcript_path: str = ""
 
 
 @dataclass(frozen=True)
@@ -66,6 +81,53 @@ class HookAdapter(Protocol):
     def parse_stop(self, payload: dict[str, Any]) -> NormalizedStopEvent: ...
 
     def format_stop_block(self, reason: str) -> dict[str, Any]: ...
+
+    def parse_pre_compact(self, payload: dict[str, Any]) -> NormalizedPreCompactEvent: ...
+
+    def format_pre_compact(self, reminder: str) -> dict[str, Any] | str: ...
+
+
+_META_CONTROL_RE = re.compile(r"[\r\n\t`]+")
+
+
+def payload_meta(payload: Any, keys: Sequence[str]) -> str:
+    """Return the first non-empty single-line string value among `keys` in a raw payload."""
+    if not isinstance(payload, dict):
+        return ""
+    for key in keys:
+        val = payload.get(key)
+        if isinstance(val, str):
+            cleaned = _META_CONTROL_RE.sub(" ", val).strip()
+            if cleaned:
+                return cleaned
+    return ""
+
+
+def payload_session_id(payload: Any) -> str:
+    """Extract a harness session identifier (`session_id`, `conversationId`, or `chat_id`)."""
+    return payload_meta(payload, ("session_id", "conversationId", "chat_id"))
+
+
+def payload_transcript_path(payload: Any) -> str:
+    """Extract an optional harness transcript path (`transcript_path`)."""
+    return payload_meta(payload, ("transcript_path", "transcriptPath"))
+
+
+def parse_pre_compact_payload(
+    payload: Any,
+    vault_candidates: tuple[str, ...],
+) -> NormalizedPreCompactEvent:
+    """Shared `PreCompact` payload normalization (the field set is identical across harnesses)."""
+    if not isinstance(payload, dict):
+        return NormalizedPreCompactEvent()
+    raw_custom = payload.get("custom_instructions")
+    return NormalizedPreCompactEvent(
+        session_id=payload_session_id(payload),
+        trigger=payload_meta(payload, ("trigger", "compaction_trigger", "reason")).lower(),
+        custom_instructions=raw_custom.strip() if isinstance(raw_custom, str) else "",
+        vault_candidates=vault_candidates,
+        transcript_path=payload_transcript_path(payload),
+    )
 
 
 def default_python_command() -> str:
@@ -306,7 +368,7 @@ from metis.adapters.antigravity import (
     install_antigravity_adapter,
 )
 from metis.adapters.claude import (
-    CLAUDE_EXPECTED_EVENTS,
+    CLAUDE_INSTALLED_EVENTS,
     ClaudeAdapter,
     install_claude_adapter,
 )
@@ -346,7 +408,7 @@ _INSTALL_SPECS: dict[str, AdapterInstallSpec] = {
     ),
     "claude": AdapterInstallSpec(
         name="claude",
-        events=CLAUDE_EXPECTED_EVENTS,
+        events=CLAUDE_INSTALLED_EVENTS,
         installer=install_claude_adapter,
     ),
     "codex": AdapterInstallSpec(
@@ -422,6 +484,7 @@ __all__ = [
     "HermesAdapter",
     "HookAdapter",
     "INSTALLABLE_ADAPTERS",
+    "NormalizedPreCompactEvent",
     "NormalizedPreInvocationEvent",
     "NormalizedSessionStartEvent",
     "NormalizedStopEvent",
@@ -432,5 +495,9 @@ __all__ = [
     "get_adapter",
     "get_adapter_events",
     "install_adapter_config",
+    "parse_pre_compact_payload",
+    "payload_meta",
+    "payload_session_id",
+    "payload_transcript_path",
     "resolve_install_adapters",
 ]

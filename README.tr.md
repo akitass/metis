@@ -31,6 +31,8 @@ flowchart LR
     Vault --> Stop["Düzenleme ve Kapanış<br/>(öneriler + checkpoint kapısı)"]
 ```
 
+Temiz kapanmayan oturumlar için iki güvenlik ağı var. Claude Code bağlamını sıkıştırmadan (compaction) önce `metis hook pre-compact`, ajana devir kartını ve checkpoint'ini kaydetmesini hatırlatır. Önceki bir oturum çöker ya da tur ortasında kapanır ve ikisini de bırakmazsa, sonraki `SessionStart` bir kereye mahsus `- Recovery notice:` satırı gösterir. Bunu sağlayan oturum kaydı (session ledger) kasanın dışında tutulur.
+
 <a id="kurulum"></a>
 ## Kurulum
 
@@ -94,7 +96,7 @@ Kurulumdan hemen sonra istemcinde şu 4 kısa testi deneyerek her sınırın ça
 
 | İstemci | Metis ne kurar? | Kurulum sonrası |
 | --- | --- | --- |
-| **Claude Code** | `.claude/settings.json` (`SessionStart`, `UserPromptSubmit`, `Stop`) | Kasa klasöründe yeni oturum aç |
+| **Claude Code** | `.claude/settings.json` (`SessionStart`, `UserPromptSubmit`, `PreCompact`, `Stop`) | Kasa klasöründe yeni oturum aç |
 | **Codex** | `.codex/hooks.json` + `.codex/config.toml` (`[features] hooks = true`) | `/hooks` ile kontrol edip yeni oturum aç |
 | **Google Antigravity** | `.agents/hooks.json` (`SessionStart`, `PreInvocation`, `Stop`) | Kasayı workspace olarak açıp yeni sohbet başlat |
 | **Hermes Agent** | `.hermes/skills/metis-memory/SKILL.md` + `.hermes/hooks/metis-memory/` | Hermes profilinde hook/skill'i etkinleştir |
@@ -114,11 +116,14 @@ metis --version                                                   # kurulu sür�
 metis setup --vault ~/my-vault --adapter <istemci>                # büyük güncellemelerde hook'ları yenile
 ```
 
+`0.8.0` öncesi bir sürümden mi geçiyorsun? Mevcut hook'ların çalışmaya devam eder. İsteğe bağlı `PreCompact` hatırlatıcısını eklemek için `metis hook install --adapter claude` (veya `metis setup`) komutunu yeniden çalıştır; o zamana kadar `metis doctor` yalnızca bir güncelleme ipucu gösterir.
+
 Güncelleme sırasında kullanıcı notlarına dokunulmaz. Düzenli sağlık kontrolü ve kayıpsız arşivleme için:
 
 ```bash
 metis brief            # Son checkpoint'ler, aktif devir kartları ve açık görevler
 metis proposals list   # Korumalı dosyalar için bekleyen önerileri incele
+metis distill prepare --review  # Hafıza inceleme paketi: yeni aktivite + öğrenimler, memory/rules/state ile karşılaştırmalı
 metis maintain         # FTS5 indeksini yenile + kayıpsız arşivleme + sağlık kontrolü
 metis verify           # Kırık bağlantı, görev kayması ve eski hafıza denetimi (salt-okunur)
 metis doctor --strict  # Yapılandırma, hook, gizlilik ve indeks kontrolü

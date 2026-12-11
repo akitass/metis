@@ -8,16 +8,24 @@ from typing import Any
 
 from metis._io import atomic_write_text
 from metis.adapters import (
+    NormalizedPreCompactEvent,
     NormalizedPreInvocationEvent,
     NormalizedSessionStartEvent,
     NormalizedStopEvent,
     clean_prompt_query,
     extract_stop_edit_hints,
     format_python_command_for_shell,
+    parse_pre_compact_payload,
+    payload_session_id,
+    payload_transcript_path,
 )
 
 CLAUDE_HOOK_MARKER = "metis hook"
+# Required events: vaults set up before v0.8.0 must keep passing `metis doctor`.
 CLAUDE_EXPECTED_EVENTS: tuple[str, ...] = ("SessionStart", "UserPromptSubmit", "Stop")
+# Optional bonus events installed since v0.8.0; their absence is only an upgrade hint.
+CLAUDE_OPTIONAL_EVENTS: tuple[str, ...] = ("PreCompact",)
+CLAUDE_INSTALLED_EVENTS: tuple[str, ...] = (*CLAUDE_EXPECTED_EVENTS, *CLAUDE_OPTIONAL_EVENTS)
 
 
 def _extract_candidates(payload: dict[str, Any]) -> tuple[str, ...]:
@@ -30,7 +38,7 @@ def _extract_candidates(payload: dict[str, Any]) -> tuple[str, ...]:
 
 
 class ClaudeAdapter:
-    """Translates Claude Code lifecycle hooks (`SessionStart`, `UserPromptSubmit`, `Stop`)."""
+    """Translates Claude Code lifecycle hooks (`SessionStart`, `UserPromptSubmit`, `PreCompact`, `Stop`)."""
 
     name = "claude"
 
@@ -41,6 +49,7 @@ class ClaudeAdapter:
         return NormalizedSessionStartEvent(
             vault_candidates=_extract_candidates(payload),
             session_id=session_id,
+            transcript_path=payload_transcript_path(payload),
         )
 
     def format_session_start(self, context: str) -> dict[str, Any]:
@@ -64,6 +73,8 @@ class ClaudeAdapter:
             query=query,
             is_first_turn=True,
             vault_candidates=_extract_candidates(payload),
+            session_id=payload_session_id(payload),
+            transcript_path=payload_transcript_path(payload),
         )
 
     def format_pre_invocation(self, context: str) -> dict[str, Any]:
@@ -105,6 +116,15 @@ class ClaudeAdapter:
             "reason": reason,
         }
 
+    def parse_pre_compact(self, payload: dict[str, Any]) -> NormalizedPreCompactEvent:
+        return parse_pre_compact_payload(payload, _extract_candidates(payload))
+
+    def format_pre_compact(self, reminder: str) -> str:
+        # Claude Code's `PreCompact` accepts no `additionalContext`: on exit 0 its plain
+        # stdout becomes instructions for the compaction summary, so the reminder survives
+        # into post-compaction context. JSON would be parsed as a hook decision instead.
+        return reminder if reminder.strip() else ""
+
 
 def build_claude_hooks_config(
     *,
@@ -131,6 +151,17 @@ def build_claude_hooks_config(
                     {
                         "type": "command",
                         "command": f"{py} -m metis hook pre-invocation --adapter claude",
+                    }
+                ],
+            }
+        ],
+        "PreCompact": [
+            {
+                "matcher": "",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": f"{py} -m metis hook pre-compact --adapter claude",
                     }
                 ],
             }

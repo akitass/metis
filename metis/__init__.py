@@ -77,12 +77,15 @@ from metis.distill import (
     ALLOWED_PROPOSAL_TARGETS,
     DistillBundle,
     DistillSourceItem,
+    ReviewPacket,
     append_proposal,
     collect_distill_bundle,
+    collect_review_packet,
     get_distill_state_path,
     is_protected_distill_target,
     mark_distilled,
     render_distill_prompt,
+    render_review_packet,
 )
 from metis.doctor import (
     ConfigAudit,
@@ -110,12 +113,14 @@ from metis.hooks import (
     UNTRUSTED_CONTEXT_LABEL,
     build_antigravity_hooks_config,
     build_claude_hooks_config,
+    build_pre_compact_reminder,
     build_pre_invocation_context,
     build_session_context,
     evaluate_stop_checkpoint_gate,
     format_pre_invocation_output,
     format_session_start_output,
     format_stop_block_output,
+    handle_pre_compact,
     handle_pre_invocation,
     handle_session_start,
     handle_stop,
@@ -223,6 +228,15 @@ from metis.verify import (
     format_verify_report,
     run_verify,
 )
+from metis.sessions import (
+    SESSION_LEDGER_FILENAME,
+    OrphanSession,
+    find_orphan_sessions,
+    get_session_ledger_path,
+    load_session_ledger,
+    record_session_event,
+    session_start_recovery,
+)
 from metis.writer import (
     ConflictError,
     NoteReadResult,
@@ -234,7 +248,7 @@ from metis.writer import (
     resolve_note_path,
 )
 
-__version__ = "0.7.1"
+__version__ = "0.8.0"
 
 __all__ = [
     "ALLOWED_PROPOSAL_TARGETS",
@@ -280,6 +294,9 @@ __all__ = [
     "DEFAULT_STREAM_TRACE",
     "DEFAULT_VERIFY_STALE_DAYS",
     "DistillBundle",
+    "OrphanSession",
+    "ReviewPacket",
+    "SESSION_LEDGER_FILENAME",
     "DistillSourceItem",
     "DoctorReport",
     "HandoffCard",
@@ -353,6 +370,7 @@ __all__ = [
     "build_session_context",
     "canonical_proposal_target",
     "collect_distill_bundle",
+    "collect_review_packet",
     "collect_interactive_answers",
     "compact_vault",
     "create_note",
@@ -393,6 +411,12 @@ __all__ = [
     "get_latest_public_checkpoint",
     "get_task",
     "handle_pre_invocation",
+    "handle_pre_compact",
+    "record_session_event",
+    "load_session_ledger",
+    "get_session_ledger_path",
+    "find_orphan_sessions",
+    "build_pre_compact_reminder",
     "handle_session_start",
     "handle_stop",
     "index_vault",
@@ -422,6 +446,7 @@ __all__ = [
     "reject_proposal",
     "render_default_config_toml",
     "render_distill_prompt",
+    "render_review_packet",
     "render_task_markdown",
     "render_vault_agents_markdown",
     "resolve_note_path",
@@ -432,6 +457,7 @@ __all__ = [
     "run_maintain",
     "run_verify",
     "search_vault",
+    "session_start_recovery",
     "setup_vault_hooks",
     "summarize_open_tasks",
     "update_task",

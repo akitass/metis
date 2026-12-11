@@ -168,6 +168,26 @@ def estimate_tokens(text: str) -> int:
     return max(1, char_est, word_est)
 
 
+def water_fill_allocations(needs: list[int], weights: list[float], available: int) -> list[int]:
+    """Distribute `available` tokens by weight; sections needing less than their share
+    take only what they need and their unused headroom flows to the remaining sections."""
+    allocs = [0] * len(needs)
+    active = [i for i in range(len(needs)) if needs[i] > 0]
+    pool = max(0, available)
+    while active:
+        total_w = sum(weights[i] for i in active) or 1.0
+        satisfied = [i for i in active if needs[i] <= pool * (weights[i] / total_w)]
+        if not satisfied:
+            for i in active:
+                allocs[i] = int(pool * (weights[i] / total_w))
+            break
+        for i in satisfied:
+            allocs[i] = needs[i]
+            pool -= needs[i]
+        active = [i for i in active if i not in satisfied]
+    return allocs
+
+
 def truncate_to_tokens(text: str, max_tokens: int) -> tuple[str, bool]:
     """Truncate `text` so `estimate_tokens(result) <= max_tokens`."""
     if max_tokens <= 0:

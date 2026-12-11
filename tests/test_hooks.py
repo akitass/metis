@@ -623,7 +623,7 @@ class TestHooks(unittest.TestCase):
                 )
                 self.assertEqual(
                     data["events"]["claude"],
-                    ["SessionStart", "UserPromptSubmit", "Stop"],
+                    ["SessionStart", "UserPromptSubmit", "Stop", "PreCompact"],
                 )
                 self.assertEqual(
                     data["events"]["codex"],

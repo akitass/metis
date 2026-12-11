@@ -2,6 +2,28 @@
 
 All notable changes to Metis are documented in this file.
 
+## [0.8.0] - 2026-12-11
+
+### Added
+- **Orphan session recovery notice (`metis/sessions.py`, `metis/hooks.py`, #29):**
+  - New out-of-vault session ledger (`<runtime_state_dir>/session-ledger.json`, capped at the newest 64 sessions, written atomically). It records `{session_id, adapter, started_at, last_seen_at, turns, closed, notified}`; `SessionStart` registers a session and each first-turn `PreInvocation` / `UserPromptSubmit` counts a turn. Sandboxed or read-only runtime dirs are skipped silently.
+  - A non-blocking `Stop` marks the session `closed`. A blocked checkpoint-gate `Stop` keeps it open, and a new turn re-opens it. A session also counts as closed when `mind/handoff.md` holds a card matching `session_id[:8]` or `stream/checkpoints.jsonl` holds a checkpoint for it (public files only, read through `PrivacyGuard`).
+  - On `SessionStart`, a *different* previous session that is unclosed and un-notified, has been idle for at least 10 minutes, and did real work (`turns >= 2`, a compaction, or a public vault edit inside its activity window) emits one header line after `- Pending queue:` / `- Health warning:`: `- Recovery notice: Previous session <id[:8]> (<adapter>) ended without a handoff card or checkpoint.` The session is then marked `notified` and never reported again. A harness transcript modified recently (`transcript_path` mtime) keeps parallel long-running sessions from being reported, and idle single-turn sessions without edits are marked `reviewed` so the edit scan never repeats for them.
+- **`PreCompact` lifecycle hook (`metis hook pre-compact`, #29):**
+  - New `metis hook pre-compact --adapter {antigravity,claude,codex,hermes} --vault` subcommand. It never blocks compaction and emits a reminder to save unsaved decisions to this session's `mind/handoff.md` card and to record a `metis checkpoint`. The reminder follows `protected_files` (a protected handoff file is routed to `metis proposals add`) and `off the record` (when the compaction request contains it, nothing is emitted). It also increments a `compactions` counter in the session ledger.
+  - Claude Code receives plain-text stdout, which Claude Code uses as instructions for the compaction summary (`PreCompact` does not accept `additionalContext`). Antigravity and Hermes use their existing JSON injection format; Codex mirrors the plain-text contract but is not installed (strict `hooks.json` schema).
+  - `build_claude_hooks_config` / `merge_claude_settings_config` now install `PreCompact` (idempotent, preserves user entries). Added `NormalizedPreCompactEvent`; `NormalizedSessionStartEvent` / `NormalizedPreInvocationEvent` now also carry `session_id` and `transcript_path` across all adapters.
+- **Memory maintenance & contradiction review packet (`metis distill prepare --review`, #25):**
+  - New `--review` flag (also accepted as `metis distill --review`). It assembles `1. New Activity & Tentative Learnings Since Last Cursor` (unprocessed `mind/handoff.md` cards, `checkpoints.jsonl` entries and `stream/` daily logs since the distill cursor, plus active un-dismissed `stream/learnings.jsonl` items), `2. Current Memory, Rules & Active State Baseline` (public `memory` / `rules` / `state` / `decisions` snapshots, flagging empty template files), and `3. Synthesis Instructions (Human-Gated)`. The instructions cover: durable facts via `metis note edit --expected-sha256`; corrections and protected updates via `metis proposals add` (never direct writes to `protected_files`); contradictions and stale entries across `state.md` / `memory.md` / `wiki/` presented for user confirmation; and `metis learn dismiss <id>` + `metis distill mark-done`.
+  - Token-budgeted with water-filled section shares (default `max(retrieval.max_tokens * 3, 6000)`). Items are kept newest-first; overflow is counted per section, and embedded note headings are demoted in text output so they never collide with packet sections. `--json` returns structured `activity`, `baseline`, and `synthesis_instructions` fields.
+  - Strict privacy: private paths, `visibility: private` notes, rejected frontmatter, and off-the-record cards, logs and learnings are excluded; secrets and inline private paths are redacted from cards and logs.
+  - `metis distill mark-done` also records processed handoff-card digests (`processed_handoff_cards`). Pre-`v0.8.0` cursors still load, and their cards count as unprocessed.
+
+### Changed
+- `metis doctor` treats Claude Code `PreCompact` as an optional bonus event. Vaults set up before `v0.8.0` keep passing, with only an informational upgrade hint (`metis hook install --adapter claude`); `PreCompact` is listed among the present events once installed.
+- Default `metis distill prepare` output is unchanged.
+- Extracted `water_fill_allocations` into `metis/search.py` and `iter_public_checkpoints` / `list_checkpoint_sessions` into `metis/checkpoints.py`. `get_latest_public_checkpoint` keeps its exact privacy filtering.
+
 ## [0.7.1] - 2026-12-11
 
 ### Fixed

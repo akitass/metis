@@ -74,7 +74,7 @@ class TestOnboarding(unittest.TestCase):
             claude = json.loads((vault / ".claude" / "settings.json").read_text(encoding="utf-8"))
             self.assertEqual(
                 set(claude["hooks"].keys()),
-                {"SessionStart", "UserPromptSubmit", "Stop"},
+                {"SessionStart", "UserPromptSubmit", "PreCompact", "Stop"},
             )
 
             # AGENTS.md has the full 5-section rules; CLAUDE.md points to @AGENTS.md.
@@ -293,7 +293,7 @@ class TestOnboarding(unittest.TestCase):
             claude = json.loads((vault / ".claude" / "settings.json").read_text(encoding="utf-8"))
             self.assertEqual(
                 set(claude["hooks"].keys()),
-                {"SessionStart", "UserPromptSubmit", "Stop"},
+                {"SessionStart", "UserPromptSubmit", "PreCompact", "Stop"},
             )
             self.assertEqual(
                 claude["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"],

@@ -8,10 +8,14 @@ from typing import Any
 
 from metis._io import atomic_write_text
 from metis.adapters import (
+    NormalizedPreCompactEvent,
     NormalizedPreInvocationEvent,
     NormalizedSessionStartEvent,
     NormalizedStopEvent,
     clean_prompt_query,
+    parse_pre_compact_payload,
+    payload_session_id,
+    payload_transcript_path,
     extract_stop_edit_hints,
     format_python_command_for_shell,
 )
@@ -68,6 +72,7 @@ class AntigravityAdapter:
         return NormalizedSessionStartEvent(
             vault_candidates=_extract_candidates(payload),
             session_id=session_id,
+            transcript_path=payload_transcript_path(payload),
         )
 
     def format_session_start(self, context: str) -> dict[str, Any]:
@@ -93,6 +98,8 @@ class AntigravityAdapter:
             query=query,
             is_first_turn=_is_first_turn_from_invocation_num(payload),
             vault_candidates=_extract_candidates(payload),
+            session_id=payload_session_id(payload),
+            transcript_path=payload_transcript_path(payload),
         )
 
     def format_pre_invocation(self, context: str) -> dict[str, Any]:
@@ -137,6 +144,13 @@ class AntigravityAdapter:
             "decision": "continue",
             "reason": reason,
         }
+
+    def parse_pre_compact(self, payload: dict[str, Any]) -> NormalizedPreCompactEvent:
+        return parse_pre_compact_payload(payload, _extract_candidates(payload))
+
+    def format_pre_compact(self, reminder: str) -> dict[str, Any]:
+        # Antigravity exposes no compaction event; reuse its non-blocking system-message step.
+        return self.format_session_start(reminder)
 
 
 def build_antigravity_hooks_config(

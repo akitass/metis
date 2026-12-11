@@ -22,6 +22,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PureWindowsPath
+from collections.abc import Iterator
 from typing import Any
 from urllib.parse import urlparse
 
@@ -747,24 +748,55 @@ def get_latest_public_checkpoint(
     and skips records whose refs/paths are exclusively private or violate
     `PrivacyGuard` boundaries.
     """
-    active_guard = guard if guard is not None else PrivacyGuard(config)
+    for rec in iter_public_checkpoints(config, guard=guard):
+        return rec
+    return None
+
+
+def _load_public_checkpoint_records(
+    config: VaultConfig,
+    guard: PrivacyGuard,
+) -> list[CheckpointRecord]:
+    """Load raw checkpoint records only when the checkpoints file itself is public and in-vault."""
     checkpoints_path = config.checkpoints_file
-    if active_guard.is_private_path(checkpoints_path) or active_guard.is_hidden_path(checkpoints_path):
-        return None
+    if guard.is_private_path(checkpoints_path) or guard.is_hidden_path(checkpoints_path):
+        return []
     if not checkpoints_path.is_file():
-        return None
-    if checkpoints_path.is_symlink() and not active_guard.is_within_vault(checkpoints_path):
-        return None
-    if active_guard.is_private_file(checkpoints_path):
-        return None
-
+        return []
+    if checkpoints_path.is_symlink() and not guard.is_within_vault(checkpoints_path):
+        return []
+    if guard.is_private_file(checkpoints_path):
+        return []
     try:
-        raw_records = _load_existing_checkpoints(checkpoints_path)
+        return _load_existing_checkpoints(checkpoints_path)
     except (OSError, UnicodeDecodeError):
-        return None
+        return []
 
+
+def list_checkpoint_sessions(
+    config: VaultConfig,
+    *,
+    guard: PrivacyGuard | None = None,
+) -> set[str]:
+    """Return lowercased session identifiers present in a public `<stream>/checkpoints.jsonl`."""
+    active_guard = guard if guard is not None else PrivacyGuard(config)
+    return {
+        rec.session.strip().lower()
+        for rec in _load_public_checkpoint_records(config, active_guard)
+        if rec.session.strip()
+    }
+
+
+def iter_public_checkpoints(
+    config: VaultConfig,
+    *,
+    guard: PrivacyGuard | None = None,
+) -> Iterator[CheckpointRecord]:
+    """Yield privacy-sanitized public checkpoints newest-first (same filters as `SessionStart`)."""
+    active_guard = guard if guard is not None else PrivacyGuard(config)
+    raw_records = _load_public_checkpoint_records(config, active_guard)
     if not raw_records:
-        return None
+        return
 
     indexed: list[tuple[datetime, int, CheckpointRecord]] = []
     for idx, rec in enumerate(raw_records):
@@ -772,7 +804,7 @@ def get_latest_public_checkpoint(
         if dt is not None:
             indexed.append((dt.astimezone(timezone.utc), idx, rec))
     if not indexed:
-        return None
+        return
 
     indexed.sort(key=lambda item: (item[0], item[1]), reverse=True)
 
@@ -826,7 +858,7 @@ def get_latest_public_checkpoint(
             except ValueError:
                 continue
 
-        return CheckpointRecord(
+        yield CheckpointRecord(
             event_id=sanitized_event_id,
             timestamp=rec.timestamp,
             harness=sanitized_harness,
@@ -837,8 +869,6 @@ def get_latest_public_checkpoint(
             private_refs_count=hidden_count,
             redacted_secrets=total_sec,
         )
-
-    return None
 
 
 def record_checkpoint(

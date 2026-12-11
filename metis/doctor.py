@@ -29,7 +29,11 @@ from metis.adapters.antigravity import (
     ANTIGRAVITY_HOOK_KEY,
     _is_metis_antigravity_entry,
 )
-from metis.adapters.claude import CLAUDE_EXPECTED_EVENTS, _is_metis_claude_entry
+from metis.adapters.claude import (
+    CLAUDE_EXPECTED_EVENTS,
+    CLAUDE_OPTIONAL_EVENTS,
+    _is_metis_claude_entry,
+)
 from metis.adapters.codex import (
     CODEX_ALLOWED_ROOT_KEYS,
     CODEX_EXPECTED_EVENTS,
@@ -727,7 +731,9 @@ def _audit_claude_hooks(
         for item in entries:
             if _is_metis_claude_entry(item):
                 any_metis_entry = True
-                if event_name in expected and event_name not in present_events:
+                if (
+                    event_name in expected or event_name in CLAUDE_OPTIONAL_EVENTS
+                ) and event_name not in present_events:
                     present_events.append(event_name)
                 nested = item.get("hooks")
                 if not isinstance(nested, list):
@@ -769,6 +775,13 @@ def _audit_claude_hooks(
         issues.append(
             f"Claude Code Metis hooks are incomplete in {path}; missing event(s): {', '.join(missing)}."
         )
+    # Optional bonus events (v0.8.0+) never fail older setups: surface an upgrade hint only.
+    missing_optional = tuple(ev for ev in CLAUDE_OPTIONAL_EVENTS if ev not in present_events)
+    if any_metis_entry and missing_optional:
+        warnings.append(
+            f"Claude Code hooks in {path} predate optional event(s) {', '.join(missing_optional)}; "
+            "run 'metis hook install --adapter claude' to add the pre-compaction reminder."
+        )
 
     py_cmds = tuple(commands)
     python_ok: bool | None = None
@@ -789,11 +802,17 @@ def _audit_claude_hooks(
             valid_json=True,
             installed=True,
             expected_events=expected,
-            present_events=tuple(ev for ev in expected if ev in present_events),
+            present_events=tuple(
+                ev for ev in (*expected, *CLAUDE_OPTIONAL_EVENTS) if ev in present_events
+            ),
             missing_events=missing,
             python_commands=py_cmds,
             python_ok=python_ok,
             issues=tuple(issues),
+            details={
+                "optional_events": list(CLAUDE_OPTIONAL_EVENTS),
+                "missing_optional_events": list(missing_optional),
+            },
         ),
         warnings,
     )

@@ -29,12 +29,15 @@ from metis.config import ConfigError, DEFAULT_ASSISTANT_NAME, find_vault_root, l
 from metis.distill import (
     append_proposal,
     collect_distill_bundle,
+    collect_review_packet,
     mark_distilled,
     render_distill_prompt,
+    render_review_packet,
 )
 from metis.doctor import format_doctor_report, run_doctor
 from metis.hooks import (
     DEFAULT_PRE_INVOCATION_LIMIT,
+    handle_pre_compact,
     handle_pre_invocation,
     handle_session_start,
     handle_stop,
@@ -314,6 +317,30 @@ def _cmd_hook_stop(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_hook_pre_compact(args: argparse.Namespace) -> int:
+    _configure_hook_stdio()
+    try:
+        payload = _read_stdin_json()
+        output = handle_pre_compact(
+            payload,
+            adapter=args.adapter,
+            explicit_vault=args.vault,
+        )
+    except Exception as exc:  # Fail open so hooks never block context compaction.
+        _emit_hook_warning(exc)
+        output = {}
+    if isinstance(output, str):
+        # Plain-text contract (Claude Code `PreCompact`): stdout feeds the compaction summary.
+        if output.strip():
+            try:
+                print(output)
+            except Exception:
+                pass
+        return 0
+    _emit_hook_json(output)
+    return 0
+
+
 def _cmd_hook_install(args: argparse.Namespace) -> int:
     vault_root = _resolve_vault_arg(args.vault)
     adapters = resolve_install_adapters(args.adapters)
@@ -371,6 +398,17 @@ def _cmd_setup(args: argparse.Namespace) -> int:
 def _cmd_distill_prepare(args: argparse.Namespace) -> int:
     vault_root = _resolve_vault_arg(getattr(args, "vault", None))
     cfg = load_config(vault_root, require_file=getattr(args, "strict", False))
+    if getattr(args, "review", False):
+        packet = collect_review_packet(
+            cfg,
+            include_all=getattr(args, "all", False),
+            max_tokens=getattr(args, "max_tokens", None),
+        )
+        if getattr(args, "json", False):
+            _print_json_safe(packet.to_dict())
+        else:
+            _print_text_safe(render_review_packet(packet, cfg))
+        return 0
     bundle = collect_distill_bundle(
         cfg,
         include_all=getattr(args, "all", False),
@@ -1314,6 +1352,19 @@ def build_parser() -> argparse.ArgumentParser:
     stop_parser.add_argument("--vault", help="Explicit path to vault root.")
     stop_parser.set_defaults(func=_cmd_hook_stop)
 
+    pc_parser = hook_sub.add_parser(
+        "pre-compact",
+        help="Emit a non-blocking reminder to persist handoff/checkpoint before context compaction.",
+    )
+    pc_parser.add_argument(
+        "--adapter",
+        choices=HOOK_ADAPTERS,
+        default="antigravity",
+        help="Target agent hook output contract.",
+    )
+    pc_parser.add_argument("--vault", help="Explicit path to vault root.")
+    pc_parser.set_defaults(func=_cmd_hook_pre_compact)
+
     install_parser = hook_sub.add_parser(
         "install",
         help="Non-destructively write harness adapter configs into a vault.",
@@ -1345,6 +1396,12 @@ def build_parser() -> argparse.ArgumentParser:
     distill_parser.add_argument("--all", action="store_true", default=False, help="Include unchanged sources.")
     distill_parser.add_argument("--max-tokens", type=int, default=None, help="Token budget for packet.")
     distill_parser.add_argument("--json", action="store_true", default=False, help="Output JSON.")
+    distill_parser.add_argument(
+        "--review",
+        action="store_true",
+        default=False,
+        help="Emit the human-gated memory maintenance & contradiction review packet instead.",
+    )
     distill_parser.set_defaults(func=_cmd_distill_prepare)
 
     distill_sub = distill_parser.add_subparsers(dest="distill_command", required=False)
@@ -1355,6 +1412,7 @@ def build_parser() -> argparse.ArgumentParser:
     dp_prepare.add_argument("--all", action="store_true", default=argparse.SUPPRESS)
     dp_prepare.add_argument("--max-tokens", type=int, default=argparse.SUPPRESS)
     dp_prepare.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    dp_prepare.add_argument("--review", action="store_true", default=argparse.SUPPRESS)
     dp_prepare.set_defaults(func=_cmd_distill_prepare)
 
     dp_done = distill_sub.add_parser("mark-done", help="Advance out-of-vault distill cursor and refresh index.")

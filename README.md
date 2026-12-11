@@ -31,6 +31,8 @@ flowchart LR
     Vault --> Stop["Edit & Stop<br/>(proposals + checkpoint gate)"]
 ```
 
+Two safety nets cover sessions that never reach a clean stop. Before Claude Code compacts its context, `metis hook pre-compact` reminds the agent to save its handoff card and a checkpoint. If a previous session crashed or was closed mid-turn without either, the next `SessionStart` shows a one-time `- Recovery notice:` line. The session ledger behind it lives outside the vault.
+
 <a id="setup"></a>
 ## Setup
 
@@ -94,7 +96,7 @@ Run these quick checks in your client right after setup to see each boundary in 
 
 | Client | What Metis configures | After setup |
 | --- | --- | --- |
-| **Claude Code** | `.claude/settings.json` (`SessionStart`, `UserPromptSubmit`, `Stop`) | Open a new session in the vault folder |
+| **Claude Code** | `.claude/settings.json` (`SessionStart`, `UserPromptSubmit`, `PreCompact`, `Stop`) | Open a new session in the vault folder |
 | **Codex** | `.codex/hooks.json` + `.codex/config.toml` (`[features] hooks = true`) | Review hooks via `/hooks` and open a new session |
 | **Google Antigravity** | `.agents/hooks.json` (`SessionStart`, `PreInvocation`, `Stop`) | Open the vault as a workspace and start a new chat |
 | **Hermes Agent** | `.hermes/skills/metis-memory/SKILL.md` + `.hermes/hooks/metis-memory/` | Enable the hook/skill in your Hermes profile |
@@ -114,11 +116,14 @@ metis --version                                                   # verify insta
 metis setup --vault ~/my-vault --adapter <client>                 # refresh hooks after major updates
 ```
 
+Upgrading from a version before `0.8.0`? Your existing hooks keep working. Re-run `metis hook install --adapter claude` (or `metis setup`) to add the optional `PreCompact` reminder; until you do, `metis doctor` only prints an upgrade hint.
+
 User notes are never overwritten when upgrading. For routine health checks and lossless archiving:
 
 ```bash
 metis brief            # Recent checkpoints, active handoffs, and open tasks
 metis proposals list   # Review pending edits to protected files
+metis distill prepare --review  # Memory review packet: new activity + learnings vs. memory/rules/state
 metis maintain         # Refresh FTS5 index + lossless archive compact + health check
 metis verify           # Read-only audit for broken links, task drift, and stale memory
 metis doctor --strict  # Full config, hooks, privacy, and index check
