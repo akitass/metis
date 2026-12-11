@@ -13,6 +13,11 @@ Design invariants:
   - Never stores private (`private/`, `privacy.exclude_paths`, `visibility: private`),
     hidden dot-paths, or vault-escaping paths in `source`.
 - Atomic JSONL writes via `atomic_write_text`.
+- Multi-device sharding: readers always merge `<stream>/learnings.jsonl` with every
+  `<stream>/learnings.<device>.jsonl` shard. With `[hooks].shard_stream_by_device = true`,
+  new learnings and dismissals go to this device's shard only; dismissing a learning
+  stored in another ledger appends a dismissed copy (a tombstone) instead of rewriting
+  another device's file, so Git-synced devices never edit the same file.
 """
 
 from __future__ import annotations
@@ -126,8 +131,12 @@ class LearningWriteResult:
         }
 
 
-def _assert_learnings_file_public(config: VaultConfig, guard: PrivacyGuard) -> Path:
-    path = config.learnings_file
+def _assert_learnings_file_public(
+    config: VaultConfig,
+    guard: PrivacyGuard,
+    path: Path | None = None,
+) -> Path:
+    path = config.learnings_file if path is None else path
     if guard.is_private_path(path) or guard.is_hidden_path(path):
         raise ValueError("Configured learnings file resolves inside a private or hidden path.")
     if path.exists() or _is_link_or_junction(path):
@@ -155,6 +164,92 @@ def _load_records(path: Path) -> list[LearningRecord]:
         if rec is not None:
             records.append(rec)
     return records
+
+
+def _is_public_ledger(guard: PrivacyGuard, path: Path) -> bool:
+    if guard.is_private_path(path) or guard.is_hidden_path(path):
+        return False
+    if not path.is_file():
+        return False
+    if _is_link_or_junction(path) and not guard.is_within_vault(path):
+        return False
+    return True
+
+
+def _merge_learning_records(records: list[LearningRecord]) -> list[LearningRecord]:
+    """Merge records sharing an `id`: the earliest copy wins, and any dismissal applies.
+
+    When several dismissals exist, the earliest `dismissed_at` wins so every device
+    converges on the same merged view.
+    """
+    order: list[str] = []
+    base: dict[str, LearningRecord] = {}
+    dismissal: dict[str, LearningRecord] = {}
+    for rec in records:
+        if rec.id not in base:
+            order.append(rec.id)
+            base[rec.id] = rec
+        if rec.status == "dismissed":
+            prev = dismissal.get(rec.id)
+            if prev is None or (rec.dismissed_at or "~") < (prev.dismissed_at or "~"):
+                dismissal[rec.id] = rec
+    merged: list[LearningRecord] = []
+    for rec_id in order:
+        rec = base[rec_id]
+        dis = dismissal.get(rec_id)
+        if dis is not None and rec.status != "dismissed":
+            rec = LearningRecord(
+                id=rec.id,
+                timestamp=rec.timestamp,
+                candidate=rec.candidate,
+                source=rec.source,
+                scope=rec.scope,
+                session=rec.session,
+                status="dismissed",
+                dismissed_at=dis.dismissed_at,
+                dismissed_reason=dis.dismissed_reason,
+                redacted_secrets=max(rec.redacted_secrets, dis.redacted_secrets),
+                private_redacted=max(rec.private_redacted, dis.private_redacted),
+            )
+        merged.append(rec)
+    return merged
+
+
+def load_learning_records(
+    config: VaultConfig,
+    guard: PrivacyGuard | None = None,
+) -> list[LearningRecord]:
+    """Merge `learnings.jsonl` with every `learnings.<device>.jsonl` shard (public files only).
+
+    Records are ordered chronologically by `timestamp` (stable on ties) and merged by `id`.
+    """
+    active_guard = guard if guard is not None else PrivacyGuard(config)
+    keyed: list[tuple[tuple[str, int, int], LearningRecord]] = []
+    for file_idx, ledger in enumerate(config.learning_ledger_files):
+        if not _is_public_ledger(active_guard, ledger):
+            continue
+        try:
+            records = _load_records(ledger)
+        except (OSError, UnicodeDecodeError):
+            continue
+        for line_idx, rec in enumerate(records):
+            keyed.append(((_sortable_timestamp(rec.timestamp), file_idx, line_idx), rec))
+    keyed.sort(key=lambda item: item[0])
+    return _merge_learning_records([rec for _key, rec in keyed])
+
+
+def _sortable_timestamp(raw: str) -> str:
+    """Normalize an ISO-8601 timestamp to a UTC string that sorts chronologically."""
+    text = (raw or "").strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return f"~{raw}"
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).isoformat()
 
 
 def _write_records(path: Path, records: list[LearningRecord]) -> None:
@@ -258,15 +353,23 @@ def add_learning(
     scope: str = "",
     session: str = "",
     now: datetime | None = None,
+    device_slug: str | None = None,
 ) -> LearningWriteResult:
-    """Append a learning candidate to `<stream>/learnings.jsonl` (created on demand)."""
+    """Append a learning candidate to the learnings ledger (created on demand).
+
+    The ledger is `<stream>/learnings.jsonl`, or this device's
+    `<stream>/learnings.<device>.jsonl` shard when `shard_stream_by_device` is enabled.
+    """
     if not isinstance(candidate, str) or not candidate.strip():
         raise ValueError("Learning candidate must be a non-empty string.")
     if "\x00" in candidate:
         raise ValueError("Learning candidate contains invalid NUL characters.")
 
     guard = PrivacyGuard(config)
-    learnings_path = _assert_learnings_file_public(config, guard)
+    _assert_learnings_file_public(config, guard)
+    learnings_path = _assert_learnings_file_public(
+        config, guard, config.learnings_write_file(device_slug)
+    )
     root = config.vault_root.resolve()
     learnings_rel = rel_posix(learnings_path, root)
 
@@ -281,7 +384,7 @@ def add_learning(
     iso_ts = (now if now is not None else datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
 
     existing = _load_records(learnings_path)
-    existing_ids = {r.id for r in existing}
+    existing_ids = {r.id for r in existing} | {r.id for r in load_learning_records(config, guard)}
     rec_id = _derive_learning_id(
         existing_ids,
         timestamp=iso_ts,
@@ -319,16 +422,14 @@ def list_learnings(
     scope: str | None = None,
     include_dismissed: bool = False,
 ) -> list[LearningRecord]:
-    """Read-only listing of learning candidates from `<stream>/learnings.jsonl`."""
+    """Read-only listing of learning candidates merged across all learnings ledgers."""
     guard = PrivacyGuard(config)
-    learnings_path = _assert_learnings_file_public(config, guard)
-    if not learnings_path.is_file():
-        return []
+    _assert_learnings_file_public(config, guard)
 
     scope_filter = scope.strip().lower() if isinstance(scope, str) and scope.strip() else None
     results: list[LearningRecord] = []
 
-    for rec in _load_records(learnings_path):
+    for rec in load_learning_records(config, guard):
         if not include_dismissed and rec.status == "dismissed":
             continue
         if scope_filter is not None and rec.scope.lower() != scope_filter:
@@ -363,31 +464,31 @@ def dismiss_learning(
     *,
     reason: str = "",
     now: datetime | None = None,
+    device_slug: str | None = None,
 ) -> LearningWriteResult:
-    """Mark an active learning candidate as dismissed in `<stream>/learnings.jsonl`."""
+    """Mark an active learning candidate as dismissed (searching every ledger).
+
+    A record stored in the write ledger is updated in place. A record stored in another
+    ledger (e.g. another device's shard) gets a dismissed copy appended to the write
+    ledger, which readers merge by `id`.
+    """
     ident = str(learning_id or "").strip()
     if not ident:
         raise ValueError("Learning identifier must be a non-empty ID.")
 
     guard = PrivacyGuard(config)
-    learnings_path = _assert_learnings_file_public(config, guard)
-    if not learnings_path.is_file():
-        raise FileNotFoundError(f"Learning candidate not found: {ident!r}")
+    _assert_learnings_file_public(config, guard)
+    learnings_path = _assert_learnings_file_public(
+        config, guard, config.learnings_write_file(device_slug)
+    )
 
     root = config.vault_root.resolve()
     learnings_rel = rel_posix(learnings_path, root)
-    records = _load_records(learnings_path)
-
-    target_idx: int | None = None
-    for idx, rec in enumerate(records):
-        if rec.id == ident:
-            target_idx = idx
-            break
-
-    if target_idx is None:
+    merged = {rec.id: rec for rec in load_learning_records(config, guard)}
+    existing = merged.get(ident)
+    if existing is None:
         raise FileNotFoundError(f"Learning candidate not found: {ident!r}")
 
-    existing = records[target_idx]
     if existing.status == "dismissed":
         return LearningWriteResult(
             action="dismiss",
@@ -412,7 +513,12 @@ def dismiss_learning(
         redacted_secrets=existing.redacted_secrets + rsn_sec,
         private_redacted=existing.private_redacted + rsn_priv,
     )
-    records[target_idx] = updated
+    records = _load_records(learnings_path) if learnings_path.is_file() else []
+    target_idx = next((idx for idx, rec in enumerate(records) if rec.id == ident), None)
+    if target_idx is not None:
+        records[target_idx] = updated
+    else:
+        records.append(updated)
     _write_records(learnings_path, records)
 
     return LearningWriteResult(

@@ -125,6 +125,7 @@ def _load_distill_state(config: VaultConfig) -> dict[str, Any]:
         "last_distilled_at": None,
         "processed_hashes": {},
         "processed_handoff_cards": [],
+        "processed_checkpoint_ids": None,
     }
     if not path.is_file():
         return empty
@@ -142,6 +143,12 @@ def _load_distill_state(config: VaultConfig) -> dict[str, Any]:
         # Absent in pre-v0.8.0 cursors: every current handoff card counts as unprocessed.
         "processed_handoff_cards": (
             [str(c) for c in cards if isinstance(c, str)] if isinstance(cards, list) else []
+        ),
+        # Absent in pre-v0.9.0 cursors (`None`): fall back to the `last_distilled_at` time cursor.
+        "processed_checkpoint_ids": (
+            [str(c) for c in parsed["processed_checkpoint_ids"] if isinstance(c, str)]
+            if isinstance(parsed.get("processed_checkpoint_ids"), list)
+            else None
         ),
     }
 
@@ -301,6 +308,9 @@ def mark_distilled(
 ) -> dict[str, Any]:
     """Record current SHA-256 watermarks of public `inbox` and `stream` notes outside the vault."""
     guard = PrivacyGuard(config)
+    # Lazy import: `checkpoints -> tasks -> writer -> distill` would otherwise form a cycle.
+    from metis.checkpoints import iter_public_checkpoints
+
     sources = _scan_public_sources(config, guard)
     hashes = {rel: digest for _, rel, digest, _ in sources}
     ts = (now if now is not None else datetime.now(timezone.utc)).isoformat()
@@ -310,6 +320,10 @@ def mark_distilled(
         "processed_hashes": hashes,
         "processed_handoff_cards": sorted(
             {_handoff_card_digest(card) for card in _load_public_handoff_cards(config, guard)}
+        ),
+        # Event ids (not a time cursor) so checkpoints from a device shard that syncs late still surface.
+        "processed_checkpoint_ids": sorted(
+            {rec.event_id for rec in iter_public_checkpoints(config, guard=guard)}
         ),
     }
     state_path = get_distill_state_path(config)
@@ -855,6 +869,8 @@ def collect_review_packet(
         else None
     )
     processed_cards = set(state["processed_handoff_cards"]) if not include_all else set()
+    raw_cp_ids = state["processed_checkpoint_ids"]
+    processed_cp_ids = set(raw_cp_ids) if raw_cp_ids is not None and not include_all else None
 
     # --- Section 1 candidates (newest first) ---
     card_items: list[tuple[dict[str, Any], str, str]] = []
@@ -877,9 +893,13 @@ def collect_review_packet(
 
     checkpoint_items: list[tuple[dict[str, Any], str, str]] = []
     for rec in iter_public_checkpoints(config, guard=guard):
-        rec_dt = _parse_iso_timestamp(rec.timestamp)
-        if cursor_dt is not None and (rec_dt is None or rec_dt <= cursor_dt):
-            continue
+        if processed_cp_ids is not None:
+            if rec.event_id in processed_cp_ids:
+                continue
+        else:
+            rec_dt = _parse_iso_timestamp(rec.timestamp)
+            if cursor_dt is not None and (rec_dt is None or rec_dt <= cursor_dt):
+                continue
         record = {
             "event_id": rec.event_id,
             "timestamp": rec.timestamp,

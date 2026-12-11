@@ -157,29 +157,31 @@ def build_antigravity_hooks_config(
     *,
     python_cmd: str | None = None,
     timeout: int = 10,
+    extra_args: str = "",
 ) -> dict[str, Any]:
-    """Build the Metis entry for `.agents/hooks.json`."""
+    """Build the Metis entry for `.agents/hooks.json` (`extra_args` is appended to every command)."""
     py = format_python_command_for_shell(python_cmd)
+    extra_args = f" {extra_args.strip()}" if extra_args.strip() else ""
     return {
         ANTIGRAVITY_HOOK_KEY: {
             "SessionStart": [
                 {
                     "type": "command",
-                    "command": f"{py} -m metis hook session-start --adapter antigravity",
+                    "command": f"{py} -m metis hook session-start --adapter antigravity{extra_args}",
                     "timeout": timeout,
                 }
             ],
             "PreInvocation": [
                 {
                     "type": "command",
-                    "command": f"{py} -m metis hook pre-invocation --adapter antigravity",
+                    "command": f"{py} -m metis hook pre-invocation --adapter antigravity{extra_args}",
                     "timeout": timeout,
                 }
             ],
             "Stop": [
                 {
                     "type": "command",
-                    "command": f"{py} -m metis hook stop --adapter antigravity",
+                    "command": f"{py} -m metis hook stop --adapter antigravity{extra_args}",
                     "timeout": timeout,
                 }
             ],
@@ -198,10 +200,13 @@ def merge_antigravity_hooks_config(
     *,
     python_cmd: str | None = None,
     timeout: int = 10,
+    extra_args: str = "",
 ) -> dict[str, Any]:
     """Idempotently merge Metis hooks into an existing `.agents/hooks.json` dict."""
     merged = dict(existing) if isinstance(existing, dict) else {}
-    desired_group = build_antigravity_hooks_config(python_cmd=python_cmd, timeout=timeout)[
+    desired_group = build_antigravity_hooks_config(
+        python_cmd=python_cmd, timeout=timeout, extra_args=extra_args
+    )[
         ANTIGRAVITY_HOOK_KEY
     ]
     existing_group = (

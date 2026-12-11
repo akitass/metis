@@ -103,6 +103,21 @@ Kurulumdan hemen sonra istemcinde şu 4 kısa testi deneyerek her sınırın ça
 
 Başka bir istemci mi lazım? Tüm adaptörler `metis/adapters/` altında küçük ve bağımsız modüller olarak durur.
 
+## Harici kod depoları
+
+Kod depoların kasanın dışında durur; bu yüzden orada çalışan ajanlar normalde kurallarını ve proje bağlamını görmez. `metis bridge`, depoya hafif hook'lar kurar ve bunlar kasandan projeye özel sade bir bağlam paketi çeker.
+
+```bash
+metis bridge install ~/code/my-app --project my-app --vault ~/my-vault --adapter claude
+metis bridge list --vault ~/my-vault
+metis bridge remove ~/code/my-app --vault ~/my-vault
+```
+
+- **Oturum ne alır:** global ve `[scope: my-app]` kuralları, açık profilin, proje özet notu, projeye ait açık görevler ve projeden bahseden son açık checkpoint.
+- **Stop, depo düzenlemelerinde asla engellemez:** checkpoint kapısı yalnızca kasa içindeki dosya değişikliklerinde devreye girer.
+- **Yıkıcı değil:** kurulum ve kaldırma yalnızca Metis'in kendi `--bridged` hook girdilerine dokunur; diğer hook'ların ve ayarların korunur, yeniden kurulum güvenlidir. Daemon, symlink yoktur; kasa içeriği depoya kopyalanmaz.
+- **Hook dosyalarını sürüm kontrolünün dışında tut:** makineye özgü mutlak yollar içerirler; `.gitignore` veya `.git/info/exclude` dosyasına ekle.
+
 ## Güncelleme ve bakım
 
 Metis'i kurduğun paket yöneticisiyle güncelleyip gerektiğinde kasa hook'larını tazeleyebilirsin:
@@ -131,6 +146,17 @@ metis doctor --strict  # Yapılandırma, hook, gizlilik ve indeks kontrolü
 
 `mind/handoff.md`, `mind/state.md` ve `stream/` içindeki eski kayıtlar `mind/archive/` altına kayıpsız taşınır; Metis kullanıcı notlarını silmez.
 
+### Birden fazla cihaz
+
+Kasayı Git ile cihazlar arasında senkronluyorsan (ör. dizüstü bilgisayar ve Hermes Agent çalıştıran bir ev sunucusu), iki makinenin aynı dosyaya yazmaması için cihaz başına stream dosyalarını aç:
+
+```toml
+[hooks]
+shard_stream_by_device = true
+```
+
+Yeni checkpoint'ler, öğrenimler ve günlük kayıtlar cihaz adıyla biten dosyalara yazılır (`METIS_DEVICE_ID` veya bilgisayar adı). Okuyucular tüm parçaları her zaman birleştirir; bu yüzden mevcut kasalarda açmak güvenlidir.
+
 ## Gizlilik, maliyet ve taşıma
 
 - **Yerel dosyalar ve model sağlayıcıları:** Notların kasadaki düz Markdown dosyalarında, SQLite FTS5 indeksi ise kasa dışında diskin üzerinde kalır. Sohbette seçilen açık bağlam parçaları AI istemcine verilir; istemcinin kendi model sağlayıcısı ve hesap koşulları geçerlidir. `private/` ve `visibility: private` kuralları Metis'in indeks, hook, arama ve özet katmanlarını yönetir; ajana tüm klasör için doğrudan dosya erişimi verdiysen işletim sistemi düzeyinde bir sandbox oluşturmaz.
@@ -141,7 +167,7 @@ metis doctor --strict  # Yapılandırma, hook, gizlilik ve indeks kontrolü
 
 | Konu | Bağlantı |
 | --- | --- |
-| Tüm 32 CLI komutu, `config.toml` ve güvenli `sha256` düzenleme | [docs/REFERENCE.md](docs/REFERENCE.md) |
+| Tüm 36 CLI komutu, `config.toml` ve güvenli `sha256` düzenleme | [docs/REFERENCE.md](docs/REFERENCE.md) |
 | ChatGPT, Claude veya Gemini'den taşıma | [docs/MIGRATION.md](docs/MIGRATION.md) |
 | Sürüm geçmişi | [CHANGELOG.md](CHANGELOG.md) |
 | Katkı ve hata bildirimi | [CONTRIBUTING.md](CONTRIBUTING.md) · [Issues](https://github.com/akitass/metis/issues) |

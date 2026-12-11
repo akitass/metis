@@ -12,6 +12,7 @@ import hashlib
 import math
 import os
 import re
+import socket
 import sys
 import tomllib
 from dataclasses import dataclass
@@ -20,6 +21,7 @@ from typing import Any
 
 CONFIG_FILENAME = "config.toml"
 STATE_DIR_ENV_VAR = "METIS_STATE_DIR"
+DEVICE_ID_ENV_VAR = "METIS_DEVICE_ID"
 
 DEFAULT_VAULT_NAME = "MyBrain"
 DEFAULT_LANGUAGE = "en"
@@ -42,6 +44,7 @@ DEFAULT_LEARNINGS_FILENAME = "learnings.jsonl"
 DEFAULT_VERIFY_STALE_DAYS = 14
 DEFAULT_STREAM_TRACE = False
 DEFAULT_REQUIRE_CHECKPOINT_ON_EDIT = True
+DEFAULT_SHARD_STREAM_BY_DEVICE = False
 
 DEFAULT_SESSION_START_RULES_WEIGHT = 0.20
 DEFAULT_SESSION_START_HANDOFF_WEIGHT = 0.20
@@ -168,6 +171,52 @@ class HooksConfig:
 
     stream_trace: bool = DEFAULT_STREAM_TRACE
     require_checkpoint_on_edit: bool = DEFAULT_REQUIRE_CHECKPOINT_ON_EDIT
+    shard_stream_by_device: bool = DEFAULT_SHARD_STREAM_BY_DEVICE
+
+
+_DEVICE_SLUG_RE = re.compile(r"[^a-zA-Z0-9_-]+")
+# Device shard ledgers: `<stem>.<device_slug>.jsonl` (device slugs are `[a-z0-9_-]{1,32}`).
+_STREAM_SHARD_DEVICE_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+
+
+def get_device_slug() -> str:
+    """Return a sanitized lowercase device identifier (`METIS_DEVICE_ID` or hostname)."""
+    raw = os.environ.get(DEVICE_ID_ENV_VAR) or socket.gethostname() or "local"
+    slug = _DEVICE_SLUG_RE.sub("-", raw.strip()).strip("-").lower()
+    return slug[:32] or "local"
+
+
+def _stream_ledger_files(base_file: Path) -> tuple[Path, ...]:
+    """Return the existing base ledger plus every device shard (`<stem>.<device>.jsonl`).
+
+    The base file always comes first; shards follow sorted by device name so merged
+    reads are deterministic across platforms.
+    """
+    files: list[Path] = []
+    if base_file.is_file():
+        files.append(base_file)
+    directory = base_file.parent
+    if not directory.is_dir():
+        return tuple(files)
+    stem = base_file.stem
+    suffix = base_file.suffix
+    prefix = f"{stem}."
+    shards: list[Path] = []
+    try:
+        entries = list(directory.iterdir())
+    except OSError:
+        return tuple(files)
+    for entry in entries:
+        name = entry.name
+        if not name.startswith(prefix) or not name.endswith(suffix):
+            continue
+        device = name[len(prefix) : len(name) - len(suffix)]
+        if not _STREAM_SHARD_DEVICE_RE.match(device):
+            continue
+        if entry.is_file():
+            shards.append(entry)
+    shards.sort(key=lambda path: path.name)
+    return (*files, *shards)
 
 
 @dataclass(frozen=True)
@@ -359,6 +408,44 @@ class VaultConfig:
             label="paths.stream",
         )
 
+    def stream_device_slug(self, device_slug: str | None = None) -> str:
+        """Validated device slug used in sharded stream file names."""
+        device = (device_slug or get_device_slug()).strip().lower()
+        if not _STREAM_SHARD_DEVICE_RE.match(device):
+            raise ConfigError(f"Invalid device slug for stream sharding: {device!r}")
+        return device
+
+    def _device_shard_file(self, base_filename: str, device_slug: str | None) -> Path:
+        device = self.stream_device_slug(device_slug)
+        stem, _, ext = base_filename.rpartition(".")
+        return _resolve_within_root(
+            self.vault_root,
+            f"{self.paths.stream}/{stem}.{device}.{ext}",
+            label="paths.stream",
+        )
+
+    def checkpoints_write_file(self, device_slug: str | None = None) -> Path:
+        """Ledger that receives new checkpoints (device shard when `shard_stream_by_device`)."""
+        if self.hooks.shard_stream_by_device:
+            return self._device_shard_file(DEFAULT_CHECKPOINTS_FILENAME, device_slug)
+        return self.checkpoints_file
+
+    def learnings_write_file(self, device_slug: str | None = None) -> Path:
+        """Ledger that receives new learnings/dismissals (device shard when sharding)."""
+        if self.hooks.shard_stream_by_device:
+            return self._device_shard_file(DEFAULT_LEARNINGS_FILENAME, device_slug)
+        return self.learnings_file
+
+    @property
+    def checkpoint_ledger_files(self) -> tuple[Path, ...]:
+        """Existing `checkpoints.jsonl` plus every `checkpoints.<device>.jsonl` shard."""
+        return _stream_ledger_files(self.checkpoints_file)
+
+    @property
+    def learning_ledger_files(self) -> tuple[Path, ...]:
+        """Existing `learnings.jsonl` plus every `learnings.<device>.jsonl` shard."""
+        return _stream_ledger_files(self.learnings_file)
+
     @property
     def wiki_index_file(self) -> Path | None:
         if not self.wiki_files.index.strip():
@@ -525,6 +612,7 @@ class VaultConfig:
             "hooks": {
                 "stream_trace": self.hooks.stream_trace,
                 "require_checkpoint_on_edit": self.hooks.require_checkpoint_on_edit,
+                "shard_stream_by_device": self.hooks.shard_stream_by_device,
             },
             "runtime_state_dir": str(self.runtime_state_dir),
             "search_db_path": str(self.search_db_path),
@@ -940,6 +1028,12 @@ def load_config(
             DEFAULT_REQUIRE_CHECKPOINT_ON_EDIT,
             section="hooks",
         ),
+        shard_stream_by_device=_get_bool(
+            hooks_tbl,
+            "shard_stream_by_device",
+            DEFAULT_SHARD_STREAM_BY_DEVICE,
+            section="hooks",
+        ),
     )
 
     config = VaultConfig(
@@ -1117,6 +1211,9 @@ def render_default_config_toml(
             "[hooks]",
             "stream_trace = false",
             "require_checkpoint_on_edit = true",
+            "# Multi-device sync: write checkpoints/learnings to stream/<ledger>.<device>.jsonl",
+            "# (device = METIS_DEVICE_ID or hostname) so Git-synced devices never conflict.",
+            "shard_stream_by_device = false",
             "",
         ]
     )

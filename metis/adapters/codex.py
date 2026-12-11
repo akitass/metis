@@ -181,9 +181,14 @@ def build_codex_hooks_config(
     *,
     python_cmd: str | None = None,
     timeout: int = 10,
+    extra_args: str = "",
 ) -> dict[str, Any]:
-    """Build the Metis `.codex/hooks.json` structure (root `hooks` + matcher groups)."""
+    """Build the Metis `.codex/hooks.json` structure (root `hooks` + matcher groups).
+
+    `extra_args` (e.g. bridge `--vault ... --project ... --bridged`) is appended to every command.
+    """
     py = format_python_command_for_shell(python_cmd)
+    extra_args = f" {extra_args.strip()}" if extra_args.strip() else ""
     return {
         "hooks": {
             "SessionStart": [
@@ -192,7 +197,7 @@ def build_codex_hooks_config(
                     "hooks": [
                         {
                             "type": "command",
-                            "command": f"{py} -m metis hook session-start --adapter codex",
+                            "command": f"{py} -m metis hook session-start --adapter codex{extra_args}",
                             "timeout": timeout,
                         }
                     ],
@@ -204,7 +209,7 @@ def build_codex_hooks_config(
                     "hooks": [
                         {
                             "type": "command",
-                            "command": f"{py} -m metis hook pre-invocation --adapter codex",
+                            "command": f"{py} -m metis hook pre-invocation --adapter codex{extra_args}",
                             "timeout": timeout,
                         }
                     ],
@@ -216,7 +221,7 @@ def build_codex_hooks_config(
                     "hooks": [
                         {
                             "type": "command",
-                            "command": f"{py} -m metis hook stop --adapter codex",
+                            "command": f"{py} -m metis hook stop --adapter codex{extra_args}",
                             "timeout": timeout,
                         }
                     ],
@@ -265,6 +270,7 @@ def merge_codex_hooks_config(
     *,
     python_cmd: str | None = None,
     timeout: int = 10,
+    extra_args: str = "",
 ) -> dict[str, Any]:
     """Idempotently merge Metis hooks into an existing `.codex/hooks.json` dict."""
     merged: dict[str, Any] = {}
@@ -274,7 +280,9 @@ def merge_codex_hooks_config(
 
     existing_hooks = merged.get("hooks")
     hooks_section = dict(existing_hooks) if isinstance(existing_hooks, dict) else {}
-    desired_hooks = build_codex_hooks_config(python_cmd=python_cmd, timeout=timeout)["hooks"]
+    desired_hooks = build_codex_hooks_config(
+        python_cmd=python_cmd, timeout=timeout, extra_args=extra_args
+    )["hooks"]
 
     for event_name, desired_entries in desired_hooks.items():
         current_list = hooks_section.get(event_name)

@@ -129,9 +129,14 @@ class ClaudeAdapter:
 def build_claude_hooks_config(
     *,
     python_cmd: str | None = None,
+    extra_args: str = "",
 ) -> dict[str, Any]:
-    """Build the Metis `hooks` entries for `.claude/settings.json`."""
+    """Build the Metis `hooks` entries for `.claude/settings.json`.
+
+    `extra_args` (e.g. bridge `--vault ... --project ... --bridged`) is appended to every command.
+    """
     py = format_python_command_for_shell(python_cmd)
+    extra_args = f" {extra_args.strip()}" if extra_args.strip() else ""
     return {
         "SessionStart": [
             {
@@ -139,7 +144,7 @@ def build_claude_hooks_config(
                 "hooks": [
                     {
                         "type": "command",
-                        "command": f"{py} -m metis hook session-start --adapter claude",
+                        "command": f"{py} -m metis hook session-start --adapter claude{extra_args}",
                     }
                 ],
             }
@@ -150,7 +155,7 @@ def build_claude_hooks_config(
                 "hooks": [
                     {
                         "type": "command",
-                        "command": f"{py} -m metis hook pre-invocation --adapter claude",
+                        "command": f"{py} -m metis hook pre-invocation --adapter claude{extra_args}",
                     }
                 ],
             }
@@ -161,7 +166,7 @@ def build_claude_hooks_config(
                 "hooks": [
                     {
                         "type": "command",
-                        "command": f"{py} -m metis hook pre-compact --adapter claude",
+                        "command": f"{py} -m metis hook pre-compact --adapter claude{extra_args}",
                     }
                 ],
             }
@@ -172,7 +177,7 @@ def build_claude_hooks_config(
                 "hooks": [
                     {
                         "type": "command",
-                        "command": f"{py} -m metis hook stop --adapter claude",
+                        "command": f"{py} -m metis hook stop --adapter claude{extra_args}",
                     }
                 ],
             }
@@ -196,11 +201,12 @@ def merge_claude_settings_config(
     existing: dict[str, Any] | None,
     *,
     python_cmd: str | None = None,
+    extra_args: str = "",
 ) -> dict[str, Any]:
     """Idempotently merge Metis hooks into an existing `.claude/settings.json` dict."""
     merged = dict(existing) if isinstance(existing, dict) else {}
     hooks_section = dict(merged.get("hooks")) if isinstance(merged.get("hooks"), dict) else {}
-    new_hooks = build_claude_hooks_config(python_cmd=python_cmd)
+    new_hooks = build_claude_hooks_config(python_cmd=python_cmd, extra_args=extra_args)
 
     for event_name, desired_entries in new_hooks.items():
         current_list = hooks_section.get(event_name)

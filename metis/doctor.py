@@ -45,7 +45,7 @@ from metis.adapters.hermes import (
     inspect_hermes_artifacts_readonly,
 )
 from metis.compact import compact_vault
-from metis.config import ConfigError, VaultConfig
+from metis.config import DEVICE_ID_ENV_VAR, ConfigError, VaultConfig
 from metis.hooks import _probe_python_imports_metis, _read_mind_body
 from metis.lint import LintReport, run_lint
 from metis.privacy import PrivacyGuard
@@ -66,6 +66,7 @@ class ConfigAudit:
     runtime_state_outside_vault: bool
     nested_git_repos: tuple[str, ...] = ()
     issues: tuple[str, ...] = ()
+    stream_ledgers: dict[str, Any] | None = None
 
     @property
     def has_issues(self) -> bool:
@@ -78,6 +79,7 @@ class ConfigAudit:
             "runtime_state_dir": self.runtime_state_dir,
             "runtime_state_outside_vault": self.runtime_state_outside_vault,
             "nested_git_repos": list(self.nested_git_repos),
+            "stream_ledgers": dict(self.stream_ledgers or {}),
             "issues": list(self.issues),
         }
 
@@ -286,6 +288,60 @@ def _find_nested_git_repos(config: VaultConfig) -> tuple[str, ...]:
     return tuple(sorted(dict.fromkeys(nested)))
 
 
+def _count_malformed_jsonl_lines(path: Path) -> int:
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        return 1
+    bad = 0
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            parsed = json.loads(stripped)
+        except (json.JSONDecodeError, ValueError):
+            bad += 1
+            continue
+        if not isinstance(parsed, dict):
+            bad += 1
+    return bad
+
+
+def _audit_stream_ledgers(config: VaultConfig) -> tuple[dict[str, Any], list[str]]:
+    """Read-only summary of checkpoint/learning ledgers (base file + device shards)."""
+    warnings: list[str] = []
+    root = config.vault_root.resolve()
+    info: dict[str, Any] = {
+        "shard_stream_by_device": config.hooks.shard_stream_by_device,
+        "device": config.stream_device_slug() if config.hooks.shard_stream_by_device else "",
+    }
+    for kind, files in (
+        ("checkpoints", config.checkpoint_ledger_files),
+        ("learnings", config.learning_ledger_files),
+    ):
+        rels: list[str] = []
+        for ledger in files:
+            try:
+                rel = ledger.resolve().relative_to(root).as_posix()
+            except (OSError, ValueError):
+                rel = str(ledger)
+            rels.append(rel)
+            bad = _count_malformed_jsonl_lines(ledger)
+            if bad:
+                warnings.append(
+                    f"Stream ledger {rel} has {bad} malformed line(s); readers skip them."
+                )
+        info[kind] = rels
+    if config.hooks.shard_stream_by_device and not os.environ.get(DEVICE_ID_ENV_VAR, "").strip():
+        warnings.append(
+            f"shard_stream_by_device is on but {DEVICE_ID_ENV_VAR} is unset; shard names follow the "
+            f"hostname ('{info['device']}'). Set a unique, stable {DEVICE_ID_ENV_VAR} on each device "
+            "so cloned or renamed machines never share or multiply shards."
+        )
+    return info, warnings
+
+
 def _audit_config(config: VaultConfig) -> tuple[ConfigAudit, list[str]]:
     warnings: list[str] = []
     issues: list[str] = []
@@ -326,11 +382,20 @@ def _audit_config(config: VaultConfig) -> tuple[ConfigAudit, list[str]]:
             config.handoff_file,
             config.checkpoints_file,
             config.learnings_file,
+            config.checkpoints_write_file(),
+            config.learnings_write_file(),
             config.wiki_index_file,
             config.private_paths,
             config.protected_file_paths,
         )
     except ConfigError as exc:
+        issues.append(str(exc))
+
+    stream_ledgers: dict[str, Any] | None = None
+    try:
+        stream_ledgers, ledger_warnings = _audit_stream_ledgers(config)
+        warnings.extend(ledger_warnings)
+    except (ConfigError, OSError) as exc:
         issues.append(str(exc))
 
     nested_git_repos = _find_nested_git_repos(config)
@@ -353,6 +418,7 @@ def _audit_config(config: VaultConfig) -> tuple[ConfigAudit, list[str]]:
             runtime_state_outside_vault=runtime_outside,
             nested_git_repos=nested_git_repos,
             issues=tuple(issues),
+            stream_ledgers=stream_ledgers,
         ),
         warnings,
     )
@@ -1626,6 +1692,15 @@ def format_doctor_report(report: DoctorReport) -> str:
     if cfg.nested_git_repos:
         lines.append(
             f"   - nested_git_repos: {len(cfg.nested_git_repos)} warning(s) ({', '.join(cfg.nested_git_repos[:5])})"
+        )
+    if cfg.stream_ledgers:
+        led = cfg.stream_ledgers
+        shard_state = (
+            f"on (device: {led.get('device')})" if led.get("shard_stream_by_device") else "off"
+        )
+        lines.append(
+            f"   - stream_ledgers: {len(led.get('checkpoints', []))} checkpoint file(s), "
+            f"{len(led.get('learnings', []))} learning file(s); shard_stream_by_device: {shard_state}"
         )
 
     # 2. Harness hooks

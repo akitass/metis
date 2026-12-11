@@ -3,7 +3,10 @@
 Design invariants:
 - Pure Python 3 standard library only.
 - Zero new top-level vault folders: stores structured JSONL records on-demand at
-  `<stream>/checkpoints.jsonl` (created only on first write).
+  `<stream>/checkpoints.jsonl` (created only on first write), or at the device shard
+  `<stream>/checkpoints.<device>.jsonl` when `[hooks].shard_stream_by_device = true`.
+- Readers always merge the base ledger with every device shard, deduplicating by
+  `event_id` and ordering chronologically, regardless of the sharding flag.
 - Fail-closed privacy & secret boundaries:
   - Redacts detected API keys, tokens, PEM blocks, and credential assignments from summaries.
   - Never stores private (`private/`, `privacy.exclude_paths`, `visibility: private`),
@@ -458,8 +461,12 @@ def _parse_iso_timestamp(raw_ts: str) -> datetime | None:
     return dt
 
 
-def _assert_checkpoints_file_public(config: VaultConfig, guard: PrivacyGuard) -> Path:
-    path = config.checkpoints_file
+def _assert_checkpoints_file_public(
+    config: VaultConfig,
+    guard: PrivacyGuard,
+    path: Path | None = None,
+) -> Path:
+    path = config.checkpoints_file if path is None else path
     if guard.is_private_path(path) or guard.is_hidden_path(path):
         raise ValueError("Configured checkpoints file resolves inside a private or hidden path.")
     if path.exists() or path.is_symlink():
@@ -487,6 +494,57 @@ def _load_existing_checkpoints(path: Path) -> list[CheckpointRecord]:
         if rec is not None:
             records.append(rec)
     return records
+
+
+def _is_public_ledger_file(guard: PrivacyGuard, path: Path) -> bool:
+    """Return True if a JSONL ledger file is a public, in-vault regular file."""
+    if guard.is_private_path(path) or guard.is_hidden_path(path):
+        return False
+    if not path.is_file():
+        return False
+    if path.is_symlink() and not guard.is_within_vault(path):
+        return False
+    if guard.is_private_file(path):
+        return False
+    return True
+
+
+def load_checkpoint_records(
+    config: VaultConfig,
+    guard: PrivacyGuard | None = None,
+) -> list[CheckpointRecord]:
+    """Merge `checkpoints.jsonl` with every `checkpoints.<device>.jsonl` shard.
+
+    Only public in-vault ledger files are read. Records are ordered chronologically
+    (oldest first; unparseable timestamps last, in file order) and deduplicated by
+    `event_id`, keeping the earliest occurrence.
+    """
+    active_guard = guard if guard is not None else PrivacyGuard(config)
+    keyed: list[tuple[tuple[int, datetime, int, int], CheckpointRecord]] = []
+    for file_idx, ledger in enumerate(config.checkpoint_ledger_files):
+        if not _is_public_ledger_file(active_guard, ledger):
+            continue
+        try:
+            records = _load_existing_checkpoints(ledger)
+        except (OSError, UnicodeDecodeError):
+            continue
+        for line_idx, rec in enumerate(records):
+            dt = _parse_iso_timestamp(rec.timestamp)
+            if dt is None:
+                key = (1, datetime.min.replace(tzinfo=timezone.utc), file_idx, line_idx)
+            else:
+                key = (0, dt.astimezone(timezone.utc), file_idx, line_idx)
+            keyed.append((key, rec))
+    keyed.sort(key=lambda item: item[0])
+
+    seen: set[str] = set()
+    merged: list[CheckpointRecord] = []
+    for _key, rec in keyed:
+        if rec.event_id in seen:
+            continue
+        seen.add(rec.event_id)
+        merged.append(rec)
+    return merged
 
 
 def _resolve_and_guard_external_input_path(
@@ -565,13 +623,26 @@ def _format_ref_for_daily_markdown(root: Path, ref: str) -> str:
     return f"`{safe_code}`"
 
 
-def _resolve_daily_log_path(config: VaultConfig, guard: PrivacyGuard, day_str: str) -> Path | None:
-    """Return a validated public `<stream>/YYYY-MM-DD.md` path, or `None` if unsafe/private."""
+def _daily_log_device(config: VaultConfig, device_slug: str | None) -> str | None:
+    """Device suffix for daily outcome logs (`None` keeps the shared `YYYY-MM-DD.md`)."""
+    if not config.hooks.shard_stream_by_device:
+        return None
+    return config.stream_device_slug(device_slug)
+
+
+def _resolve_daily_log_path(
+    config: VaultConfig,
+    guard: PrivacyGuard,
+    day_str: str,
+    device: str | None = None,
+) -> Path | None:
+    """Return a validated public `<stream>/YYYY-MM-DD[.<device>].md` path, or `None` if unsafe/private."""
     if not _DAILY_DATE_RE.match(day_str):
         return None
     root = config.vault_root.resolve()
     stream_dir = config.stream_dir
-    daily_path = stream_dir / f"{day_str}.md"
+    daily_name = f"{day_str}.{device}.md" if device else f"{day_str}.md"
+    daily_path = stream_dir / daily_name
     # Fail closed on symlinks/junctions at daily_path or any ancestor directory inside vault_root.
     if _is_link_or_junction(daily_path) or _is_link_or_junction(stream_dir):
         return None
@@ -612,8 +683,10 @@ def _append_daily_checkpoint_markdown(
     config: VaultConfig,
     guard: PrivacyGuard,
     record: CheckpointRecord,
+    *,
+    device_slug: str | None = None,
 ) -> str | None:
-    """Append a human-readable checkpoint entry to `<stream>/YYYY-MM-DD.md` (fail-closed on privacy)."""
+    """Append a human-readable checkpoint entry to `<stream>/YYYY-MM-DD[.<device>].md` (fail-closed on privacy)."""
     parsed_ts = _parse_iso_timestamp(record.timestamp)
     if parsed_ts is None:
         return None
@@ -621,7 +694,9 @@ def _append_daily_checkpoint_markdown(
     day_str = utc_dt.strftime("%Y-%m-%d")
     time_str = utc_dt.strftime("%H:%M")
 
-    daily_path = _resolve_daily_log_path(config, guard, day_str)
+    daily_path = _resolve_daily_log_path(
+        config, guard, day_str, _daily_log_device(config, device_slug)
+    )
     if daily_path is None:
         return None
 
@@ -742,7 +817,7 @@ def get_latest_public_checkpoint(
     *,
     guard: PrivacyGuard | None = None,
 ) -> CheckpointRecord | None:
-    """Return the latest privacy-safe public checkpoint from `<stream>/checkpoints.jsonl`, or `None`.
+    """Return the latest privacy-safe public checkpoint across all checkpoint ledgers, or `None`.
 
     Strictly read-only and fail-closed on privacy: never returns private refs,
     and skips records whose refs/paths are exclusively private or violate
@@ -757,20 +832,8 @@ def _load_public_checkpoint_records(
     config: VaultConfig,
     guard: PrivacyGuard,
 ) -> list[CheckpointRecord]:
-    """Load raw checkpoint records only when the checkpoints file itself is public and in-vault."""
-    checkpoints_path = config.checkpoints_file
-    if guard.is_private_path(checkpoints_path) or guard.is_hidden_path(checkpoints_path):
-        return []
-    if not checkpoints_path.is_file():
-        return []
-    if checkpoints_path.is_symlink() and not guard.is_within_vault(checkpoints_path):
-        return []
-    if guard.is_private_file(checkpoints_path):
-        return []
-    try:
-        return _load_existing_checkpoints(checkpoints_path)
-    except (OSError, UnicodeDecodeError):
-        return []
+    """Load raw records from every public in-vault checkpoint ledger (base + device shards)."""
+    return load_checkpoint_records(config, guard)
 
 
 def list_checkpoint_sessions(
@@ -778,7 +841,7 @@ def list_checkpoint_sessions(
     *,
     guard: PrivacyGuard | None = None,
 ) -> set[str]:
-    """Return lowercased session identifiers present in a public `<stream>/checkpoints.jsonl`."""
+    """Return lowercased session identifiers present in public checkpoint ledgers (base + shards)."""
     active_guard = guard if guard is not None else PrivacyGuard(config)
     return {
         rec.session.strip().lower()
@@ -882,13 +945,21 @@ def record_checkpoint(
     links: tuple[str, ...] | list[str] = (),
     timestamp: str | None = None,
     now: datetime | None = None,
+    device_slug: str | None = None,
 ) -> CheckpointWriteResult:
-    """Record a source-linked checkpoint into `<stream>/checkpoints.jsonl` (idempotent by `event_id`)."""
+    """Record a source-linked checkpoint (idempotent by `event_id` across all ledgers).
+
+    Writes to `<stream>/checkpoints.jsonl`, or to `<stream>/checkpoints.<device>.jsonl`
+    when `[hooks].shard_stream_by_device = true`.
+    """
     if not isinstance(summary, str) or not summary.strip():
         raise ValueError("Checkpoint summary must be a non-empty string.")
 
     guard = PrivacyGuard(config)
-    checkpoints_path = _assert_checkpoints_file_public(config, guard)
+    _assert_checkpoints_file_public(config, guard)
+    checkpoints_path = _assert_checkpoints_file_public(
+        config, guard, config.checkpoints_write_file(device_slug)
+    )
     root = config.vault_root.resolve()
     checkpoints_rel = rel_posix(checkpoints_path, root)
 
@@ -946,24 +1017,27 @@ def record_checkpoint(
         )
         resolved_event_id = f"chk-{hashlib.sha256(seed.encode('utf-8')).hexdigest()[:12]}"
 
-    existing_records = _load_existing_checkpoints(checkpoints_path)
+    existing_records = load_checkpoint_records(config, guard)
+    if checkpoints_path.is_file() and not _is_public_ledger_file(guard, checkpoints_path):
+        existing_records = [*existing_records, *_load_existing_checkpoints(checkpoints_path)]
     for existing in existing_records:
         if existing.event_id == resolved_event_id:
             existing_daily_rel: str | None = None
             existing_dt = _parse_iso_timestamp(existing.timestamp)
             if existing_dt is not None:
-                cand_daily = _resolve_daily_log_path(
-                    config,
-                    guard,
-                    existing_dt.astimezone(timezone.utc).strftime("%Y-%m-%d"),
-                )
-                if cand_daily is not None and cand_daily.is_file():
-                    clean_eid = _WHITESPACE_RE.sub(
-                        " ", existing.event_id.replace("`", "").replace("[", "").replace("]", "")
-                    ).strip()
+                day_key = existing_dt.astimezone(timezone.utc).strftime("%Y-%m-%d")
+                clean_eid = _WHITESPACE_RE.sub(
+                    " ", existing.event_id.replace("`", "").replace("[", "").replace("]", "")
+                ).strip()
+                devices = list(dict.fromkeys([_daily_log_device(config, device_slug), None]))
+                for device in devices:
+                    cand_daily = _resolve_daily_log_path(config, guard, day_key, device)
+                    if cand_daily is None or not cand_daily.is_file():
+                        continue
                     cand_text = cand_daily.read_text(encoding="utf-8-sig")
                     if clean_eid and f"· {clean_eid}" in cand_text:
                         existing_daily_rel = rel_posix(cand_daily, root)
+                        break
             return CheckpointWriteResult(
                 record=existing,
                 checkpoints_file=checkpoints_rel,
@@ -992,7 +1066,9 @@ def record_checkpoint(
     new_line = json.dumps(record.to_dict(), ensure_ascii=False)
     atomic_write_text(checkpoints_path, "\n".join([*existing_raw_lines, new_line]) + "\n")
 
-    daily_log_rel = _append_daily_checkpoint_markdown(config, guard, record)
+    daily_log_rel = _append_daily_checkpoint_markdown(
+        config, guard, record, device_slug=device_slug
+    )
 
     return CheckpointWriteResult(
         record=record,
@@ -1017,13 +1093,13 @@ def build_brief(
     now_dt = (now if now is not None else datetime.now(timezone.utc)).astimezone(timezone.utc)
     cutoff = now_dt - timedelta(days=days)
 
-    checkpoints_path = _assert_checkpoints_file_public(config, guard)
-    checkpoints_exists = checkpoints_path.is_file()
+    _assert_checkpoints_file_public(config, guard)
+    checkpoints_exists = bool(config.checkpoint_ledger_files)
     recent_checkpoints: list[CheckpointRecord] = []
     total_private_refs = 0
 
     if checkpoints_exists:
-        for rec in _load_existing_checkpoints(checkpoints_path):
+        for rec in load_checkpoint_records(config, guard):
             dt = _parse_iso_timestamp(rec.timestamp)
             if dt is None or dt < cutoff:
                 continue

@@ -1,6 +1,6 @@
 # Metis Technical Reference
 
-This document holds the full technical reference for Metis: all 32 CLI commands, `config.toml` schema, environment variables, adapter contracts, security and data integrity guarantees, module architecture, and captured terminal outputs.
+This document holds the full technical reference for Metis: all 36 CLI commands, `config.toml` schema, environment variables, adapter contracts, security and data integrity guarantees, module architecture, and captured terminal outputs.
 
 For the overview and 60-second setup, see [README.md](../README.md) ([Türkçe](../README.tr.md)). To migrate existing ChatGPT/Claude/Gemini memory into a Metis vault, see [docs/MIGRATION.md](MIGRATION.md).
 
@@ -19,7 +19,7 @@ For the overview and 60-second setup, see [README.md](../README.md) ([Türkçe](
 
 ---
 
-## Complete CLI Reference (33 Commands)
+## Complete CLI Reference (36 Commands)
 
 All commands accept `--vault <path>`. Most commands auto-discover the vault root upward via `config.toml` and support `--strict` (exit code `2` if `config.toml` is missing). `metis init` defaults `--vault` to the current working directory, and `metis init` / `metis hook` do not take `--strict`.
 
@@ -53,11 +53,14 @@ All commands accept `--vault <path>`. Most commands auto-discover the vault root
 | `metis lint` | 0-token structural check (inbox queue, proposals, broken `[[wikilinks]]`, `wiki/index.md` drift) | `--vault`, `--strict`, `--json`, `--fail-on-pending` |
 | `metis verify` | Strictly read-only memory accuracy audit (broken refs in `mind/` & `tasks/`, closed-task drift in `state.md`/`handoff.md`, stale `handoff.md`/`state.md`) | `--stale-days`, `--human`, `--json`, `--vault`, `--strict` |
 | `metis doctor` | Read-only health audit (config boundary, nested `.git` warning, adapters, FTS5 privacy audit, compaction hygiene, tasks integrity, lint) | `--vault`, `--strict`, `--json`, `--fail-on-pending`, `--no-python-probe` |
-| `metis hook session-start` | Emit `SessionStart` hot-context JSON (mind files, public open tasks, and latest public checkpoint safety net; `stdin` payload -> `stdout` JSON, fail-open) | `--adapter {antigravity,claude,codex,hermes}`, `--vault`, `--max-tokens` |
-| `metis hook pre-invocation` | Emit per-turn FTS5 context JSON (`PreInvocation` / `UserPromptSubmit`, fail-open) | `--adapter {antigravity,claude,codex,hermes}`, `--vault`, `--max-tokens`, `--limit`, `--no-sync` |
-| `metis hook stop` | Silently bootstrap a missing FTS5 index; optionally append a privacy-filtered per-device `stream/` trace when `[hooks].stream_trace = true` (off by default); block once with a `metis checkpoint` reminder when vault edits lack a subsequent checkpoint (`[hooks].require_checkpoint_on_edit = true` by default; set `false` to opt out, fail-open) | `--adapter {antigravity,claude,codex,hermes}`, `--vault` |
-| `metis hook pre-compact` | Emit a non-blocking reminder before context compaction: persist unsaved decisions to this session's `mind/handoff.md` card and record a `metis checkpoint` (respects `off the record` and `protected_files`). Claude Code receives plain text, which becomes instructions for the compaction summary; the other adapters receive their usual JSON injection format. Fail-open | `--adapter {antigravity,claude,codex,hermes}`, `--vault` |
+| `metis hook session-start` | Emit `SessionStart` hot-context JSON (mind files, public open tasks, and latest public checkpoint safety net; `stdin` payload -> `stdout` JSON, fail-open). With `--bridged` it emits a lean `# Metis Bridged Project Context` packet (global + `[scope: <slug>]` rules, public profile, project summary note, open public tasks for `<slug>`, latest public checkpoint mentioning `<slug>`), capped at `min(1200, retrieval.max_tokens)` tokens | `--adapter {antigravity,claude,codex,hermes}`, `--vault`, `--max-tokens`, `--project <slug>`, `--bridged` |
+| `metis hook pre-invocation` | Emit per-turn FTS5 context JSON (`PreInvocation` / `UserPromptSubmit`, fail-open); with `--bridged`, scoped rules and FTS5 hits use `<slug>` as the active project. `--project` without `--bridged` sets the active project for normal vault sessions | `--adapter {antigravity,claude,codex,hermes}`, `--vault`, `--max-tokens`, `--limit`, `--no-sync`, `--project <slug>`, `--bridged` |
+| `metis hook stop` | Silently bootstrap a missing FTS5 index; optionally append a privacy-filtered per-device `stream/` trace when `[hooks].stream_trace = true` (off by default); block once with a `metis checkpoint` reminder when vault edits lack a subsequent checkpoint (`[hooks].require_checkpoint_on_edit = true` by default; set `false` to opt out, fail-open). With `--bridged` it never blocks for edits to the external repo; the checkpoint gate fires only for explicit edited paths inside the vault | `--adapter {antigravity,claude,codex,hermes}`, `--vault`, `--project <slug>`, `--bridged` |
+| `metis hook pre-compact` | Emit a non-blocking reminder before context compaction: persist unsaved decisions to this session's `mind/handoff.md` card and record a `metis checkpoint` (respects `off the record` and `protected_files`). Claude Code receives plain text, which becomes instructions for the compaction summary; the other adapters receive their usual JSON injection format. Fail-open. With `--bridged` it carries project and explicit `--vault` hints | `--adapter {antigravity,claude,codex,hermes}`, `--vault`, `--project <slug>`, `--bridged` |
 | `metis hook install` | Non-destructively write harness adapter files into a vault | `--adapter {antigravity,claude,codex,hermes,all}`, `--vault`, `--python`, `--json` |
+| `metis bridge install <repo_path>` | Install `metis hook ... --bridged` entries into an external code repository (Claude Code `.claude/settings.local.json`, Antigravity `.agents/hooks.json`, Codex `.codex/hooks.json` + `[features] hooks = true`). Non-destructive and idempotent; repo must exist and not be the vault or inside it; invalid JSON/TOML aborts before any write; no daemons, symlinks, or copied vault content | `--project <slug>` (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`), `--vault`, `--adapter {antigravity,claude,codex,all}` (default `all`), `--python`, `--json` |
+| `metis bridge list` | List registered bridges from the out-of-vault `bridges.json` registry with status `ok` / `hooks-missing` / `repo-missing` | `--vault`, `--json` |
+| `metis bridge remove <repo_path>` | Strip only this vault's bridged entries from the repo and delete hook files/empty folders the bridge itself created; user hooks are preserved | `--vault`, `--json` |
 
 ### Common CLI Examples
 
@@ -109,6 +112,11 @@ metis brief --days 7 --human
 metis task create --id T-1 --title "Verify strict task contract" --status active --project metis --contract strict --criterion "Tests recorded in vault"
 metis task update --id T-1 --expected-revision 1 --status done --evidence-ref 02-projects/metis-roadmap.md
 metis task list --status active --human
+
+# Bridge an external code repository to the vault (hooks only; nothing is copied into the repo)
+metis bridge install ~/code/my-app --project my-app --vault ~/my-vault --adapter claude
+metis bridge list --vault ~/my-vault
+metis bridge remove ~/code/my-app --vault ~/my-vault
 ```
 
 ---
@@ -210,6 +218,9 @@ stream_trace = false
 # Stop-hook checkpoint gate: when true (default), blocks once if vault files were edited in this
 # session without a subsequent matching checkpoint in stream/checkpoints.jsonl (set false to opt out).
 require_checkpoint_on_edit = true
+# Multi-device sync: write checkpoints/learnings to stream/<ledger>.<device>.jsonl
+# (device = METIS_DEVICE_ID or hostname) so Git-synced devices never conflict.
+shard_stream_by_device = false
 ```
 
 ### Core `mind/` Files & Scoped Rules Syntax
@@ -231,7 +242,7 @@ require_checkpoint_on_edit = true
 | Variable | Purpose |
 | --- | --- |
 | `METIS_STATE_DIR` | Override the out-of-vault base directory for SQLite FTS5 indices and distillation cursors. |
-| `METIS_DEVICE_ID` | Override the per-device suffix used in `stream/YYYY-MM-DD-<device>.md` checkpoints. |
+| `METIS_DEVICE_ID` | Override the device name (default: hostname; sanitized lowercase slug, max 32 chars). Used as the suffix in `stream/YYYY-MM-DD-<device>.md` traces and, with `[hooks].shard_stream_by_device = true`, in shard files (`stream/checkpoints.<device>.jsonl`, `stream/learnings.<device>.jsonl`, `stream/YYYY-MM-DD.<device>.md`). |
 
 ---
 
@@ -252,7 +263,7 @@ require_checkpoint_on_edit = true
 
 | Module | Responsibility |
 | --- | --- |
-| `metis/__main__.py` | Argparse CLI entrypoint for all 33 commands |
+| `metis/__main__.py` | Argparse CLI entrypoint for all 36 commands |
 | `metis/config.py` | `config.toml` parser, path traversal validation, out-of-vault runtime state paths |
 | `metis/privacy.py` | Fail-closed `PrivacyGuard` (path boundaries, symlinks/junctions, dot-paths, frontmatter visibility) |
 | `metis/frontmatter.py` | Zero-dependency YAML frontmatter parser and `validity: rejected` / `status: rejected` detector |
@@ -262,6 +273,7 @@ require_checkpoint_on_edit = true
 | `metis/learn.py` | On-demand `stream/learnings.jsonl` ledger (`metis learn add|list|dismiss`) with secret/private redaction |
 | `metis/tasks.py` | Markdown task engine (`tasks/<id>.md`) with revision optimistic locking, strict evidence validation, and read-only audits |
 | `metis/hooks.py` | Harness-agnostic `SessionStart`, `PreInvocation`, `PreCompact`, and `Stop` lifecycle core |
+| `metis/bridge.py` | External repository bridge (`metis bridge install|list|remove`, out-of-vault `bridges.json` registry) |
 | `metis/sessions.py` | Out-of-vault session ledger (`session-ledger.json`) and one-time orphan-session `- Recovery notice:` detection |
 | `metis/adapters/` | Client-specific adapters (`antigravity.py`, `claude.py`, `codex.py`, `hermes.py`, registry in `__init__.py`) |
 | `metis/writer.py` | Safe note `read`, exclusive `create`, and SHA-256 optimistic-locking `edit` |

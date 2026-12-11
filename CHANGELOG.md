@@ -2,6 +2,34 @@
 
 All notable changes to Metis are documented in this file.
 
+## [0.9.0] - 2026-12-11
+
+### Added
+- **Lightweight external repository bridge (`metis bridge`, `metis/bridge.py`, #24):**
+  - New `metis bridge install <repo_path> --project <slug> [--vault] [--adapter {antigravity,claude,codex,all}] [--python] [--json]`. It installs hook entries into an external code repository that run `<python> -m metis hook <event> --adapter <adapter> --vault "<vault_root>" --project "<slug>" --bridged`. No daemons, no symlinks, and no vault content is copied into the repository.
+  - Workspace boundary: the repository must exist, must not be the vault root, must not be nested inside the vault, and must not contain the vault (no parent folders and no home folder, whose `~/.codex` is global). Project slugs are limited to `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, and paths that cannot be quoted safely in hook commands are rejected. The vault path and the interpreter path are embedded with forward slashes, so the command works in Git Bash, `cmd.exe`, and PowerShell.
+  - Non-destructive: only entries containing both `metis hook` and `--bridged` are added or removed. User hooks, other top-level keys, and non-bridged Metis entries are preserved. Re-installing is idempotent, and a new `--project` slug is applied to every adapter bridged before. The install aborts before any file is written when it finds invalid JSON/TOML, a non-list hook event, a repository already bridged to another vault, or a Codex `config.toml` that sets `[features] hooks = false` (the bridge never re-enables hooks the user turned off).
+  - Targets: Claude Code `.claude/settings.local.json` (machine-local settings, with `SessionStart`, `UserPromptSubmit`, `PreCompact`, `Stop`), Antigravity `.agents/hooks.json`, and Codex `.codex/hooks.json` plus `[features] hooks = true` in `.codex/config.toml`.
+  - Installed bridges are recorded in an out-of-vault registry (`<runtime_state_dir>/bridges.json`). `metis bridge list [--json]` reports each bridge with a live status (`ok`, `hooks-missing`, `repo-missing`). `metis bridge remove <repo_path> [--json]` strips only this vault's bridged entries and deletes hook files (and empty `.claude/`, `.agents/`, `.codex/` folders) that the bridge itself created once nothing else is left in them.
+- **Bridged lifecycle hooks (`--project <slug>` / `--bridged` on `metis hook {session-start,pre-invocation,stop,pre-compact}`):**
+  - `SessionStart --bridged` emits a lean `# Metis Bridged Project Context — <vault_name> [project: <slug>]` packet capped at `min(1200, retrieval.max_tokens)` tokens. It contains global + `[scope: <slug>]` rules, the public user profile, the public project summary note (`<projects>/<slug>.md`, `<projects>/<slug>/index.md`, or a note with `project: <slug>` frontmatter), open public tasks with `project == <slug>`, and the latest public checkpoint that mentions `<slug>`. All reads go through `PrivacyGuard`.
+  - `PreInvocation --bridged` injects scoped rules and FTS5 hits with `<slug>` as the active project.
+  - `Stop --bridged` never blocks for edits to the external repository. The `require_checkpoint_on_edit` gate fires only for explicit edited paths that resolve inside the vault (relative paths resolve against the repository `cwd`). The path-less `has_edits` hint and the vault mtime scan are skipped. The reminder includes `--vault "<vault_root>"`.
+  - `PreCompact --bridged` adds the project and explicit `--vault` hints to the reminder.
+  - Bridged sessions never enter the session ledger, so coding sessions in external repositories never produce orphan-session recovery notices.
+  - `--project` without `--bridged` sets the active project for normal vault sessions (it takes priority over the payload `project` field).
+- **Multi-device conflict-free stream sharding (`[hooks] shard_stream_by_device`, #30):**
+  - New `[hooks] shard_stream_by_device = false` option (default off for single-device vaults). When enabled, new checkpoints go to `stream/checkpoints.<device>.jsonl`, new learnings and dismissals go to `stream/learnings.<device>.jsonl`, and the human-readable daily outcome log goes to `stream/YYYY-MM-DD.<device>.md`. The device slug comes from `METIS_DEVICE_ID` or the hostname. Two Git-synced devices (for example a laptop and a home server running Hermes Agent) therefore never append to the same file.
+  - Readers always merge `checkpoints.jsonl` with every `checkpoints.<device>.jsonl` shard, whatever the flag says. They deduplicate by `event_id` (the earliest copy wins) and order records chronologically. This covers `SessionStart`, `metis brief`, `metis distill`, the `Stop` checkpoint gate, the session recovery ledger, and checkpoint idempotency. Learnings readers (`metis learn list` / `dismiss`, `metis distill prepare --review`) merge `learnings.jsonl` with all `learnings.<device>.jsonl` shards by `id`.
+  - Dismissing a learning stored in another device's shard appends a dismissed copy to this device's shard instead of rewriting the other file. The earliest dismissal wins on merge, so every device converges on the same view. Learning ids stay unique across all ledgers.
+  - Secret redaction, private-ref filtering, and `PrivacyGuard` checks apply identically to shard files. Readers only consume public, in-vault ledger files.
+  - `metis verify` treats references to `stream/checkpoints.jsonl` / `stream/learnings.jsonl` as valid when only device shards exist. `metis doctor` validates the shard write paths and reports a `stream_ledgers` summary (files per ledger, sharding state, device). It also warns about malformed JSONL lines, and about sharding without `METIS_DEVICE_ID`, because hostname-based shard names can collide on cloned machines.
+
+### Changed
+- `metis distill mark-done` now records processed checkpoint `event_id`s (`processed_checkpoint_ids`), and `metis distill prepare --review` uses them instead of the time cursor. A checkpoint from a device shard that syncs after the cursor moved still shows up. Cursors from before `v0.9.0` keep the time-based behavior until the next `mark-done`.
+- `get_device_slug()` and `DEVICE_ID_ENV_VAR` moved to `metis/config.py`; `metis.hooks` still re-exports both.
+- `build_claude_hooks_config`, `build_antigravity_hooks_config`, `build_codex_hooks_config` and their `merge_*` counterparts accept an optional `extra_args` suffix for hook commands. Default output is unchanged.
+
 ## [0.8.0] - 2026-12-11
 
 ### Added

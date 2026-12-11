@@ -103,6 +103,21 @@ Run these quick checks in your client right after setup to see each boundary in 
 
 Need another client? Adapters are thin, self-contained modules under `metis/adapters/`.
 
+## External code repositories
+
+Your code repositories live outside the vault, so agents working there normally never see your rules or project context. `metis bridge` installs lightweight hooks into a repo that pull a lean, project-scoped packet from your vault.
+
+```bash
+metis bridge install ~/code/my-app --project my-app --vault ~/my-vault --adapter claude
+metis bridge list --vault ~/my-vault
+metis bridge remove ~/code/my-app --vault ~/my-vault
+```
+
+- **What the session receives:** global and `[scope: my-app]` rules, your public profile, the project summary note, open public tasks for the project, and the latest public checkpoint that mentions it.
+- **Stop never blocks for repo edits:** the checkpoint gate only fires for edits to files inside the vault.
+- **Non-destructive:** install and remove touch only Metis's own `--bridged` hook entries; your other hooks and settings are preserved, and re-installing is safe. No daemon, no symlinks, and no vault content is copied into the repo.
+- **Keep hook files out of version control:** they contain machine-specific absolute paths, so add them to `.gitignore` or `.git/info/exclude`.
+
 ## Updating & maintenance
 
 Upgrade Metis using whichever package manager you installed it with, then refresh your vault hooks if needed:
@@ -131,6 +146,17 @@ metis doctor --strict  # Full config, hooks, privacy, and index check
 
 Older entries from `mind/handoff.md`, `mind/state.md`, and `stream/` move losslessly into `mind/archive/` — Metis never deletes your notes.
 
+### Multiple devices
+
+If you sync a vault between devices with Git (for example a laptop and a home server running Hermes Agent), enable per-device stream files so two machines never append to the same file:
+
+```toml
+[hooks]
+shard_stream_by_device = true
+```
+
+New checkpoints, learnings, and daily logs then go to files suffixed with the device name (`METIS_DEVICE_ID` or the hostname). Readers always merge every shard, so switching it on is safe for existing vaults.
+
 ## Privacy, cost & migration
 
 - **Local files vs. model providers:** Notes remain plain Markdown in your vault and the SQLite FTS5 index stays on your disk outside the vault. Selected public context is injected into your AI client, which sends prompts to its model provider under that provider's terms. `private/` and `visibility: private` control Metis's indexing, hooks, search, and summaries; they are not an OS-level sandbox if an agent has raw filesystem access to the folder.
@@ -141,7 +167,7 @@ Older entries from `mind/handoff.md`, `mind/state.md`, and `stream/` move lossle
 
 | Topic | Link |
 | --- | --- |
-| All 32 CLI commands, `config.toml`, and safe `sha256` editing | [docs/REFERENCE.md](docs/REFERENCE.md) |
+| All 36 CLI commands, `config.toml`, and safe `sha256` editing | [docs/REFERENCE.md](docs/REFERENCE.md) |
 | Migrating from ChatGPT, Claude, or Gemini | [docs/MIGRATION.md](docs/MIGRATION.md) |
 | Release history | [CHANGELOG.md](CHANGELOG.md) |
 | Contributing & bug reports | [CONTRIBUTING.md](CONTRIBUTING.md) · [Issues](https://github.com/akitass/metis/issues) |

@@ -224,6 +224,23 @@ def _is_private_target_ref(config: VaultConfig, guard: PrivacyGuard, target: str
     return False
 
 
+def _is_existing_logical_ledger(config: VaultConfig, key: str) -> bool:
+    """Treat `stream/checkpoints.jsonl` / `stream/learnings.jsonl` references as existing
+    when only device shards (`<ledger>.<device>.jsonl`) hold the records."""
+    root = config.vault_root.resolve()
+    for base_file, ledger_files in (
+        (config.checkpoints_file, config.checkpoint_ledger_files),
+        (config.learnings_file, config.learning_ledger_files),
+    ):
+        try:
+            base_key = _normalize_key(rel_posix(base_file, root))
+        except (OSError, ValueError):
+            continue
+        if key == base_key and ledger_files:
+            return True
+    return False
+
+
 def _target_exists_public(
     target: str,
     *,
@@ -239,6 +256,8 @@ def _target_exists_public(
 ) -> bool:
     key = _normalize_key(target)
     if not key:
+        return True
+    if _is_existing_logical_ledger(config, key):
         return True
     key_no_md = key[:-3] if key.endswith(".md") else key
 

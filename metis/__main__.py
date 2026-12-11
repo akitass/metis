@@ -13,6 +13,16 @@ from metis.adapters import (
     INSTALLABLE_ADAPTERS,
     resolve_install_adapters,
 )
+from metis.bridge import (
+    BRIDGE_ADAPTERS,
+    format_bridge_install,
+    format_bridge_list,
+    format_bridge_remove,
+    install_bridge,
+    list_bridges,
+    remove_bridge,
+    resolve_bridge_adapters,
+)
 from metis.checkpoints import (
     DEFAULT_BRIEF_DAYS,
     DEFAULT_HARNESS_NAME,
@@ -274,6 +284,8 @@ def _cmd_hook_session_start(args: argparse.Namespace) -> int:
             adapter=args.adapter,
             explicit_vault=args.vault,
             max_tokens=args.max_tokens,
+            project=args.project,
+            bridged=args.bridged,
         )
     except Exception as exc:  # Fail open so hooks never block agent startup.
         _emit_hook_warning(exc)
@@ -293,6 +305,8 @@ def _cmd_hook_pre_invocation(args: argparse.Namespace) -> int:
             max_tokens=args.max_tokens,
             limit=args.limit,
             auto_sync=not args.no_sync,
+            project=args.project,
+            bridged=args.bridged,
         )
     except Exception as exc:  # Fail open so hooks never block agent execution.
         _emit_hook_warning(exc)
@@ -309,6 +323,8 @@ def _cmd_hook_stop(args: argparse.Namespace) -> int:
             payload,
             adapter=args.adapter,
             explicit_vault=args.vault,
+            project=args.project,
+            bridged=args.bridged,
         )
     except Exception as exc:  # Fail open so hooks never trap or block agent stop.
         _emit_hook_warning(exc)
@@ -325,6 +341,8 @@ def _cmd_hook_pre_compact(args: argparse.Namespace) -> int:
             payload,
             adapter=args.adapter,
             explicit_vault=args.vault,
+            project=args.project,
+            bridged=args.bridged,
         )
     except Exception as exc:  # Fail open so hooks never block context compaction.
         _emit_hook_warning(exc)
@@ -354,6 +372,47 @@ def _cmd_hook_install(args: argparse.Namespace) -> int:
     else:
         for path in written:
             print(f"Installed hook config: {path}")
+    return 0
+
+
+def _cmd_bridge_install(args: argparse.Namespace) -> int:
+    vault_root = _resolve_vault_arg(args.vault)
+    cfg = load_config(vault_root, require_file=True)
+    result = install_bridge(
+        cfg,
+        args.repo_path,
+        project=args.project,
+        adapters=resolve_bridge_adapters(args.adapters),
+        python_cmd=args.python,
+    )
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        _print_text_safe(format_bridge_install(result))
+        for warn in result.get("warnings", []):
+            print(f"warning: {warn}", file=sys.stderr)
+    return 0
+
+
+def _cmd_bridge_list(args: argparse.Namespace) -> int:
+    vault_root = _resolve_vault_arg(args.vault)
+    cfg = load_config(vault_root)
+    bridges = list_bridges(cfg)
+    if args.json:
+        print(json.dumps({"vault_root": str(cfg.vault_root), "bridges": bridges}, indent=2, ensure_ascii=False))
+    else:
+        _print_text_safe(format_bridge_list(bridges))
+    return 0
+
+
+def _cmd_bridge_remove(args: argparse.Namespace) -> int:
+    vault_root = _resolve_vault_arg(args.vault)
+    cfg = load_config(vault_root)
+    result = remove_bridge(cfg, args.repo_path)
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        _print_text_safe(format_bridge_remove(result))
     return 0
 
 
@@ -1312,6 +1371,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ss_parser.add_argument("--vault", help="Explicit path to vault root.")
     ss_parser.add_argument("--max-tokens", type=int, default=None, help="Context token budget.")
+    ss_parser.add_argument(
+        "--project",
+        default=None,
+        help="Active project slug (scopes rules; required context for --bridged).",
+    )
+    ss_parser.add_argument(
+        "--bridged",
+        action="store_true",
+        help="External repository session installed by 'metis bridge install'.",
+    )
     ss_parser.set_defaults(func=_cmd_hook_session_start)
 
     pi_parser = hook_sub.add_parser(
@@ -1337,6 +1406,16 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Query existing FTS5 index without rescanning the vault first.",
     )
+    pi_parser.add_argument(
+        "--project",
+        default=None,
+        help="Active project slug (scopes rules; required context for --bridged).",
+    )
+    pi_parser.add_argument(
+        "--bridged",
+        action="store_true",
+        help="External repository session installed by 'metis bridge install'.",
+    )
     pi_parser.set_defaults(func=_cmd_hook_pre_invocation)
 
     stop_parser = hook_sub.add_parser(
@@ -1350,6 +1429,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Source agent adapter label.",
     )
     stop_parser.add_argument("--vault", help="Explicit path to vault root.")
+    stop_parser.add_argument(
+        "--project",
+        default=None,
+        help="Active project slug (scopes rules; required context for --bridged).",
+    )
+    stop_parser.add_argument(
+        "--bridged",
+        action="store_true",
+        help="External repository session installed by 'metis bridge install'.",
+    )
     stop_parser.set_defaults(func=_cmd_hook_stop)
 
     pc_parser = hook_sub.add_parser(
@@ -1363,6 +1452,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Target agent hook output contract.",
     )
     pc_parser.add_argument("--vault", help="Explicit path to vault root.")
+    pc_parser.add_argument(
+        "--project",
+        default=None,
+        help="Active project slug (scopes rules; required context for --bridged).",
+    )
+    pc_parser.add_argument(
+        "--bridged",
+        action="store_true",
+        help="External repository session installed by 'metis bridge install'.",
+    )
     pc_parser.set_defaults(func=_cmd_hook_pre_compact)
 
     install_parser = hook_sub.add_parser(
@@ -1385,6 +1484,49 @@ def build_parser() -> argparse.ArgumentParser:
     )
     install_parser.add_argument("--json", action="store_true", help="Output installed paths as JSON.")
     install_parser.set_defaults(func=_cmd_hook_install)
+
+    bridge_parser = subparsers.add_parser(
+        "bridge",
+        help="Bridge external code repositories to this vault's rules and project context.",
+    )
+    bridge_sub = bridge_parser.add_subparsers(dest="bridge_command", required=True)
+
+    bridge_install = bridge_sub.add_parser(
+        "install",
+        help="Install bridged Metis hooks into an external repository (outside the vault).",
+    )
+    bridge_install.add_argument("repo_path", help="Path to the external repository.")
+    bridge_install.add_argument("--project", required=True, help="Project slug for scoped context.")
+    bridge_install.add_argument("--vault", default=None, help="Path to vault root (defaults to auto-discovery/cwd).")
+    bridge_install.add_argument(
+        "--adapter",
+        dest="adapters",
+        nargs="+",
+        choices=(*BRIDGE_ADAPTERS, "all"),
+        default=["all"],
+        help="Harness adapters to bridge (default: all).",
+    )
+    bridge_install.add_argument(
+        "--python",
+        default=None,
+        help="Python command to embed in hook commands (defaults to the current interpreter).",
+    )
+    bridge_install.add_argument("--json", action="store_true", help="Output result as JSON.")
+    bridge_install.set_defaults(func=_cmd_bridge_install)
+
+    bridge_list = bridge_sub.add_parser("list", help="List repositories bridged to this vault.")
+    bridge_list.add_argument("--vault", default=None, help="Path to vault root.")
+    bridge_list.add_argument("--json", action="store_true", help="Output bridges as JSON.")
+    bridge_list.set_defaults(func=_cmd_bridge_list)
+
+    bridge_remove = bridge_sub.add_parser(
+        "remove",
+        help="Remove this vault's bridged hooks from a repository (other hooks are preserved).",
+    )
+    bridge_remove.add_argument("repo_path", help="Path to the bridged repository.")
+    bridge_remove.add_argument("--vault", default=None, help="Path to vault root.")
+    bridge_remove.add_argument("--json", action="store_true", help="Output result as JSON.")
+    bridge_remove.set_defaults(func=_cmd_bridge_remove)
 
     distill_parser = subparsers.add_parser(
         "distill",
