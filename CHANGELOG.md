@@ -2,6 +2,11 @@
 
 All notable changes to Metis are documented in this file.
 
+## [0.10.1] - 2026-12-12
+
+### Changed
+- `metis upgrade --refresh-guides` now archives the previous guides as `<paths.archive>/guides-backup-<YYYYMMDD-HHMMSS>/AGENTS.md.bak` / `CLAUDE.md.bak` (still byte-exact). `AGENTS.md` / `CLAUDE.md` are system instructions, not knowledge notes: as `.md` files the backups were indexed into search and `PreInvocation` context, and a broken link in an old guide made `metis doctor` fail.
+
 ## [0.10.0] - 2026-12-11
 
 ### Added

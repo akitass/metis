@@ -12,7 +12,7 @@ without touching user notes or custom configuration values:
 3. **Hook adapter refresh:** re-renders Metis hook entries for adapters that are
    already installed (or explicitly requested) and keeps every non-Metis hook.
 4. **Optional guide refresh (`refresh_guides=True`):** archives the previous
-   `AGENTS.md` / `CLAUDE.md` under `<paths.archive>/guides-backup-<stamp>/`
+   `AGENTS.md` / `CLAUDE.md` as `<paths.archive>/guides-backup-<stamp>/<name>.bak`
    before rewriting them from the current template.
 5. **Index & audit:** syncs the out-of-vault FTS5 index and runs `metis doctor`.
 
@@ -73,6 +73,9 @@ from metis.onboarding import (
 from metis.search import index_vault
 
 GUIDE_BACKUP_PREFIX = "guides-backup-"
+# Guides are system instructions, not knowledge notes: a `.md` backup would be indexed into
+# search / PreInvocation context and linted (old broken links would fail `metis doctor`).
+GUIDE_BACKUP_SUFFIX = ".bak"
 _GUIDE_FILES: tuple[str, ...] = ("AGENTS.md", "CLAUDE.md")
 
 
@@ -640,7 +643,13 @@ def upgrade_vault(
             backup_dir = cfg.archive_dir / f"{GUIDE_BACKUP_PREFIX}{stamp}-{suffix}"
             suffix += 1
         guides = [
-            GuidePlan(g.file, g.status, g.mode, g.new_text, (backup_dir / g.file).relative_to(root).as_posix())
+            GuidePlan(
+                g.file,
+                g.status,
+                g.mode,
+                g.new_text,
+                (backup_dir / f"{g.file}{GUIDE_BACKUP_SUFFIX}").relative_to(root).as_posix(),
+            )
             if g.status == "refreshed"
             else g
             for g in guides
@@ -797,6 +806,7 @@ def format_upgrade_report(report: UpgradeReport) -> str:
 
 __all__ = [
     "GUIDE_BACKUP_PREFIX",
+    "GUIDE_BACKUP_SUFFIX",
     "ConfigSyncPlan",
     "GuidePlan",
     "HookRefreshPlan",

@@ -46,7 +46,7 @@ If `config.toml` exists but has no `[vault]` / `[paths]` table, it belongs to an
 3. After the user agrees, run `metis upgrade --vault "<vault>"`.
    - It appends only missing `config.toml` keys (existing values are never changed), refreshes Metis hook entries of already-installed adapters (other hooks are kept), syncs the search index, and runs a health check.
    - To add your own adapter if it is missing, append `--adapter <client>`.
-4. If the report says `AGENTS.md` or `CLAUDE.md` has a template update available, ask the user whether to refresh it. Only on a yes, run `metis upgrade --vault "<vault>" --refresh-guides`. The previous files are archived first under the vault's archive folder (`guides-backup-<timestamp>/`).
+4. If the report says `AGENTS.md` or `CLAUDE.md` has a template update available, ask the user whether to refresh it. Only on a yes, run `metis upgrade --vault "<vault>" --refresh-guides`. The previous files are archived first as `guides-backup-<timestamp>/AGENTS.md.bak` / `CLAUDE.md.bak` under the vault's archive folder.
 
 ## Step 3B — Adopt an existing Obsidian vault
 

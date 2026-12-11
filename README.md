@@ -136,7 +136,7 @@ metis upgrade --vault ~/my-vault                                  # apply it
 
 - **`config.toml`:** adds only missing keys (with their current effective values and a short comment). Your existing settings and comments stay byte-for-byte; a missing `config.toml` is generated from your folder layout.
 - **Hooks:** refreshes Metis entries for the clients already installed in the vault (for example adding Claude Code's `PreCompact`), keeps the Python command they already use, and preserves every non-Metis hook. Add `--adapter <client>` to install another client.
-- **`AGENTS.md` / `CLAUDE.md`:** never overwritten by default; the report only says whether a template update is available. With `--refresh-guides`, the previous files are archived under `<archive>/guides-backup-<timestamp>/` first.
+- **`AGENTS.md` / `CLAUDE.md`:** never overwritten by default; the report only says whether a template update is available. With `--refresh-guides`, the previous files are first archived as `<archive>/guides-backup-<timestamp>/AGENTS.md.bak` / `CLAUDE.md.bak`, which stay out of search and health checks.
 - **Index & health:** syncs the out-of-vault search index and prints a `metis doctor` summary.
 
 User notes are never overwritten when upgrading. For routine health checks and lossless archiving:

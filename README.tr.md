@@ -138,7 +138,7 @@ metis upgrade --vault ~/my-vault                                  # güncellemey
 
 - **`config.toml`:** yalnızca eksik anahtarları ekler (o an geçerli değerleri ve kısa bir açıklamayla). Mevcut ayarların ve yorumların bayt bayt korunur; `config.toml` hiç yoksa klasör yapından üretilir.
 - **Hook'lar:** kasada zaten kurulu istemcilerin Metis girdilerini yeniler (ör. Claude Code için `PreCompact` ekler), kullandıkları Python komutunu korur ve Metis dışındaki tüm hook'lara dokunmaz. Başka bir istemci eklemek için `--adapter <istemci>` ver.
-- **`AGENTS.md` / `CLAUDE.md`:** varsayılan olarak asla üzerine yazılmaz; rapor yalnızca şablon güncellemesi olup olmadığını söyler. `--refresh-guides` ile önceki dosyalar önce `<archive>/guides-backup-<zaman>/` altına arşivlenir.
+- **`AGENTS.md` / `CLAUDE.md`:** varsayılan olarak asla üzerine yazılmaz; rapor yalnızca şablon güncellemesi olup olmadığını söyler. `--refresh-guides` ile önceki dosyalar önce `<archive>/guides-backup-<zaman>/AGENTS.md.bak` / `CLAUDE.md.bak` olarak arşivlenir; bu yedekler aramaya ve sağlık kontrollerine girmez.
 - **İndeks ve sağlık:** kasa dışındaki arama indeksini eşitler ve bir `metis doctor` özeti yazdırır.
 
 Güncelleme sırasında kullanıcı notlarına dokunulmaz. Düzenli sağlık kontrolü ve kayıpsız arşivleme için:

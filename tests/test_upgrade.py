@@ -16,6 +16,8 @@ from unittest import mock
 from metis.__main__ import main as cli_main
 from metis.config import CONFIG_FILENAME, STATE_DIR_ENV_VAR, load_config
 from metis.onboarding import OnboardingAnswers, initialize_vault, render_vault_agents_markdown
+from metis.lint import run_lint
+from metis.search import retrieve
 from metis.upgrade import plan_config_sync, upgrade_vault
 
 FIXED_NOW = datetime(2026, 12, 11, 9, 0, 0)
@@ -118,7 +120,7 @@ class TestUpgradeDryRun(UpgradeTestCase):
         self.assertEqual(claude.action, "updated")
         agents = next(g for g in report.guides if g.file == "AGENTS.md")
         self.assertEqual(agents.status, "refreshed")
-        self.assertTrue(agents.backup_path.startswith("04-archive/guides-backup-20261211-090000/"))
+        self.assertEqual(agents.backup_path, "04-archive/guides-backup-20261211-090000/AGENTS.md.bak")
         self.assertEqual(report.index["status"], "planned")
         self.assertIn("AGENTS.md", report.planned_files)
         self.assertEqual(report.to_dict()["written_files"], [])
@@ -294,13 +296,13 @@ class TestGuideRefresh(UpgradeTestCase):
         agents.write_bytes(original)
 
         report = self._upgrade(refresh_guides=True)
-        backup = self.vault / "04-archive" / "guides-backup-20261211-090000" / "AGENTS.md"
+        backup = self.vault / "04-archive" / "guides-backup-20261211-090000" / "AGENTS.md.bak"
         self.assertEqual(report.guides_backup_dir, "04-archive/guides-backup-20261211-090000")
         self.assertEqual(backup.read_bytes(), original)
         cfg = load_config(self.vault, require_file=True)
         self.assertEqual(agents.read_text(encoding="utf-8"), render_vault_agents_markdown(cfg))
         # CLAUDE.md already matches the template: no backup, no rewrite.
-        self.assertFalse((backup.parent / "CLAUDE.md").exists())
+        self.assertEqual([p.name for p in backup.parent.iterdir()], ["AGENTS.md.bak"])
 
         # Refreshing again is a no-op and creates no further backups.
         again = self._upgrade(refresh_guides=True)
@@ -327,6 +329,18 @@ class TestGuideRefresh(UpgradeTestCase):
         report = self._upgrade()
         self.assertEqual((self.vault / "CLAUDE.md").read_text(encoding="utf-8"), "@AGENTS.md\n")
         self.assertEqual({g.file: g.status for g in report.guides}["CLAUDE.md"], "created")
+
+
+    def test_guide_backups_stay_out_of_search_and_lint(self) -> None:
+        self._init(adapters=())
+        (self.vault / "AGENTS.md").write_text(
+            "# Old guide\n\nSee [[nonexistent-note]] and the unique token zqxwvbackup.\n", encoding="utf-8"
+        )
+        report = self._upgrade(refresh_guides=True)
+        self.assertTrue(report.doctor["ok"], report.doctor)
+        cfg = load_config(self.vault, require_file=True)
+        self.assertFalse(retrieve(cfg, "zqxwvbackup").hits)
+        self.assertFalse(run_lint(cfg).broken_links)
 
 
 class TestUpgradeIndexAndDoctor(UpgradeTestCase):
