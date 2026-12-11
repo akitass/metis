@@ -2,125 +2,143 @@
 
 # Metis
 
-[![CI](https://github.com/akitass/metis/actions/workflows/ci.yml/badge.svg)](https://github.com/akitass/metis/actions/workflows/ci.yml)
-![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
-![Sıfır Bağımlılık](https://img.shields.io/badge/dependencies-0-brightgreen)
-![Lisans: MIT](https://img.shields.io/badge/license-MIT-lightgrey)
+![Metis: yapay zeka ajanları arasında paylaşılan yerel Markdown hafızası](docs/assets/banner.png)
 
-**Yapay zekâ ajanların sohbeti kapattığın an her şeyi unutuyor.**
+**Kullandığın tüm yapay zeka ajanları arasında paylaşılan tek bir yerel Markdown hafızası.**
 
-Metis; Claude Code, Codex, Antigravity ve Hermes için düz Markdown tabanlı, tamamen yerel ve ortak bir hafıza kurar — doğrudan kendi Obsidian kasanın üzerinde.
+Metis, Obsidian kasanın yanında çalışan, sıfır bağımlılıklı bir komut satırı aracıdır. Claude Code, Codex, Google Antigravity ve Hermes aynı yerel hafızayı paylaşır. Notların düz Markdown kalır, arama indeksi kasa dışında tutulur ve Metis kendi başına dışarıya hiçbir veri göndermez.
 
-Bulut servisi yok. Vektör veritabanı yok. Platform kilidi yok. Sadece senin notların, kasa dışında tutulan hızlı bir yerel arama indeksi ve ajanların aşamadığı sert gizlilik sınırları.
+**[Kurulum](#kurulum)** · [Sürümler](https://github.com/akitass/metis/releases/latest) · [Komut referansı](docs/REFERENCE.md) · [Taşıma rehberi](docs/MIGRATION.md)
 
----
-
-## Neden Metis?
-
-- **Kasan temiz kalır.** Metis ayrı bir CLI aracı olarak çalışır; Obsidian klasörlerinin içine onlarca script doldurmaz. Mevcut klasör düzenine `config.toml` üzerinden uyum sağlar.
-- **Tüm AI araçların için tek hafıza.** Claude Code'dan Codex'e, Antigravity'ye veya Hermes'e geçsen de hepsi aynı yerel beyinden beslenir.
-- **Gizli gerçekten gizlidir.** `private/` klasöründeki veya `visibility: private` işaretli hiçbir not indekslenmez, aramada çıkmaz ve prompt'a sızmaz.
-- **Ajan önerir, kararı sen verirsin.** Ajanlar profilini veya geçmiş kararlarını sessizce değiştiremez; önerileri `proposals.md` kuyruğuna bırakır, sen onaylarsın.
-- **Sıfır dış bağımlılık.** Yalnızca Python 3.11+ standart kütüphanesi ve SQLite FTS5. Saniyeler içinde kurulur, tamamen çevrimdışı çalışır.
+macOS · Windows · Linux &nbsp;|&nbsp; Python 3.11+ &nbsp;|&nbsp; Sıfır bağımlılık &nbsp;|&nbsp; [MIT Lisansı](LICENSE)
 
 ---
 
-## Ajanınla Tek Cümlede Kur
+## Dört temel sınır
 
-Claude Code, Codex, Antigravity veya Hermes'e şunu yapıştırman yeterli:
+1. **Motor kasanın dışında kalır.** Metis not klasörünün içine kendi script'lerini yığmak yerine ayrı bir CLI aracı olarak kurulur. Mevcut klasör düzenine `config.toml` ile uyum sağlar ve SQLite FTS5 arama indeksini kasa dışında tutar.
+2. **Kesin gizlilik sınırı.** `private/` klasörü veya `visibility: private` işaretli notlar indekse, hook'lara, arama sonuçlarına ve özetlere girmez.
+3. **İnsan onaylı çekirdek hafıza.** Korumalı dosyalar (ör. `mind/profile.md`) ajanlar tarafından sessizce ezilemez; değişiklikler `mind/proposals.md` kuyruğuna düşer, sen onaylarsın ya da reddedersin.
+4. **Bilinçli hafıza ve kapanış kontrolü.** Varsayılan olarak ham tur dökümü tutulmaz (`stream_trace = false`); böylece gündelik sohbet gürültüsü aramayı bozmaz. Bunun yerine oturumlardan devir kartları, görevler, wiki notları ve kaynaklı checkpoint'ler kalır — kasada dosya değişip checkpoint unutulduğunda `Stop` hook'u tek seferlik hatırlatma yapar.
 
-> https://github.com/akitass/metis adresindeki Metis'i Obsidian kasama kur. README'deki ajan kurulum adımlarını izle, önce `--dry-run` önizlemesini göster ve sonunda `metis doctor --strict` ile doğrula.
+## Bir oturum nasıl akar
+
+```mermaid
+flowchart LR
+    Start["SessionStart<br/>(kurallar, durum, devir)"] --> Vault["Düz Markdown Kasa<br/>(mind/, wiki/, tasks/)"]
+    Prompt["Her Soru<br/>(ilgili açık notlar)"] --> Index["Kasa Dışı FTS5<br/>(private/ hariç)"]
+    Index --> Vault
+    Vault --> Stop["Düzenleme ve Kapanış<br/>(öneriler + checkpoint kapısı)"]
+```
+
+<a id="kurulum"></a>
+## Kurulum
+
+**Gerekenler:** Python **3.11+** ve desteklenen bir AI istemcisi. Bulut hesabı, API anahtarı, vektör veritabanı veya harici Python paketi gerekmez. Obsidian isteğe bağlıdır.
+
+### Seçenek A — AI ajanına kurdur
+
+Kasa klasörünü (yeni bir klasör veya mevcut Obsidian kasan) AI istemcinde aç ve şunu yapıştır:
+
+```text
+https://github.com/akitass/metis adresinden Metis'i bu Obsidian kasasına kur.
+README içindeki ajan kurulum talimatlarını izle, mevcut notlar varsa önce dry-run
+önizlemesini göster ve kurulumu `metis doctor --strict` ile doğrula.
+```
 
 <details>
-<summary>AI ajanları için kurulum adımları</summary>
+<summary><strong>AI ajanları için kurulum talimatları</strong></summary>
 
-1. **Bu repoyu asla kullanıcının Obsidian kasasının içine klonlama.** CLI paketi olarak kur (`pipx install git+https://github.com/akitass/metis.git`, `uv tool install git+https://github.com/akitass/metis.git` veya `pip install git+https://github.com/akitass/metis.git`).
-2. **Her zaman `--non-interactive` kullan** ki terminalde girdi bekleyip takılma.
-3. **Mevcut bir kasa varsa önce önizleme al:**
+1. **Bu repoyu asla kullanıcının Obsidian kasası içine klonlama.** Ayrı bir CLI paketi olarak kur (`pipx install git+https://github.com/akitass/metis.git`, `uv tool install git+https://github.com/akitass/metis.git` veya `pip install git+https://github.com/akitass/metis.git`).
+2. **Her zaman `--non-interactive` kullan** ki kurulum terminal girdisi bekleyip takılmasın.
+3. **Mevcut kasada önce önizleme göster:**
    `metis init --vault <yol> --adopt --dry-run --non-interactive --adapter <istemci>`
-   Önizlemeyi kullanıcıya göster, onay aldıktan sonra `--dry-run` olmadan çalıştır. (Sıfırdan yeni kasa için `--adopt` kullanma.)
-4. **`metis doctor --vault <yol> --strict --json`** çalıştırıp `"ok": true` olduğunu doğrula.
-5. **Sandbox kurulumları:** Sandbox, `init`/`setup` sırasında kasa dışına `search.db` yazılmasını engellerse Metis ölümcül olmayan bir uyarı yazar; indeks bir sonraki `SessionStart` hook'unda (veya kullanıcı kendi terminalinden `metis index --vault <yol>` çalıştırdığında) otomatik oluşturulur.
+   Önizlemeyi kullanıcıya göster ve onay aldıktan sonra `--dry-run` olmadan çalıştır. (Boş kasa için `--adopt` kullanma.)
+4. **Doğrula:** `metis doctor --vault <yol> --strict --json` çıktısında `"ok": true` olduğunu kontrol et.
+5. **Sandbox ortamları:** Sandbox `init`/`setup` sırasında kasa dışına `search.sqlite3` yazmayı engellerse Metis ölümcül olmayan bir uyarı düşer ve bir sonraki `SessionStart` hook'unda (veya kullanıcı terminalden `metis index --vault <yol>` çalıştırdığında) indeksi otomatik oluşturur.
 
 </details>
 
----
-
-## Elle Hızlı Kurulum (60 saniye)
+### Seçenek B — Terminalden CLI kurulumu
 
 ```bash
 pipx install git+https://github.com/akitass/metis.git
 ```
 
-(Alternatif: `uv tool install git+https://github.com/akitass/metis.git` veya `pip install git+https://github.com/akitass/metis.git`.)
+(Alternatif olarak `uv tool install git+https://github.com/akitass/metis.git` veya `pip install git+https://github.com/akitass/metis.git` kullanabilirsin.)
 
-Sıfırdan yeni kasa:
-
-```bash
-metis init --vault ~/kasam
-```
-
-Zaten bir Obsidian kasan varsa önce tek bayt değiştirmeden önizle:
+Sıfırdan yeni kasa oluştur ya da mevcut Obsidian kasanı tek bir dosyaya dokunmadan önizleyerek bağla:
 
 ```bash
-metis init --vault ~/obsidian-kasam --adopt --dry-run
-metis init --vault ~/obsidian-kasam --adopt
+# Yeni kasa
+metis init --vault ~/my-vault
+
+# Mevcut Obsidian kasası
+metis init --vault ~/my-obsidian-vault --adopt --dry-run
+metis init --vault ~/my-obsidian-vault --adopt
+
+# Yapılandırma, hook, gizlilik sınırı ve indeks sağlığını doğrula
+metis doctor --vault ~/my-vault --strict
 ```
 
-Her şeyin sağlıklı olduğunu doğrula:
+## Çalıştığını doğrula
+
+Kurulumdan hemen sonra istemcinde şu 4 kısa testi deneyerek her sınırın çalıştığını gör:
+
+- **Onay kapısı:** *"Nasıl çalıştığımı anlamak için 3 kısa soru sor ve cevaplarımı profilim için onay kuyruğuna ekle."* → Değişikliğin `mind/profile.md` yerine `mind/proposals.md` içine düştüğünü gör.
+- **Gizlilik sınırı:** *"Özel klasöre (`private/test.md`) rastgele bir kod yaz."* Ardından yeni sohbet açıp o kodu sor → Aramanın hiçbir şey getirmediğini doğrula.
+- **Oturumlar arası hatırlama:** *"Yerel prototip için Postgres yerine SQLite seçtik. Bunu karar olarak kaydet."* Yeni sohbette neden SQLite seçildiğini sor ve kaynak gösterildiğini gör.
+- **Kapanışta checkpoint:** Kasada herhangi bir açık notu düzenle ve turu bitir → `Stop` hook'unun `stream/` altına kaynaklı checkpoint yazdırdığını doğrula.
+
+## Desteklenen istemciler
+
+| İstemci | Metis ne kurar? | Kurulum sonrası |
+| --- | --- | --- |
+| **Claude Code** | `.claude/settings.json` (`SessionStart`, `UserPromptSubmit`, `Stop`) | Kasa klasöründe yeni oturum aç |
+| **Codex** | `.codex/hooks.json` + `.codex/config.toml` (`[features] hooks = true`) | `/hooks` ile kontrol edip yeni oturum aç |
+| **Google Antigravity** | `.agents/hooks.json` (`SessionStart`, `PreInvocation`, `Stop`) | Kasayı workspace olarak açıp yeni sohbet başlat |
+| **Hermes Agent** | `.hermes/skills/metis-memory/SKILL.md` + `.hermes/hooks/metis-memory/` | Hermes profilinde hook/skill'i etkinleştir |
+
+Başka bir istemci mi lazım? Tüm adaptörler `metis/adapters/` altında küçük ve bağımsız modüller olarak durur.
+
+## Güncelleme ve bakım
+
+Metis'i kurduğun paket yöneticisiyle güncelleyip gerektiğinde kasa hook'larını tazeleyebilirsin:
 
 ```bash
-metis doctor --vault ~/kasam --strict
+pipx upgrade metis                                                # pipx ile kurulduysa
+uv tool upgrade metis                                             # uv ile kurulduysa
+pip install --upgrade git+https://github.com/akitass/metis.git    # pip ile kurulduysa
+
+metis --version                                                   # kurulu sürümü doğrula
+metis setup --vault ~/my-vault --adapter <istemci>                # büyük güncellemelerde hook'ları yenile
 ```
 
----
+Güncelleme sırasında kullanıcı notlarına dokunulmaz. Düzenli sağlık kontrolü ve kayıpsız arşivleme için:
 
-## Günlük Akış Nasıl Çalışır?
+```bash
+metis brief            # Son checkpoint'ler, aktif devir kartları ve açık görevler
+metis proposals list   # Korumalı dosyalar için bekleyen önerileri incele
+metis maintain         # FTS5 indeksini yenile + kayıpsız arşivleme + sağlık kontrolü
+metis verify           # Kırık bağlantı, görev kayması ve eski hafıza denetimi (salt-okunur)
+metis doctor --strict  # Yapılandırma, hook, gizlilik ve indeks kontrolü
+```
 
-1. **Oturum açıldığında:** Ajanın, sıkı bir token bütçesi içinde kim olduğunu, aktif konularını ve temel kararlarını otomatik alır.
-2. **Her mesajında:** Metis kasa dışındaki SQLite FTS5 indeksinde arama yapıp yalnızca ilgili herkese açık notları bağlama ekler — sorgu gizli bir nota denk gelirse sessizce boş döner.
-3. **Oturumlar arasında:** `metis maintain` indeksi tazeler, büyüyen hafıza dosyalarını tek satır silmeden arşive taşır (`compact`) ve onayını bekleyen önerileri özetler.
+`mind/handoff.md`, `mind/state.md` ve `stream/` içindeki eski kayıtlar `mind/archive/` altına kayıpsız taşınır; Metis kullanıcı notlarını silmez.
 
----
+## Gizlilik, maliyet ve taşıma
 
-## Desteklenen İstemciler
+- **Yerel dosyalar ve model sağlayıcıları:** Notların kasadaki düz Markdown dosyalarında, SQLite FTS5 indeksi ise kasa dışında diskin üzerinde kalır. Sohbette seçilen açık bağlam parçaları AI istemcine verilir; istemcinin kendi model sağlayıcısı ve hesap koşulları geçerlidir. `private/` ve `visibility: private` kuralları Metis'in indeks, hook, arama ve özet katmanlarını yönetir; ajana tüm klasör için doğrudan dosya erişimi verdiysen işletim sistemi düzeyinde bir sandbox oluşturmaz.
+- **Ek maliyet ve daemon yok:** Metis ağ isteği atmaz, API anahtarı istemez ve arka planda sürekli çalışan bir servis kurmaz. Hook'lar yalnızca oturum açılışında, soru gönderiminde ve kapanışta anlık çalışır. İsteyen `config.toml` üzerinden tur kaydını açabilir (`stream_trace = true`).
+- **Mevcut AI hafızasını taşıma:** ChatGPT, Claude veya Gemini'deki geçmişini taşımak için [docs/MIGRATION.md](docs/MIGRATION.md) rehberini izleyebilirsin.
 
-| İstemci | Metis'in kurduğu köprü |
+## Referans ve lisans
+
+| Konu | Bağlantı |
 | --- | --- |
-| Claude Code | `.claude/settings.json` hook'ları (`SessionStart`, `UserPromptSubmit`, `Stop`) |
-| Codex | `.codex/hooks.json` + `.codex/config.toml` (`[features] hooks = true`) |
-| Antigravity | `.agents/hooks.json` (`SessionStart`, `PreInvocation`, `Stop`) |
-| Hermes | `.hermes/skills/metis-memory/SKILL.md` + `.hermes/hooks/metis-memory/` |
+| Tüm 32 CLI komutu, `config.toml` ve güvenli `sha256` düzenleme | [docs/REFERENCE.md](docs/REFERENCE.md) |
+| ChatGPT, Claude veya Gemini'den taşıma | [docs/MIGRATION.md](docs/MIGRATION.md) |
+| Sürüm geçmişi | [CHANGELOG.md](CHANGELOG.md) |
+| Katkı ve hata bildirimi | [CONTRIBUTING.md](CONTRIBUTING.md) · [Issues](https://github.com/akitass/metis/issues) |
 
-Başka bir istemci mi eklemek istiyorsun? Tüm adaptörler `metis/adapters/` altında ince, kendi içine kapalı modüller olarak ayrılmıştır.
-
----
-
-## Temel Komutlar
-
-| Komut | Ne yapar? |
-| --- | --- |
-| `metis init [--adopt]` | Yeni kasa açar veya mevcut Obsidian kasasını zarar vermeden bağlar |
-| `metis setup --adapter <ad>` | `claude`, `codex`, `antigravity`, `hermes` veya `all` hook'larını kurar |
-| `metis search "<sorgu>" [--also "<alt>"]` | SQLite FTS5 üzerinden herkese açık notları (`kind: person` `aliases` dahil) ve opsiyonel çapraz dil terimlerini arar |
-| `metis proposals add \| list \| approve \| reject` | Korunan dosya güncellemelerini (`--quote` ile) kuyruğa ekler, inceler, onaylar veya kalıcı reddedilmiş izle reddeder |
-| `metis learn add \| list \| dismiss` | Henüz `wiki/` notu olmaya hazır olmayan öğrenim adaylarını `stream/learnings.jsonl` defterinde tutar |
-| `metis checkpoint` / `metis brief` | Kaynak bağlantılı iş checkpoint'leri kaydeder (`stream/checkpoints.jsonl` + günlük `stream/YYYY-MM-DD.md`; varsayılan `[hooks].require_checkpoint_on_edit = true` ile checkpoint alınmamış düzenlemelerde `Stop` anında bir kez hatırlatılır) ve son işler, handoff ile açık görev özetini verir |
-| `metis task create\|update\|list\|show` | `tasks/` altında revizyon kilidi ve opsiyonel sıkı kanıt doğrulamalı Markdown görevleri yönetir |
-| `metis verify` | Salt-okunur hafıza doğruluk denetimi (`mind/` & `tasks/` kırık linkleri, kapanmış görev tutarsızlıkları, bayat `handoff.md`/`state.md`) |
-| `metis maintain` | İndeks tazeleme + kayıpsız compact + salt-okunur sağlık kontrolü çalıştırır |
-| `metis schedule --format hermes\|cron\|windows\|launchd` | Kopyala-yapıştır bakım şablonu üretir (işletim sistemi zamanlayıcısına dokunmaz) |
-| `metis doctor --strict` | Config, hook'lar, gizlilik sınırları ve indeks sağlığını salt-okunur denetler |
-
-Tüm 32 komut, `config.toml` ayarları, `sha256` güvenli not düzenleme ve mimari ayrıntılar için [docs/REFERENCE.md](docs/REFERENCE.md) dosyasına bakabilirsin. ChatGPT, Claude veya Gemini'deki mevcut hafızanı taşımak için bkz. [docs/MIGRATION.md](docs/MIGRATION.md).
-
----
-
-## İlham Kaynakları
-
-Andrej Karpathy'nin LLM Wiki yaklaşımı ve local-first Markdown kültürü üzerine kuruldu — yıllar sonra bile açıp okuyabileceğin kadar sade ve şeffaf kalması için.
-
-## Katkı ve Lisans
-
-Katkılara açıktır — bkz. [CONTRIBUTING.md](CONTRIBUTING.md) ve [CHANGELOG.md](CHANGELOG.md).
-[MIT Lisansı](LICENSE) altında yayınlanmıştır.
+Andrej Karpathy'nin LLM Wiki yaklaşımından ve local-first Markdown ekosisteminden esinlenilmiştir. [MIT Lisansı](LICENSE) ile yayınlanır.

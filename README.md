@@ -2,51 +2,64 @@
 
 # Metis
 
-[![CI](https://github.com/akitass/metis/actions/workflows/ci.yml/badge.svg)](https://github.com/akitass/metis/actions/workflows/ci.yml)
-![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
-![Zero Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)
-![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)
+![Metis: shared local Markdown memory across AI agents](docs/assets/banner.png)
 
-**Your AI agents forget everything the moment a chat ends.**
+**One local Markdown memory shared across every AI agent you use.**
 
-Metis gives Claude Code, Codex, Antigravity, and Hermes a shared, local-first memory built on plain Markdown — right on top of your Obsidian vault.
+Metis is a standalone, zero-dependency CLI that sits beside your Obsidian vault and gives Claude Code, Codex, Google Antigravity, and Hermes a shared local memory. Your notes stay plain Markdown, your search index stays outside your vault, and nothing leaves your machine on Metis's behalf.
 
-No cloud service. No vector database. No lock-in. Just your notes, a fast local search index kept outside your vault, and strict privacy rules that agents cannot bypass.
+**[Setup](#setup)** · [Releases](https://github.com/akitass/metis/releases/latest) · [Command reference](docs/REFERENCE.md) · [Migration guide](docs/MIGRATION.md)
 
----
-
-## Why Metis?
-
-- **Your vault stays yours.** Metis lives as a separate CLI tool, never dumping dozens of scripts into your Obsidian folders. It adapts to your existing folder layout via `config.toml`.
-- **One memory across all your AI tools.** Switch from Claude Code to Codex, Antigravity, or Hermes — they all read and update the same local brain.
-- **Private really means private.** Anything inside `private/` or marked `visibility: private` is never indexed, never searched, and never injected into prompts.
-- **Agents propose, you decide.** Agents cannot silently rewrite your core profile or past decisions. They queue changes in `proposals.md`, and you approve or reject them.
-- **Zero dependencies.** Pure Python 3.11+ standard library and SQLite FTS5. Installs in seconds and runs offline.
+macOS · Windows · Linux &nbsp;|&nbsp; Python 3.11+ &nbsp;|&nbsp; Zero dependencies &nbsp;|&nbsp; [MIT License](LICENSE)
 
 ---
 
-## Install with your AI Agent
+## Four boundaries
 
-Paste this into Claude Code, Codex, Antigravity, or Hermes:
+1. **Engine stays outside your vault.** Metis installs as an external CLI rather than dumping scripts into your notes folder. It adapts to your existing directory layout via `config.toml` and stores its SQLite FTS5 index outside the vault.
+2. **Strict privacy boundary.** Anything inside `private/` or marked `visibility: private` is excluded from indexing, hooks, search results, and summaries.
+3. **Human-gated core memory.** Protected files (such as `mind/profile.md`) cannot be overwritten silently by an agent — edits queue in `mind/proposals.md` until you approve or reject them.
+4. **Deliberate memory, verified on stop.** Raw per-turn chat logging is off by default (`stream_trace = false`) so noisy chatter never pollutes search. Instead, sessions leave handoff cards, tasks, wiki notes, and source-linked checkpoints — enforced by a one-time `Stop` hook reminder whenever vault files were edited without a checkpoint.
 
-> Install Metis from https://github.com/akitass/metis into my Obsidian vault. Follow the agent install instructions in the README, show me a dry-run preview first, and verify with `metis doctor --strict`.
+## How a session flows
+
+```mermaid
+flowchart LR
+    Start["SessionStart<br/>(rules, state, handoff)"] --> Vault["Plain Markdown Vault<br/>(mind/, wiki/, tasks/)"]
+    Prompt["Every Prompt<br/>(relevant public snippets)"] --> Index["Out-of-Vault FTS5<br/>(private/ excluded)"]
+    Index --> Vault
+    Vault --> Stop["Edit & Stop<br/>(proposals + checkpoint gate)"]
+```
+
+<a id="setup"></a>
+## Setup
+
+**Requirements:** Python **3.11+** and a supported AI client. No cloud account, API key, vector database, or third-party Python package is required. Obsidian is optional.
+
+### Option A — Let your AI agent set it up
+
+Open your vault folder (fresh or existing Obsidian vault) in your AI client and paste:
+
+```text
+Install Metis from https://github.com/akitass/metis into this Obsidian vault.
+Follow the agent setup instructions in the README, show me a dry-run preview first
+if notes already exist, and verify the installation with `metis doctor --strict`.
+```
 
 <details>
-<summary>Instructions for AI agents</summary>
+<summary><strong>Instructions for AI agents</strong></summary>
 
 1. **Never clone this repo inside the user's Obsidian vault.** Install it as a CLI package (`pipx install git+https://github.com/akitass/metis.git`, `uv tool install git+https://github.com/akitass/metis.git`, or `pip install git+https://github.com/akitass/metis.git`).
-2. **Always use `--non-interactive`** so setup never blocks on terminal input.
-3. **Preview first** if the user already has a vault:
+2. **Always pass `--non-interactive`** so setup never blocks waiting for terminal input.
+3. **Preview first** when adopting an existing vault:
    `metis init --vault <path> --adopt --dry-run --non-interactive --adapter <client>`
-   Show the preview and ask for confirmation before running without `--dry-run`. (For a brand-new vault, omit `--adopt`.)
-4. **Verify** with `metis doctor --vault <path> --strict --json` and make sure `"ok"` is `true`.
-5. **Sandboxed installs:** If the sandbox blocks writing `search.db` outside the vault during `init`/`setup`, Metis logs a non-fatal warning and auto-builds the index on the next `SessionStart` hook (or when the user runs `metis index --vault <path>` from their terminal).
+   Show the preview and wait for confirmation before running without `--dry-run`. (Omit `--adopt` for a fresh vault.)
+4. **Verify** with `metis doctor --vault <path> --strict --json` and confirm `"ok"` is `true`.
+5. **Sandboxed environments:** If a sandbox blocks writing `search.sqlite3` outside the vault during `init`/`setup`, Metis logs a non-fatal warning and auto-builds the index on the next `SessionStart` hook (or when the user runs `metis index --vault <path>`).
 
 </details>
 
----
-
-## Manual Quickstart (60 seconds)
+### Option B — Terminal CLI install
 
 ```bash
 pipx install git+https://github.com/akitass/metis.git
@@ -54,73 +67,78 @@ pipx install git+https://github.com/akitass/metis.git
 
 (Or use `uv tool install git+https://github.com/akitass/metis.git` / `pip install git+https://github.com/akitass/metis.git`.)
 
-Starting fresh:
+Initialize a fresh vault or safely adopt an existing Obsidian vault (preview first without touching any file):
 
 ```bash
+# Fresh vault
 metis init --vault ~/my-vault
-```
 
-Already have an Obsidian vault? Preview without touching a single file first:
-
-```bash
+# Existing Obsidian vault
 metis init --vault ~/my-obsidian-vault --adopt --dry-run
 metis init --vault ~/my-obsidian-vault --adopt
-```
 
-Check that everything is healthy:
-
-```bash
+# Verify config, hooks, privacy boundaries, and index health
 metis doctor --vault ~/my-vault --strict
 ```
 
----
+## Verify it works
 
-## How it works day to day
+Run these quick checks in your client right after setup to see each boundary in action:
 
-1. **Session opens:** Your AI client automatically receives your core context (who you are, active threads, key decisions) within a strict token budget.
-2. **Every prompt:** Metis searches your vault's local SQLite FTS5 index and injects only the relevant public notes — silently returning nothing if a query hits private notes.
-3. **Between sessions:** `metis maintain` refreshes the index, archives older entries without deleting a single line (`compact`), and shows pending proposals waiting for your approval.
+- **Approval gate:** *"Ask me 3 short questions about how I work and queue the answers for my profile."* → Confirm the suggestion lands in `mind/proposals.md` instead of overwriting `mind/profile.md`.
+- **Privacy boundary:** *"Write a random test code inside `private/check.md`."* Then open a new chat and ask for that code → Confirm search returns nothing.
+- **Cross-session recall:** *"We chose SQLite over Postgres for the local prototype. Record that decision."* Then ask in a new chat why SQLite was chosen and check the cited note.
+- **Checkpoint on stop:** Edit or create any public note and finish the turn → Confirm the `Stop` hook enforces a source-linked checkpoint under `stream/`.
 
----
+## Supported clients
 
-## Supported Clients
+| Client | What Metis configures | After setup |
+| --- | --- | --- |
+| **Claude Code** | `.claude/settings.json` (`SessionStart`, `UserPromptSubmit`, `Stop`) | Open a new session in the vault folder |
+| **Codex** | `.codex/hooks.json` + `.codex/config.toml` (`[features] hooks = true`) | Review hooks via `/hooks` and open a new session |
+| **Google Antigravity** | `.agents/hooks.json` (`SessionStart`, `PreInvocation`, `Stop`) | Open the vault as a workspace and start a new chat |
+| **Hermes Agent** | `.hermes/skills/metis-memory/SKILL.md` + `.hermes/hooks/metis-memory/` | Enable the hook/skill in your Hermes profile |
 
-| Client | What Metis sets up |
+Need another client? Adapters are thin, self-contained modules under `metis/adapters/`.
+
+## Updating & maintenance
+
+Upgrade Metis using whichever package manager you installed it with, then refresh your vault hooks if needed:
+
+```bash
+pipx upgrade metis                                                # if installed with pipx
+uv tool upgrade metis                                             # if installed with uv
+pip install --upgrade git+https://github.com/akitass/metis.git    # if installed with pip
+
+metis --version                                                   # verify installed version
+metis setup --vault ~/my-vault --adapter <client>                 # refresh hooks after major updates
+```
+
+User notes are never overwritten when upgrading. For routine health checks and lossless archiving:
+
+```bash
+metis brief            # Recent checkpoints, active handoffs, and open tasks
+metis proposals list   # Review pending edits to protected files
+metis maintain         # Refresh FTS5 index + lossless archive compact + health check
+metis verify           # Read-only audit for broken links, task drift, and stale memory
+metis doctor --strict  # Full config, hooks, privacy, and index check
+```
+
+Older entries from `mind/handoff.md`, `mind/state.md`, and `stream/` move losslessly into `mind/archive/` — Metis never deletes your notes.
+
+## Privacy, cost & migration
+
+- **Local files vs. model providers:** Notes remain plain Markdown in your vault and the SQLite FTS5 index stays on your disk outside the vault. Selected public context is injected into your AI client, which sends prompts to its model provider under that provider's terms. `private/` and `visibility: private` control Metis's indexing, hooks, search, and summaries; they are not an OS-level sandbox if an agent has raw filesystem access to the folder.
+- **Zero extra cost, zero daemon:** Metis makes no network calls, requires no API keys, and runs no always-on background service. Hooks only execute briefly at session start, prompt submission, and stop. You can still opt into per-turn tracing anytime (`stream_trace = true` in `config.toml`).
+- **Migrating existing AI memory:** Bringing context from ChatGPT, Claude, or Gemini? Follow the step-by-step workflow in [docs/MIGRATION.md](docs/MIGRATION.md).
+
+## Reference & license
+
+| Topic | Link |
 | --- | --- |
-| Claude Code | `.claude/settings.json` hooks (`SessionStart`, `UserPromptSubmit`, `Stop`) |
-| Codex | `.codex/hooks.json` + `.codex/config.toml` (`[features] hooks = true`) |
-| Antigravity | `.agents/hooks.json` (`SessionStart`, `PreInvocation`, `Stop`) |
-| Hermes | `.hermes/skills/metis-memory/SKILL.md` + `.hermes/hooks/metis-memory/` |
+| All 32 CLI commands, `config.toml`, and safe `sha256` editing | [docs/REFERENCE.md](docs/REFERENCE.md) |
+| Migrating from ChatGPT, Claude, or Gemini | [docs/MIGRATION.md](docs/MIGRATION.md) |
+| Release history | [CHANGELOG.md](CHANGELOG.md) |
+| Contributing & bug reports | [CONTRIBUTING.md](CONTRIBUTING.md) · [Issues](https://github.com/akitass/metis/issues) |
 
-Need another client? All adapters live in thin, self-contained modules under `metis/adapters/`.
-
----
-
-## Essential Commands
-
-| Command | What it does |
-| --- | --- |
-| `metis init [--adopt]` | Create a new vault or safely adopt an existing Obsidian vault |
-| `metis setup --adapter <name>` | Wire hooks for `claude`, `codex`, `antigravity`, `hermes`, or `all` |
-| `metis search "<query>" [--also "<alt>"]` | Search public notes (including `kind: person` `aliases`) via SQLite FTS5 with optional cross-language merge |
-| `metis proposals add \| list \| approve \| reject` | Queue (with optional `--quote`), review, approve, or permanently reject protected-file updates |
-| `metis learn add \| list \| dismiss` | Stage tentative learning candidates in `stream/learnings.jsonl` before promoting to `wiki/` |
-| `metis checkpoint` / `metis brief` | Record source-linked work checkpoints (`stream/checkpoints.jsonl` + daily `stream/YYYY-MM-DD.md`; reminded once on `Stop` after uncheckpointed edits by default via `[hooks].require_checkpoint_on_edit = true`) and summarize recent work, handoffs, and open tasks |
-| `metis task create\|update\|list\|show` | Manage Markdown tasks under `tasks/` with revision optimistic locking and optional strict evidence checks |
-| `metis verify` | Read-only memory accuracy audit (broken refs in `mind/` & `tasks/`, closed-task drift, stale `handoff.md`/`state.md`) |
-| `metis maintain` | Run index refresh + lossless compact + read-only health check |
-| `metis schedule --format hermes\|cron\|windows\|launchd` | Print a ready-to-copy maintenance schedule (never touches OS schedulers) |
-| `metis doctor --strict` | Read-only audit of config, hooks, privacy boundaries, and index health |
-
-For all 32 commands, `config.toml` options, safe `sha256` note editing, and architecture details, see [docs/REFERENCE.md](docs/REFERENCE.md). Migrating existing memory from ChatGPT, Claude, or Gemini? See [docs/MIGRATION.md](docs/MIGRATION.md).
-
----
-
-## Inspirations
-
-Built on ideas from Andrej Karpathy's LLM Wiki workflow and the local-first Markdown ecosystem — designed to stay minimal, transparent, and readable years from now.
-
-## Contributing & License
-
-Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
-Released under the [MIT License](LICENSE).
+Inspired by Andrej Karpathy's LLM Wiki workflow and the local-first Markdown ecosystem. Released under the [MIT License](LICENSE).
