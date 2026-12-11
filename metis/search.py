@@ -27,6 +27,54 @@ DEFAULT_SMALL_VAULT_THRESHOLD = 40
 _HEADING_RE = re.compile(r"(?m)^#\s+(.+?)\s*$")
 _QUERY_TOKEN_RE = re.compile(r'"([^"]+)"|([^\s]+)', re.UNICODE)
 _WORD_PART_RE = re.compile(r"[^\W_]+", re.UNICODE)
+# Apostrophe-attached suffixes (ASCII `'` or typographic `’`/`‘`), e.g. Turkish case endings
+# in `v0.7.0'dan`, `agent'e`, `Claude’a`: the suffix never becomes a standalone query token.
+_APOSTROPHE_SUFFIX_RE = re.compile(r"(?<=[^\W_])['’‘][^\W\d_]+", re.UNICODE)
+_STEM_MIN_WORD_LEN = 6
+_STEM_MIN_LEN = 4
+_STEM_TRIM = 3
+# Conservative common Turkish inflection endings (longest first); trimmed once, never
+# below `_STEM_MIN_LEN` characters. Falls back to a fixed-length trim otherwise.
+_TR_INFLECTION_SUFFIXES: tuple[str, ...] = tuple(
+    sorted(
+        {
+            "lerinden", "larından", "lerinde", "larında", "lerini", "larını", "lerine",
+            "larına", "lerin", "ların", "leri", "ları", "ler", "lar",
+            "sinden", "sından", "sinde", "sında", "sini", "sını", "sunu", "sünü",
+            "sine", "sına", "suna", "süne", "inden", "ından", "inde", "ında",
+            "ini", "ını", "unu", "ünü", "ine", "ına", "una", "üne",
+            "ndan", "nden", "nin", "nın", "nun", "nün", "dan", "den", "tan", "ten",
+            "yla", "yle", "si", "sı", "su", "sü", "yi", "yı", "yu", "yü", "ye", "ya",
+        },
+        key=lambda suffix: (-len(suffix), suffix),
+    )
+)
+
+# Zero-dependency conversational stopwords (Turkish + English), matched via `.casefold()`.
+_QUERY_STOPWORDS: frozenset[str] = frozenset(
+    word.casefold()
+    for word in (
+        # Turkish
+        "ve", "veya", "ya", "yada", "ile", "ise", "bir", "bu", "şu", "o", "bunu", "şunu",
+        "onu", "bunun", "onun", "için", "icin", "de", "da", "ki", "mi", "mı", "mu", "mü",
+        "ama", "fakat", "ancak", "lakin", "gibi", "daha", "çok", "cok", "en", "var", "yok",
+        "olan", "olarak", "kadar", "sonra", "önce", "once", "ben", "sen", "biz", "siz",
+        "onlar", "beni", "bana", "bize", "size", "ne", "neyi", "nasıl", "nasil", "neden",
+        "niye", "hangi", "tamam", "evet", "hayır", "hayir", "şimdi", "simdi", "her", "hep",
+        "hem", "ise", "diye", "yani", "artık", "hadi", "lütfen", "lutfen", "bile", "sadece",
+        "itibaren", "üzere", "uzere", "göre", "gore", "ayrıca", "zaten", "işte",
+        # English
+        "a", "an", "the", "and", "or", "but", "nor", "for", "with", "without", "this",
+        "that", "these", "those", "from", "into", "onto", "about", "of", "to", "in", "on",
+        "at", "by", "as", "is", "be", "been", "being", "am", "it", "its", "have", "has",
+        "had", "do", "does", "did", "are", "was", "were", "will", "would", "can", "could",
+        "should", "shall", "may", "might", "must", "what", "which", "who", "whom", "how",
+        "why", "when", "where", "i", "me", "my", "we", "our", "you", "your", "he", "she",
+        "they", "them", "their", "there", "here", "then", "than", "so", "if", "not", "no",
+        "yes", "ok", "okay", "please", "let", "lets", "just", "also", "very", "some", "any",
+        "all", "now",
+    )
+)
 
 
 @dataclass(frozen=True)
@@ -191,9 +239,77 @@ def _open_db(config: VaultConfig) -> sqlite3.Connection:
     db_path = config.search_db_path
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path))
-    conn.row_factory = sqlite3.Row
-    _ensure_schema(conn, config.vault_root.resolve())
+    try:
+        conn.row_factory = sqlite3.Row
+        _ensure_schema(conn, config.vault_root.resolve())
+    except BaseException:
+        conn.close()
+        raise
     return conn
+
+
+_SANDBOX_DB_ERRORS = (sqlite3.OperationalError, sqlite3.DatabaseError, PermissionError, OSError)
+
+
+def _open_db_readonly(config: VaultConfig) -> sqlite3.Connection:
+    """Open the persistent index strictly read-only (`?mode=ro`), never executing any write.
+
+    Raises `sqlite3.OperationalError` when the DB is missing, unreadable, or lacks valid
+    `documents` / `documents_fts` tables (or the bundled SQLite lacks FTS5).
+    """
+    db_path = config.search_db_path
+    if not db_path.is_file():
+        raise sqlite3.OperationalError(f"search index not found: {db_path}")
+    conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            "SELECT value FROM meta WHERE key = 'schema_version'"
+        ).fetchone()
+        if row is None or row["value"] != SCHEMA_VERSION:
+            raise sqlite3.OperationalError("search index schema is missing or outdated")
+        # Probe both tables (and FTS5 availability) with zero writes.
+        conn.execute("SELECT path FROM documents LIMIT 1").fetchall()
+        conn.execute("SELECT path FROM documents_fts LIMIT 1").fetchall()
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+def _open_in_memory_db(config: VaultConfig) -> sqlite3.Connection:
+    """Build an ephemeral `:memory:` FTS5 index of public notes (zero disk writes).
+
+    Uses the exact same `PrivacyGuard`, rejection flag, title, and tag pipeline as
+    `index_vault`, so private notes never enter the in-memory index either.
+    """
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    try:
+        _ensure_schema(conn, config.vault_root.resolve())
+        _sync_public_notes(conn, config, existing={})
+        conn.commit()
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+def _open_query_db(config: VaultConfig) -> sqlite3.Connection:
+    """Open the query connection: persistent RW -> persistent `?mode=ro` -> `:memory:`.
+
+    Workspace-restricted agent sandboxes may block writes (or reads) outside the vault;
+    retrieval must still work there without crashing.
+    """
+    try:
+        return _open_db(config)
+    except _SANDBOX_DB_ERRORS:
+        pass
+    try:
+        return _open_db_readonly(config)
+    except _SANDBOX_DB_ERRORS:
+        pass
+    return _open_in_memory_db(config)
 
 
 def _ensure_schema(conn: sqlite3.Connection, vault_root: Path) -> None:
@@ -250,6 +366,66 @@ def _rel_posix(path: Path, root: Path) -> str:
     return path.resolve().relative_to(root.resolve()).as_posix()
 
 
+def _sync_public_notes(
+    conn: sqlite3.Connection,
+    config: VaultConfig,
+    *,
+    existing: dict[str, str],
+) -> tuple[set[str], int, int, int]:
+    """Upsert every public Markdown note into `documents` / `documents_fts`.
+
+    Returns `(seen_paths, added, updated, unchanged)`. Private notes are never read.
+    """
+    guard = PrivacyGuard(config)
+    root = config.vault_root.resolve()
+    seen_paths: set[str] = set()
+    added = 0
+    updated = 0
+    unchanged = 0
+
+    for md_path in guard.iter_public_markdown():
+        text = guard.read_public_text(md_path)
+        if text is None:
+            continue
+
+        rel = _rel_posix(md_path, root)
+        seen_paths.add(rel)
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+        prev_digest = existing.get(rel)
+        if prev_digest == digest:
+            unchanged += 1
+            continue
+
+        fm = parse_frontmatter(text)
+        title = _extract_title(rel, fm.data, fm.body)
+        tags = _extract_tags(fm.data)
+        body = fm.body.strip()
+        rejected_flag = 1 if is_rejected_frontmatter(fm.data) else 0
+
+        if prev_digest is None:
+            added += 1
+        else:
+            updated += 1
+            conn.execute("DELETE FROM documents_fts WHERE path = ?", (rel,))
+
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO documents (path, title, tags, body, sha256, rejected)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (rel, title, tags, body, digest, rejected_flag),
+        )
+        conn.execute(
+            """
+            INSERT INTO documents_fts (path, title, tags, body)
+            VALUES (?, ?, ?, ?)
+            """,
+            (rel, title, tags, body),
+        )
+    return seen_paths, added, updated, unchanged
+
+
 def index_vault(
     config: VaultConfig,
     *,
@@ -260,8 +436,6 @@ def index_vault(
     Private notes (`private/`, `privacy.exclude_paths`, `visibility: private`) are
     never indexed and are purged immediately if previously indexed.
     """
-    guard = PrivacyGuard(config)
-    root = config.vault_root.resolve()
     conn = _open_db(config)
     try:
         if force_rebuild:
@@ -274,51 +448,9 @@ def index_vault(
             for row in conn.execute("SELECT path, sha256 FROM documents")
         }
 
-        seen_paths: set[str] = set()
-        added = 0
-        updated = 0
-        unchanged = 0
-
-        for md_path in guard.iter_public_markdown():
-            text = guard.read_public_text(md_path)
-            if text is None:
-                continue
-
-            rel = _rel_posix(md_path, root)
-            seen_paths.add(rel)
-            digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-            prev_digest = existing.get(rel)
-            if prev_digest == digest:
-                unchanged += 1
-                continue
-
-            fm = parse_frontmatter(text)
-            title = _extract_title(rel, fm.data, fm.body)
-            tags = _extract_tags(fm.data)
-            body = fm.body.strip()
-            rejected_flag = 1 if is_rejected_frontmatter(fm.data) else 0
-
-            if prev_digest is None:
-                added += 1
-            else:
-                updated += 1
-                conn.execute("DELETE FROM documents_fts WHERE path = ?", (rel,))
-
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO documents (path, title, tags, body, sha256, rejected)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (rel, title, tags, body, digest, rejected_flag),
-            )
-            conn.execute(
-                """
-                INSERT INTO documents_fts (path, title, tags, body)
-                VALUES (?, ?, ?, ?)
-                """,
-                (rel, title, tags, body),
-            )
+        seen_paths, added, updated, unchanged = _sync_public_notes(
+            conn, config, existing=existing
+        )
 
         stale_paths = sorted(set(existing.keys()) - seen_paths)
         removed = len(stale_paths)
@@ -340,25 +472,78 @@ def index_vault(
         conn.close()
 
 
+def _conservative_stem(word: str) -> str:
+    """Trim one common Turkish inflection suffix, else `word[:max(4, len - 3)]`."""
+    folded = word.casefold()
+    if len(folded) == len(word):
+        for suffix in _TR_INFLECTION_SUFFIXES:
+            if folded.endswith(suffix) and len(word) - len(suffix) >= _STEM_MIN_LEN:
+                return word[: len(word) - len(suffix)]
+    return word[: max(_STEM_MIN_LEN, len(word) - _STEM_TRIM)]
+
+
+def _bare_word_concept(word: str) -> str:
+    """FTS5 expression for one bare word, with a conservative stem prefix for long words.
+
+    Agglutinative inflections (e.g. Turkish `projesini`, `geliştirmeler`) still match their
+    root notes: `("projesini"* OR "proje"*)`.
+    """
+    escaped = word.replace('"', '""')
+    if len(word) < 2:
+        return f'"{escaped}"'
+    if len(word) >= _STEM_MIN_WORD_LEN:
+        stem = _conservative_stem(word)
+        stem_escaped = stem.replace('"', '""')
+        return f'("{escaped}"* OR "{stem_escaped}"*)'
+    return f'"{escaped}"*'
+
+
 def _tokenize_query(raw_query: str) -> list[str]:
-    """Turn arbitrary user input into safe FTS5 match terms."""
-    terms: list[str] = []
+    """Turn arbitrary (conversational) user input into safe FTS5 concept expressions.
+
+    - Quoted phrases (`"..."`) are preserved verbatim as exact phrase concepts.
+    - Compound bare tokens (`T-PUB-1`, `v0.7.0`) become a single phrase concept.
+    - Apostrophe-attached suffixes (`v0.7.0'dan`, `agent'e`, `Claude’a`) are stripped.
+    - 1-character bare tokens are dropped when any >= 2-character token exists.
+    - TR/EN conversational stopwords are dropped when any other concept remains.
+    Returns one FTS5 expression per distinct concept (to be combined with AND / OR).
+    """
+    phrases: list[str] = []
+    words: list[str] = []
+    seen_words: set[str] = set()
     for match in _QUERY_TOKEN_RE.finditer(raw_query.strip()):
         quoted_phrase, bare = match.group(1), match.group(2)
         if quoted_phrase is not None:
             parts = _WORD_PART_RE.findall(quoted_phrase)
             if parts:
                 escaped = " ".join(parts).replace('"', '""')
-                terms.append(f'"{escaped}"')
+                phrase_expr = f'"{escaped}"'
+                if phrase_expr not in phrases:
+                    phrases.append(phrase_expr)
         elif bare is not None:
-            parts = _WORD_PART_RE.findall(bare)
+            cleaned = _APOSTROPHE_SUFFIX_RE.sub("", bare)
+            parts = _WORD_PART_RE.findall(cleaned)
+            if len(parts) > 1:
+                # Compound identifiers (`T-PUB-1`, `v0.7.0`, `file_path`) stay one phrase
+                # concept so their 1-char parts never become standalone noise tokens.
+                escaped = " ".join(parts).replace('"', '""')
+                compound_expr = f'"{escaped}"*' if len(parts[-1]) >= 2 else f'"{escaped}"'
+                if compound_expr not in phrases:
+                    phrases.append(compound_expr)
+                continue
             for part in parts:
-                escaped = part.replace('"', '""')
-                if len(escaped) >= 2:
-                    terms.append(f'"{escaped}"*')
-                else:
-                    terms.append(f'"{escaped}"')
-    return terms
+                key = part.casefold()
+                if key not in seen_words:
+                    seen_words.add(key)
+                    words.append(part)
+
+    if phrases or any(len(w) >= 2 for w in words):
+        words = [w for w in words if len(w) >= 2]
+    content_words = [w for w in words if w.casefold() not in _QUERY_STOPWORDS]
+    if content_words or phrases:
+        words = content_words
+
+    return [*phrases, *(_bare_word_concept(w) for w in words)]
 
 
 def _normalize_also_queries(also: tuple[str, ...] | list[str] | str | None) -> tuple[str, ...]:
@@ -419,46 +604,91 @@ def _run_fts_query(
     return list(conn.execute(sql, (fts_expr, limit)))
 
 
+def _count_concept_matches(
+    conn: sqlite3.Connection,
+    concepts: list[str],
+    paths: list[str],
+) -> dict[str, int]:
+    """Count how many distinct query concepts each candidate path matches (read-only)."""
+    counts = {path: 0 for path in paths}
+    if not paths:
+        return counts
+    chunk_size = 400
+    for concept in concepts:
+        for start in range(0, len(paths), chunk_size):
+            chunk = paths[start : start + chunk_size]
+            placeholders = ", ".join("?" for _ in chunk)
+            sql = (
+                "SELECT DISTINCT path FROM documents_fts "
+                f"WHERE documents_fts MATCH ? AND path IN ({placeholders})"
+            )
+            for row in conn.execute(sql, (concept, *chunk)):
+                if row[0] in counts:
+                    counts[row[0]] += 1
+    return counts
+
+
 def _run_single_fts_branch(
     conn: sqlite3.Connection,
     raw_query: str,
     *,
     limit: int,
     include_rejected: bool = False,
-) -> list[sqlite3.Row]:
-    terms = _tokenize_query(raw_query)
-    if not terms:
+) -> list[dict[str, Any]]:
+    """Strict AND across concepts; on zero rows fall back to OR re-ranked by concept coverage.
+
+    Each returned row carries `coverage` (fraction of query concepts matched, 0..1) so a note
+    matching 3 distinct concepts outranks a long note repeating 1 common token many times.
+    """
+    concepts = _tokenize_query(raw_query)
+    if not concepts:
         return []
-    and_expr = " AND ".join(terms)
+    and_expr = " AND ".join(concepts)
     rows = _run_fts_query(conn, and_expr, limit=limit, include_rejected=include_rejected)
-    if not rows and len(terms) > 1:
-        or_expr = " OR ".join(terms)
-        rows = _run_fts_query(conn, or_expr, limit=limit, include_rejected=include_rejected)
-    return rows
+    if rows or len(concepts) <= 1:
+        return [{**dict(row), "coverage": 1.0} for row in rows]
+
+    pool = max(limit * 3, 30)
+    or_expr = " OR ".join(concepts)
+    candidates = _run_fts_query(conn, or_expr, limit=pool, include_rejected=include_rejected)
+    counts = _count_concept_matches(conn, concepts, [str(r["path"]) for r in candidates])
+    ranked = sorted(
+        candidates,
+        key=lambda r: (-counts.get(str(r["path"]), 0), float(r["rank"]), str(r["path"])),
+    )
+    total = len(concepts)
+    return [
+        {**dict(row), "coverage": counts.get(str(row["path"]), 0) / total}
+        for row in ranked[:limit]
+    ]
+
+
+def _merge_key(row: dict[str, Any]) -> tuple[float, float, str]:
+    return (-float(row.get("coverage", 1.0)), float(row["rank"]), str(row["path"]))
 
 
 def _merge_fts_rows(
-    branches: list[list[sqlite3.Row]],
+    branches: list[list[dict[str, Any]]],
     *,
     limit: int,
-) -> list[sqlite3.Row]:
-    """Merge rows from primary and `--also` queries without duplicate paths, keeping best rank."""
-    best_by_path: dict[str, sqlite3.Row] = {}
+) -> list[dict[str, Any]]:
+    """Merge rows from primary and `--also` queries without duplicate paths.
+
+    Keeps each path's best (highest concept coverage, then best BM25 rank) row.
+    """
+    best_by_path: dict[str, dict[str, Any]] = {}
     for rows in branches:
         for row in rows:
             path = row["path"]
             existing = best_by_path.get(path)
-            if existing is None or float(row["rank"]) < float(existing["rank"]):
+            if existing is None or _merge_key(row) < _merge_key(existing):
                 best_by_path[path] = row
-    merged = sorted(
-        best_by_path.values(),
-        key=lambda r: (float(r["rank"]), str(r["path"])),
-    )
+    merged = sorted(best_by_path.values(), key=_merge_key)
     return merged[:limit]
 
 
 def _fit_hits_to_budget(
-    rows: list[sqlite3.Row],
+    rows: list[dict[str, Any]],
     guard: PrivacyGuard,
     *,
     max_tokens: int,
@@ -466,7 +696,7 @@ def _fit_hits_to_budget(
 ) -> tuple[tuple[SearchHit, ...], int, bool, int]:
     """Filter results through PrivacyGuard and validity guard, then pack into `max_tokens`."""
     root = guard.config.vault_root.resolve()
-    valid_rows: list[sqlite3.Row] = []
+    valid_rows: list[dict[str, Any]] = []
     for row in rows:
         candidate = root / row["path"]
         # Defense-in-depth: never leak a file that became private or rejected even if auto_sync=False.
@@ -558,7 +788,11 @@ def search_vault(
 
     stats: IndexStats | None = None
     if auto_sync:
-        stats = index_vault(config)
+        try:
+            stats = index_vault(config)
+        except _SANDBOX_DB_ERRORS:
+            # Sandboxed agents may block out-of-vault writes; retrieval must not crash.
+            stats = None
 
     also_queries = _normalize_also_queries(also)
     all_queries = [q for q in (query.strip(), *also_queries) if q]
@@ -579,7 +813,7 @@ def search_vault(
         )
 
     guard = PrivacyGuard(config)
-    conn = _open_db(config)
+    conn = _open_query_db(config)
     try:
         branches = [
             _run_single_fts_branch(

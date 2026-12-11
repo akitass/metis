@@ -144,3 +144,35 @@ jobs:
               assert payload["ok"] is True, payload
               assert payload["doctor"]["ok"] is True, payload
               print("Maintain JSON ok:", payload["ok"])
+
+              # Sandbox-safe search (#27): state dir unwritable (parent is a regular file),
+              # `metis search` must fall back to `:memory:` FTS5 and still honor PrivacyGuard.
+              (vault_dir / "wiki").mkdir(parents=True, exist_ok=True)
+              (vault_dir / "private").mkdir(parents=True, exist_ok=True)
+              (vault_dir / "wiki" / "sandbox-probe.md").write_text(
+                  "# Sandbox Probe\nSandboxProbeToken public note.\n", encoding="utf-8"
+              )
+              (vault_dir / "private" / "sandbox-secret.md").write_text(
+                  "# Secret\nSandboxProbeToken PrivateLeakSentinel\n", encoding="utf-8"
+              )
+              blocker = tmp_path / "blocked-state"
+              blocker.write_text("not a directory\n", encoding="utf-8")
+              sandbox_env = dict(env, METIS_STATE_DIR=str(blocker / "state"))
+              proc = subprocess.run(
+                  [str(metis_bin), "search", "--vault", str(vault_dir), "--mode", "fts", "--json", "SandboxProbeToken"],
+                  cwd=str(work_dir),
+                  env=sandbox_env,
+                  capture_output=True,
+                  text=True,
+                  encoding="utf-8",
+                  errors="replace",
+                  check=False,
+              )
+              if proc.returncode != 0:
+                  print("Sandbox search failed:", proc.stdout, proc.stderr)
+                  sys.exit(proc.returncode)
+              sandbox_payload = json.loads(proc.stdout)
+              assert [h["path"] for h in sandbox_payload["hits"]] == ["wiki/sandbox-probe.md"], sandbox_payload
+              assert "PrivateLeakSentinel" not in proc.stdout, proc.stdout
+              assert "index_stats" not in sandbox_payload, sandbox_payload
+              print("Sandbox search fallback ok")

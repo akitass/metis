@@ -2,6 +2,24 @@
 
 All notable changes to Metis are documented in this file.
 
+## [0.7.1] - 2026-12-11
+
+### Fixed
+- **Sandbox-safe `metis search` (`metis/search.py`, #27):**
+  - `search_vault()` no longer crashes with `sqlite3.OperationalError: unable to open database file` inside workspace-restricted agent sandboxes. Auto-sync failures (`OperationalError`, `DatabaseError`, `PermissionError`, `OSError`) are swallowed (`index_stats` is `None`).
+  - Query connections now fall back from the persistent read-write index to a strictly read-only `?mode=ro` URI connection (validated schema + `documents` / `documents_fts` probe, zero writes), then to an ephemeral `:memory:` FTS5 index built through the exact same `PrivacyGuard`, rejection, title, and tag pipeline (shared `_sync_public_notes`).
+  - Explicit `metis index` stays strict and still reports errors when the persistent DB cannot be written.
+- **Conversational query sanitization & concept-coverage ranking (`metis/search.py`, #19):**
+  - `_tokenize_query()` strips apostrophe-attached suffixes (`v0.7.0'dan`, `agent'e`, `Claude’a`), keeps compound identifiers (`T-PUB-1`, `v0.7.0`) as a single phrase concept, drops 1-character bare tokens when longer tokens exist, and drops built-in Turkish + English conversational stopwords when any other concept remains. Quoted phrases are preserved verbatim.
+  - Bare words of 6+ characters match either their prefix or a conservative stem prefix (one common Turkish inflection suffix trimmed, else `word[:max(4, len - 3)]`), e.g. `projesini` -> `("projesini"* OR "proje"*)`.
+  - When strict `AND` returns nothing for a multi-concept query, the `OR` fallback fetches a wider pool (`max(limit * 3, 30)`) and re-ranks by `(-matched_concept_count, bm25, path)`; `--also` merging honors the same concept coverage.
+- **Dynamic `SessionStart` budget redistribution & health signal (`metis/hooks.py`, `metis/compact.py`, #28):**
+  - Section budgets use water-filling: sections smaller than their weighted share take only what they need and donate the headroom to larger sections, so `User Profile` is no longer truncated while budget sits unused.
+  - Added a single `- Health warning: ...` header line (right after `- Pending queue:`) emitted only when a section was truncated/omitted or a `mind/` file exceeds its `[compact]` caps. Overflow detection uses the new read-only `detect_compact_overflows()` sharing `metis compact`'s exact parsing and overflow rules (zero disk writes, private files skipped).
+
+### CI
+- Added a cross-platform sandbox search smoke step to `.github/workflows/ci.yml`: with an unwritable `METIS_STATE_DIR`, `metis search --mode fts --json` must succeed via the `:memory:` fallback, return only the public probe note, and never leak a `private/` note.
+
 ## [0.7.0] - 2026-12-11
 
 ### Fixed

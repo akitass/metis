@@ -53,6 +53,7 @@ from metis.checkpoints import (
     get_latest_public_checkpoint,
     redact_secrets,
 )
+from metis.compact import detect_compact_overflows
 from metis.config import VaultConfig, find_vault_root
 from metis.frontmatter import is_rejected_frontmatter, parse_frontmatter
 from metis.handoff import (
@@ -284,8 +285,7 @@ def build_session_context(
         ]
     )
     header = "\n".join(header_lines)
-    used = estimate_tokens(header)
-    if used >= budget:
+    if estimate_tokens(header) >= budget:
         trimmed, _ = truncate_to_tokens(header, budget)
         return trimmed
 
@@ -298,9 +298,6 @@ def build_session_context(
         ("Long-Term Memory", config.memory_file, ss.memory_weight, False),
         ("User Profile", config.profile_file, ss.profile_weight, False),
     )
-
-    remaining = budget - used
-    rendered_parts = [header]
 
     # Collect non-empty sections first so unused share is redistributed cleanly.
     loaded: list[tuple[str, str, float]] = []
@@ -336,31 +333,111 @@ def build_session_context(
 
     max_weight = max((w for _, _, w in loaded), default=1.0) or 1.0
     norm_loaded = [(t, b, w / max_weight) for t, b, w in loaded]
-    total_weight = sum(w for _, _, w in norm_loaded) or 1.0
-    for idx, (title, body, weight) in enumerate(norm_loaded):
-        if remaining <= 12:
-            break
-        section_heading = f"\n\n## {title}\n"
-        heading_cost = estimate_tokens(section_heading)
-        if remaining <= heading_cost + 4:
-            break
 
-        if idx == len(loaded) - 1:
+    rendered_blocks, truncated_titles = _render_session_sections(
+        norm_loaded, budget - estimate_tokens(header)
+    )
+
+    # Proactive 1-line health signal: only when a section was cut or `[compact]` caps overflow.
+    try:
+        compact_overflows = detect_compact_overflows(config, guard)
+    except (OSError, ValueError):
+        compact_overflows = ()
+    if truncated_titles or compact_overflows:
+        # The warning line itself consumes budget, so re-render until the reported
+        # truncation list is stable (converges in <= 3 passes; lists only grow).
+        for _ in range(3):
+            warn_header = header + "\n" + _format_health_warning(truncated_titles, compact_overflows)
+            warn_cost = estimate_tokens(warn_header)
+            if warn_cost >= budget:
+                break
+            blocks, titles = _render_session_sections(norm_loaded, budget - warn_cost)
+            stable = titles == truncated_titles
+            rendered_blocks, truncated_titles = blocks, titles
+            if stable:
+                header = warn_header
+                break
+        else:
+            header = header + "\n" + _format_health_warning(truncated_titles, compact_overflows)
+            rendered_blocks, _ = _render_session_sections(
+                norm_loaded, budget - estimate_tokens(header)
+            )
+
+    return "".join([header, *rendered_blocks]).strip()
+
+
+def _format_health_warning(
+    truncated_titles: list[str],
+    compact_overflows: tuple[str, ...],
+) -> str:
+    reasons: list[str] = []
+    if truncated_titles:
+        reasons.append(f"truncated: {', '.join(truncated_titles)}")
+    if compact_overflows:
+        reasons.append(f"compact threshold exceeded: {', '.join(compact_overflows)}")
+    return f"- Health warning: {'; '.join(reasons)} (run 'metis maintain')"
+
+
+def _water_fill_allocations(needs: list[int], weights: list[float], available: int) -> list[int]:
+    """Distribute `available` tokens by weight; sections needing less than their share
+    take only what they need and their unused headroom flows to the remaining sections."""
+    allocs = [0] * len(needs)
+    active = [i for i in range(len(needs)) if needs[i] > 0]
+    pool = max(0, available)
+    while active:
+        total_w = sum(weights[i] for i in active) or 1.0
+        satisfied = [i for i in active if needs[i] <= pool * (weights[i] / total_w)]
+        if not satisfied:
+            for i in active:
+                allocs[i] = int(pool * (weights[i] / total_w))
+            break
+        for i in satisfied:
+            allocs[i] = needs[i]
+            pool -= needs[i]
+        active = [i for i in active if i not in satisfied]
+    return allocs
+
+
+def _render_session_sections(
+    sections: list[tuple[str, str, float]],
+    available: int,
+) -> tuple[list[str], list[str]]:
+    """Render `## <title>` blocks within `available` tokens using water-filling allocation.
+
+    Returns rendered blocks plus the titles of sections truncated or omitted for budget.
+    """
+    headings = [f"\n\n## {title}\n" for title, _, _ in sections]
+    # Heading + body estimated separately: an upper bound on the combined block estimate,
+    # so a fully satisfied section never gets its body truncated by rounding.
+    needs = [
+        estimate_tokens(h) + estimate_tokens(body) for h, (_, body, _) in zip(headings, sections)
+    ]
+    weights = [max(w, 0.0) for _, _, w in sections]
+    allocs = _water_fill_allocations(needs, weights, available)
+
+    remaining = max(0, available)
+    blocks: list[str] = []
+    truncated: list[str] = []
+    for idx, (title, body, _) in enumerate(sections):
+        heading = headings[idx]
+        heading_cost = estimate_tokens(heading)
+        if remaining <= 12 or remaining <= heading_cost + 4:
+            truncated.append(title)
+            continue
+        if idx == len(sections) - 1:
             alloc = remaining - heading_cost
         else:
-            share = max(20, int((budget - used) * (weight / total_weight)))
-            alloc = min(remaining - heading_cost, share)
-
-        fitted_body, _ = truncate_to_tokens(body, alloc)
+            alloc = min(remaining - heading_cost, max(allocs[idx] - heading_cost, 0))
+        fitted_body, was_truncated = truncate_to_tokens(body, alloc)
         if not fitted_body.strip():
+            truncated.append(title)
             continue
-
-        block = f"{section_heading}{fitted_body}"
-        block_cost = estimate_tokens(block)
-        rendered_parts.append(block)
-        remaining = max(0, remaining - block_cost)
-
-    return "".join(rendered_parts).strip()
+        if was_truncated:
+            truncated.append(title)
+        block = f"{heading}{fitted_body}"
+        blocks.append(block)
+        remaining = max(0, remaining - estimate_tokens(block))
+    return blocks, truncated
 
 
 def format_session_start_output(context: str, *, adapter: str) -> dict[str, Any]:

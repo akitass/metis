@@ -532,6 +532,91 @@ def _validate_archive_target_file(
     return archive_rel
 
 
+def _compute_overflow_count(
+    parsed: _ParsedMindDoc,
+    ordered_oldest_first: Sequence[int],
+    current_chars: int,
+    max_entries: int,
+    max_chars: int,
+) -> int:
+    """Return how many oldest entries `metis compact` would archive under the given caps."""
+    total = len(parsed.entries)
+    overflow_count = max(0, total - max_entries)
+    if max_chars > 0 and total > 1:
+        while overflow_count < total - 1:
+            if overflow_count == 0:
+                candidate_chars = current_chars
+            else:
+                candidate_chars = len(
+                    _render_mind_document(parsed, set(ordered_oldest_first[:overflow_count]))
+                )
+            if candidate_chars <= max_chars:
+                break
+            overflow_count += 1
+    return overflow_count
+
+
+def _mind_compact_specs(config: VaultConfig) -> tuple[tuple[Path, int, int, bool], ...]:
+    """Core `mind/` files with their `[compact]` entry/char caps and decision-promotion flag."""
+    return (
+        (
+            config.handoff_file,
+            config.compact.handoff_max_entries,
+            config.compact.handoff_max_chars,
+            True,
+        ),
+        (
+            config.state_file,
+            config.compact.state_max_entries,
+            config.compact.state_max_chars,
+            False,
+        ),
+        (
+            config.memory_file,
+            config.compact.memory_max_entries,
+            config.compact.memory_max_chars,
+            False,
+        ),
+        (
+            config.decisions_file,
+            config.compact.decisions_max_entries,
+            config.compact.decisions_max_chars,
+            False,
+        ),
+    )
+
+
+def detect_compact_overflows(
+    config: VaultConfig,
+    guard: PrivacyGuard | None = None,
+) -> tuple[str, ...]:
+    """Strictly read-only check: vault-relative `mind/` files exceeding `[compact]` caps.
+
+    Uses the exact same parsing and overflow rules as `metis compact` / `metis doctor`
+    but performs zero disk writes and skips private, hidden, or unreadable files.
+    """
+    guard = guard if guard is not None else PrivacyGuard(config)
+    root = config.vault_root.resolve()
+    overflowing: list[str] = []
+    for file_path, max_entries, max_chars, _ in _mind_compact_specs(config):
+        try:
+            if guard.is_private_path(file_path) or guard.is_hidden_path(file_path):
+                continue
+            if not file_path.is_file() or guard.is_private_file(file_path):
+                continue
+            raw_text = file_path.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError):
+            continue
+        normalized = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+        parsed = _parse_mind_document(normalized)
+        if not parsed.entries:
+            continue
+        ordered = _order_entry_indices_oldest_first(parsed.entries)
+        if _compute_overflow_count(parsed, ordered, len(normalized), max_entries, max_chars) > 0:
+            overflowing.append(rel_posix(file_path, root))
+    return tuple(overflowing)
+
+
 def _compact_single_mind_file(
     config: VaultConfig,
     guard: PrivacyGuard,
@@ -568,18 +653,13 @@ def _compact_single_mind_file(
     total = len(parsed.entries)
 
     ordered_oldest_first = _order_entry_indices_oldest_first(parsed.entries)
-    overflow_count = max(0, total - max_entries)
-    if max_chars > 0 and total > 1:
-        while overflow_count < total - 1:
-            if overflow_count == 0:
-                candidate_chars = current_chars
-            else:
-                candidate_chars = len(
-                    _render_mind_document(parsed, set(ordered_oldest_first[:overflow_count]))
-                )
-            if candidate_chars <= max_chars:
-                break
-            overflow_count += 1
+    overflow_count = _compute_overflow_count(
+        parsed,
+        ordered_oldest_first,
+        current_chars,
+        max_entries,
+        max_chars,
+    )
 
     if overflow_count == 0:
         default_archive_file = archive_dir / f"{source_file.stem}-{fallback_month}.md"
@@ -874,32 +954,7 @@ def compact_vault(
     else:
         today = now.replace(tzinfo=timezone.utc).date()
 
-    mind_specs = (
-        (
-            config.handoff_file,
-            config.compact.handoff_max_entries,
-            config.compact.handoff_max_chars,
-            True,
-        ),
-        (
-            config.state_file,
-            config.compact.state_max_entries,
-            config.compact.state_max_chars,
-            False,
-        ),
-        (
-            config.memory_file,
-            config.compact.memory_max_entries,
-            config.compact.memory_max_chars,
-            False,
-        ),
-        (
-            config.decisions_file,
-            config.compact.decisions_max_entries,
-            config.compact.decisions_max_chars,
-            False,
-        ),
-    )
+    mind_specs = _mind_compact_specs(config)
 
     mind_results: list[MindCompactResult] = []
     for file_path, max_entries, max_chars, promote_dec in mind_specs:
