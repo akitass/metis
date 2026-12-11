@@ -2,6 +2,16 @@
 
 All notable changes to Metis are documented in this file.
 
+## [0.7.0] - 2026-12-11
+
+### Fixed
+- **Antigravity `Stop` hook strict `protojson` contract (`metis/adapters/antigravity.py`):**
+  - Updated `AntigravityAdapter.format_stop_block()` to return `{"decision": "continue", "reason": reason}` and removed `"block"` and `"injectSteps"` so Antigravity's strict `protojson` parser accepts the `Stop` response instead of silently failing open.
+- **Non-normal `terminationReason` guard in `Stop` checkpoint gate (`metis/hooks.py`):**
+  - Updated `evaluate_stop_checkpoint_gate()` to return `None` when `terminationReason` indicates cancellation, error, or limit exhaustion (`USER_CANCELED`, `ERROR`, `MAX_INVOCATIONS`, `MAX_FORCED_INVOCATIONS`, `MAX_TOKEN_BUDGET_EXCEEDED`, or any non-`NO_TOOL_CALL` Antigravity termination reason) while preserving `event.reason` for optional `stream_trace` logging.
+- **Zero-based `invocationNum` handling in Antigravity `PreInvocation` (`metis/adapters/antigravity.py`):**
+  - Changed `_is_first_turn_from_invocation_num()` from `<= 1` to `<= 0` so `invocationNum: 0` (the first model invocation of a turn) injects `# Metis Relevant Context` once while post-tool invocations (`invocationNum >= 1`) return `{}`, preserving `True` when `invocationNum` is omitted or `None`.
+
 ## [0.6.9] - 2026-12-10
 
 ### Fixed

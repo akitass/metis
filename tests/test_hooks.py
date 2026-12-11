@@ -10,7 +10,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -324,7 +324,7 @@ class TestHooks(unittest.TestCase):
                     {
                         "cwd": str(vault),
                         "lastUserInput": "  SQLite FTS5 retrieval  ",
-                        "invocationNum": 1,
+                        "invocationNum": 0,
                     },
                     adapter="antigravity",
                 )
@@ -516,19 +516,19 @@ class TestHooks(unittest.TestCase):
             _write(vault / "wiki" / "topic.md", "# Topic\nUniqueGuardKeyword42\n")
 
             with mock.patch.dict(os.environ, {STATE_DIR_ENV_VAR: str(state_dir)}):
-                # invocationNum: 1 injects normally.
-                out1 = handle_pre_invocation(
+                # invocationNum: 0 (0-based first model call of the turn) injects normally.
+                out0 = handle_pre_invocation(
                     {
                         "cwd": str(vault),
                         "lastUserInput": "UniqueGuardKeyword42",
-                        "invocationNum": 1,
+                        "invocationNum": 0,
                     },
                     adapter="antigravity",
                 )
-                self.assertIn("injectSteps", out1)
+                self.assertIn("injectSteps", out0)
 
-                # invocationNum: 2 and 3 return {} immediately (anti-spam across tool loops).
-                for num in (2, 3):
+                # invocationNum >= 1 returns {} immediately (anti-spam across tool loops).
+                for num in (1, 2, 3):
                     self.assertEqual(
                         handle_pre_invocation(
                             {
@@ -752,21 +752,15 @@ class TestHooks(unittest.TestCase):
                 )
                 self.assertIn("injectSteps", out_agy)
 
-                # Float / string invocationNum > 1 skipped; NUL byte cwd fails open cleanly.
-                self.assertEqual(
-                    handle_pre_invocation(
-                        {"cwd": str(agents_dir), "lastUserInput": "şifre", "invocationNum": "2"},
-                        adapter="antigravity",
-                    ),
-                    {},
-                )
-                self.assertEqual(
-                    handle_pre_invocation(
-                        {"cwd": str(agents_dir), "lastUserInput": "şifre", "invocationNum": 2.0},
-                        adapter="antigravity",
-                    ),
-                    {},
-                )
+                # Float / string invocationNum >= 1 skipped; NUL byte cwd fails open cleanly.
+                for num in ("1", 1.0, "2", 2.0):
+                    self.assertEqual(
+                        handle_pre_invocation(
+                            {"cwd": str(agents_dir), "lastUserInput": "şifre", "invocationNum": num},
+                            adapter="antigravity",
+                        ),
+                        {},
+                    )
                 self.assertEqual(
                     handle_pre_invocation(
                         {"cwd": "bad\x00path", "lastUserInput": "şifre"},
@@ -812,13 +806,17 @@ class TestHooks(unittest.TestCase):
                 self.assertTrue(any("No config.toml found" in w for w in res_bare["warnings"]))
 
     def test_adapters_normalize_turn_signals_and_double_quote_windows_paths(self) -> None:
-        # Antigravity translates `invocationNum` into harness-agnostic `is_first_turn`.
+        # Antigravity translates 0-based `invocationNum` into harness-agnostic `is_first_turn`.
         agy = AntigravityAdapter()
+        ev0 = agy.parse_pre_invocation({"lastUserInput": "hello", "invocationNum": 0})
         ev1 = agy.parse_pre_invocation({"lastUserInput": "hello", "invocationNum": 1})
         ev2 = agy.parse_pre_invocation({"lastUserInput": "hello", "invocationNum": 2})
-        self.assertTrue(ev1.is_first_turn)
+        ev_missing = agy.parse_pre_invocation({"lastUserInput": "hello"})
+        self.assertTrue(ev0.is_first_turn)
+        self.assertFalse(ev1.is_first_turn)
         self.assertFalse(ev2.is_first_turn)
-        self.assertEqual(ev1.query, "hello")
+        self.assertTrue(ev_missing.is_first_turn)
+        self.assertEqual(ev0.query, "hello")
 
         # Claude Code UserPromptSubmit always yields is_first_turn=True; HermesAdapter reads is_first_turn directly.
         claude = ClaudeAdapter()
@@ -996,7 +994,7 @@ class TestHooks(unittest.TestCase):
                     self.assertIn(f"[sub-{enc}] {turkish_phrase}", sub_stream[0].read_text(encoding="utf-8"))
 
                     pre_bytes = json.dumps(
-                        {"cwd": str(vault), "lastUserInput": "şifre öğrenme günlüğü", "invocationNum": 1},
+                        {"cwd": str(vault), "lastUserInput": "şifre öğrenme günlüğü", "invocationNum": 0},
                         ensure_ascii=False,
                     ).encode("utf-8")
                     proc_pre = subprocess.run(
@@ -1275,8 +1273,9 @@ class TestHooks(unittest.TestCase):
                     now=t_s3_edit,
                     device_slug="dev2",
                 )
-                self.assertEqual(out_agy.get("decision"), "block")
-                self.assertIn("injectSteps", out_agy)
+                self.assertEqual(out_agy.get("decision"), "continue")
+                self.assertEqual(set(out_agy.keys()), {"decision", "reason"})
+                self.assertNotIn("injectSteps", out_agy)
                 self.assertIn("--harness antigravity", out_agy["reason"])
 
                 # Hermes block format + transcript_path detection + private path never leaked in --ref!
@@ -2073,6 +2072,150 @@ class TestHooks(unittest.TestCase):
                 for rel_path, token in archived_sentinels.items():
                     res = search_vault(cfg, token)
                     self.assertIn(rel_path, [hit.path for hit in res.hits])
+
+    def test_antigravity_stop_contract_and_non_blockable_termination_reasons(self) -> None:
+        agy = AntigravityAdapter()
+        self.assertEqual(
+            agy.format_stop_block("record checkpoint"),
+            {"decision": "continue", "reason": "record checkpoint"},
+        )
+        self.assertNotIn("injectSteps", agy.format_stop_block("record checkpoint"))
+        self.assertEqual(agy.format_stop_block("   "), {})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            state_dir = Path(tmp) / "state"
+            _write(vault / CONFIG_FILENAME, '[vault]\nname = "AgyStopVault"\n')
+            note_path = vault / "wiki" / "note.md"
+            _write(note_path, "# Note\nEdited content.\n")
+
+            with mock.patch.dict(os.environ, {STATE_DIR_ENV_VAR: str(state_dir)}):
+                base_time = datetime(2026, 12, 11, 10, 0, tzinfo=timezone.utc)
+
+                # Non-normal terminationReasons must never force continuation.
+                for idx, term_reason in enumerate(
+                    (
+                        "USER_CANCELED",
+                        "ERROR",
+                        "MAX_INVOCATIONS",
+                        "MAX_FORCED_INVOCATIONS",
+                        "MAX_TOKEN_BUDGET_EXCEEDED",
+                    )
+                ):
+                    sid = f"agy-nonblock-{idx}"
+                    t_start = base_time + timedelta(minutes=idx)
+                    t_edit = t_start + timedelta(seconds=5)
+                    handle_session_start(
+                        {"cwd": str(vault), "conversationId": sid},
+                        adapter="antigravity",
+                        now=t_start,
+                    )
+                    os.utime(note_path, (t_edit.timestamp(), t_edit.timestamp()))
+                    out = handle_stop(
+                        {
+                            "cwd": str(vault),
+                            "conversationId": sid,
+                            "terminationReason": term_reason,
+                        },
+                        adapter="antigravity",
+                        now=t_edit,
+                    )
+                    self.assertEqual(out, {}, msg=f"Expected no stop block for {term_reason}")
+
+                # Normal terminations ("" and "NO_TOOL_CALL") block once per uncheckpointed edit batch,
+                # and never block when continuationActive is true.
+                for idx, term_reason in enumerate(("", "NO_TOOL_CALL")):
+                    sid = f"agy-normal-{idx}"
+                    t_start = base_time + timedelta(hours=1, minutes=idx)
+                    t_edit = t_start + timedelta(seconds=5)
+                    handle_session_start(
+                        {"cwd": str(vault), "conversationId": sid},
+                        adapter="antigravity",
+                        now=t_start,
+                    )
+                    os.utime(note_path, (t_edit.timestamp(), t_edit.timestamp()))
+
+                    blocked = handle_stop(
+                        {
+                            "cwd": str(vault),
+                            "conversationId": sid,
+                            "terminationReason": term_reason,
+                        },
+                        adapter="antigravity",
+                        now=t_edit,
+                    )
+                    self.assertEqual(blocked.get("decision"), "continue")
+                    self.assertEqual(set(blocked.keys()), {"decision", "reason"})
+                    self.assertNotIn("injectSteps", blocked)
+                    self.assertIn("--harness antigravity", blocked["reason"])
+
+                    # Second stop in the same batch is suppressed by fingerprint guard.
+                    self.assertEqual(
+                        handle_stop(
+                            {
+                                "cwd": str(vault),
+                                "conversationId": sid,
+                                "terminationReason": term_reason,
+                            },
+                            adapter="antigravity",
+                            now=t_edit,
+                        ),
+                        {},
+                    )
+
+                    # continuationActive: true never blocks even on a fresh edit.
+                    t_edit2 = t_edit + timedelta(seconds=5)
+                    os.utime(note_path, (t_edit2.timestamp(), t_edit2.timestamp()))
+                    self.assertEqual(
+                        handle_stop(
+                            {
+                                "cwd": str(vault),
+                                "conversationId": sid,
+                                "terminationReason": term_reason,
+                                "continuationActive": True,
+                            },
+                            adapter="antigravity",
+                            now=t_edit2,
+                        ),
+                        {},
+                    )
+
+    def test_antigravity_pre_invocation_zero_based_and_omitted_invocation_num(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            state_dir = Path(tmp) / "state"
+            _write(vault / CONFIG_FILENAME, '[vault]\nname = "AgyPreVault"\n')
+            _write(vault / "wiki" / "topic.md", "# Topic\nZeroBasedToken77\n")
+
+            with mock.patch.dict(os.environ, {STATE_DIR_ENV_VAR: str(state_dir)}):
+                out_zero = handle_pre_invocation(
+                    {
+                        "cwd": str(vault),
+                        "lastUserInput": "ZeroBasedToken77",
+                        "invocationNum": 0,
+                    },
+                    adapter="antigravity",
+                )
+                self.assertIn("injectSteps", out_zero)
+
+                out_one = handle_pre_invocation(
+                    {
+                        "cwd": str(vault),
+                        "lastUserInput": "ZeroBasedToken77",
+                        "invocationNum": 1,
+                    },
+                    adapter="antigravity",
+                )
+                self.assertEqual(out_one, {})
+
+                out_omitted = handle_pre_invocation(
+                    {
+                        "cwd": str(vault),
+                        "lastUserInput": "ZeroBasedToken77",
+                    },
+                    adapter="antigravity",
+                )
+                self.assertIn("injectSteps", out_omitted)
 
 
 if __name__ == "__main__":

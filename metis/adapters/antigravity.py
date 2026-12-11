@@ -44,13 +44,13 @@ def _is_first_turn_from_invocation_num(payload: dict[str, Any]) -> bool:
     if raw is None or isinstance(raw, bool):
         return True
     if isinstance(raw, (int, float)):
-        return raw <= 1
+        return raw <= 0
     if isinstance(raw, str):
         stripped = raw.strip()
         if not stripped:
             return True
         try:
-            return float(stripped) <= 1
+            return float(stripped) <= 0
         except ValueError:
             return True
     return True
@@ -134,15 +134,8 @@ class AntigravityAdapter:
         if not reason.strip():
             return {}
         return {
-            "decision": "block",
+            "decision": "continue",
             "reason": reason,
-            "injectSteps": [
-                {
-                    "systemMessage": {
-                        "systemMessage": reason,
-                    }
-                }
-            ],
         }
 
 

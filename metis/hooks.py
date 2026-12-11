@@ -1054,6 +1054,17 @@ def format_stop_block_output(reason: str, *, adapter: str) -> dict[str, Any]:
     return get_adapter(adapter).format_stop_block(reason)
 
 
+_STOP_NON_BLOCKABLE_REASONS: frozenset[str] = frozenset(
+    {
+        "USER_CANCELED",
+        "ERROR",
+        "MAX_INVOCATIONS",
+        "MAX_FORCED_INVOCATIONS",
+        "MAX_TOKEN_BUDGET_EXCEEDED",
+    }
+)
+
+
 def evaluate_stop_checkpoint_gate(
     config: VaultConfig,
     event: NormalizedStopEvent,
@@ -1073,6 +1084,14 @@ def evaluate_stop_checkpoint_gate(
     # Layer 1 infinite-loop guard: always allow when harness marks stop continuation active.
     if event.is_continuation:
         return None
+
+    # Do not force continuation when the session stopped due to cancel, error, or limits.
+    normalized_reason = event.reason.strip().upper()
+    if normalized_reason:
+        if normalized_reason in _STOP_NON_BLOCKABLE_REASONS:
+            return None
+        if adapter_label.strip().lower() == "antigravity" and normalized_reason != "NO_TOOL_CALL":
+            return None
 
     guard = PrivacyGuard(config)
     clean_session = _sanitize_gate_session_id(event.session_id)
