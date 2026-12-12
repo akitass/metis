@@ -53,8 +53,9 @@ from metis.privacy import PrivacyGuard
 from metis.search import estimate_tokens
 from metis.tasks import TaskAuditSummary, audit_tasks_readonly
 
-_METIS_MODULE_RE = re.compile(r"\s+-m\s+metis(?:\s|$)")
-_EMPTY_METIS_MODULE_RE = re.compile(r"^\s*-m\s+metis(?:\s|$)")
+# `-P` is optional so hooks written before v0.10.3 are still recognized.
+_METIS_MODULE_RE = re.compile(r"(?:\s+-P)*\s+-m\s+metis(?:\s|$)")
+_EMPTY_METIS_MODULE_RE = re.compile(r"^\s*(?:-P\s+)*-m\s+metis(?:\s|$)")
 
 
 @dataclass(frozen=True)
@@ -426,7 +427,7 @@ def _audit_config(config: VaultConfig) -> tuple[ConfigAudit, list[str]]:
 
 
 def _extract_python_command(command: str) -> str | None:
-    """Extract the Python launcher/executable command preceding `-m metis`, or `'__direct_metis__'`."""
+    """Extract the Python launcher/executable command preceding `[-P] -m metis`, or `'__direct_metis__'`."""
     if not isinstance(command, str):
         return None
     if _EMPTY_METIS_MODULE_RE.match(command):

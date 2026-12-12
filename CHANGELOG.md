@@ -2,6 +2,21 @@
 
 All notable changes to Metis are documented in this file.
 
+## [0.10.3] - 2026-12-12
+
+### Fixed
+- **Hooks no longer import modules from the working directory (#37):** generated commands now run `<python> -P -m metis ...`. Before, Python put the session's working directory first on `sys.path`, so a repository with its own `metis/` package (such as a Metis checkout) ran that copy instead of the installed one, and a root-level `json.py` crashed the hook. This covers vault and bridge hooks for all adapters, the Hermes skill and gateway handler, and `metis schedule` templates.
+- `metis doctor` and `metis setup` check `import metis` with `-P` too, so a local `metis/` folder no longer hides a missing installation.
+
+### Added
+- `metis bridge list` reports status `outdated` for bridges with the previous command format.
+
+### Upgrading
+- **Vaults:** run `metis upgrade`. Hooks without `-P` are still recognized, refreshed, and removed, and keep their Python command.
+- **Bridges:** `metis upgrade` never writes to repositories outside the vault. It prints the `metis bridge install ...` command for each outdated bridge; re-running it refreshes the hooks in place.
+- **Schedules:** Metis does not edit your scheduler. Run `metis schedule` again and replace the registered job.
+- **Metis checkouts:** hooks now need an installed `metis` (`pip install .` or `pip install -e .`); running from the repository folder is no longer enough.
+
 ## [0.10.2] - 2026-12-12
 
 ### Added

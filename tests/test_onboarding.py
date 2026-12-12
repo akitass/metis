@@ -287,7 +287,7 @@ class TestOnboarding(unittest.TestCase):
             )
             self.assertEqual(
                 agy_group["PreInvocation"][0]["command"],
-                "python3 -m metis hook pre-invocation --adapter antigravity",
+                "python3 -P -m metis hook pre-invocation --adapter antigravity",
             )
 
             claude = json.loads((vault / ".claude" / "settings.json").read_text(encoding="utf-8"))
@@ -297,7 +297,7 @@ class TestOnboarding(unittest.TestCase):
             )
             self.assertEqual(
                 claude["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"],
-                "python3 -m metis hook pre-invocation --adapter claude",
+                "python3 -P -m metis hook pre-invocation --adapter claude",
             )
 
             codex = json.loads((vault / ".codex" / "hooks.json").read_text(encoding="utf-8"))
@@ -307,7 +307,7 @@ class TestOnboarding(unittest.TestCase):
             )
             self.assertEqual(
                 codex["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"],
-                "python3 -m metis hook pre-invocation --adapter codex",
+                "python3 -P -m metis hook pre-invocation --adapter codex",
             )
             self.assertIn("hooks = true", (vault / ".codex" / "config.toml").read_text(encoding="utf-8"))
             self.assertTrue((vault / ".hermes" / "skills" / "metis-memory" / "SKILL.md").is_file())

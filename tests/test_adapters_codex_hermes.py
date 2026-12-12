@@ -229,7 +229,7 @@ class TestCodexAdapter(unittest.TestCase):
             self.assertEqual(ups[1]["matcher"], "")
             self.assertEqual(
                 ups[1]["hooks"][0]["command"],
-                f'"{spaced_py}" -m metis hook pre-invocation --adapter codex',
+                f'"{spaced_py}" -P -m metis hook pre-invocation --adapter codex',
             )
 
             # `.codex/config.toml` preserved all settings & comments and flipped hooks = true.
@@ -406,7 +406,7 @@ class TestHermesAdapter(unittest.TestCase):
             skill_text = (vault / ".hermes" / "skills" / HERMES_SKILL_NAME / "SKILL.md").read_text(
                 encoding="utf-8"
             )
-            self.assertIn(f'"{spaced}" -m metis hook session-start --adapter hermes', skill_text)
+            self.assertIn(f'"{spaced}" -P -m metis hook session-start --adapter hermes', skill_text)
 
 
 class TestDoctorCodexAndHermesAudits(unittest.TestCase):

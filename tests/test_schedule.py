@@ -195,7 +195,7 @@ class TestScheduleReadOnlyGenerator(unittest.TestCase):
                     tr_idx = argv_seen.index("/TR")
                     self.assertEqual(
                         argv_seen[tr_idx + 1],
-                        f'"{spaced_py}" -m metis maintain --vault "{vault.resolve()}"',
+                        f'"{spaced_py}" -P -m metis maintain --vault "{vault.resolve()}"',
                     )
 
                 # 2. POSIX `cron` escapes `%` as `\%` and quotes spaced vault path cleanly.
@@ -223,6 +223,7 @@ class TestScheduleReadOnlyGenerator(unittest.TestCase):
                     parsed_plist["ProgramArguments"],
                     [
                         "/Users/Jane Doe/venv/bin/python",
+                        "-P",
                         "-m",
                         "metis",
                         "maintain",

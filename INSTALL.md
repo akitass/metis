@@ -26,7 +26,7 @@ Follow the steps in order. Do not skip the preview steps. Talk to the user in th
    - `pipx install git+https://github.com/akitass/metis.git`
    - `uv tool install git+https://github.com/akitass/metis.git`
    - `<python> -m pip install git+https://github.com/akitass/metis.git`
-4. Confirm with `metis --version`. If `metis` is not on `PATH`, use `<python> -m metis` everywhere below.
+4. Confirm with `metis --version`. If `metis` is not on `PATH`, use `<python> -P -m metis` everywhere below.
 
 ## Step 2 — Detect the folder type
 

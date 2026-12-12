@@ -118,6 +118,7 @@ metis bridge remove ~/code/my-app --vault ~/my-vault
 - **Oturum ne alır:** global ve `[scope: my-app]` kuralları, açık profilin, proje özet notu, projeye ait açık görevler ve projeden bahseden son açık checkpoint.
 - **Stop, depo düzenlemelerinde asla engellemez:** checkpoint kapısı yalnızca kasa içindeki dosya değişikliklerinde devreye girer.
 - **Yıkıcı değil:** kurulum ve kaldırma yalnızca Metis'in kendi `--bridged` hook girdilerine dokunur; diğer hook'ların ve ayarların korunur, yeniden kurulum güvenlidir. Daemon, symlink yoktur; kasa içeriği depoya kopyalanmaz.
+- **Güncellemeden sonra yenileme:** `metis upgrade` yalnızca kasaya yazar. Hook komutu eskimiş her köprü için yeniden çalıştırman gereken `metis bridge install ...` komutunu yazdırır.
 - **Hook dosyalarını sürüm kontrolünün dışında tut:** makineye özgü mutlak yollar içerirler; `.gitignore` veya `.git/info/exclude` dosyasına ekle.
 
 ## Güncelleme ve bakım

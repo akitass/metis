@@ -35,6 +35,7 @@ from metis.adapters import (
     default_python_command,
     extract_stop_edit_hints,
     format_python_command_for_shell,
+    metis_module_command,
 )
 from metis.frontmatter import parse_frontmatter
 
@@ -200,7 +201,7 @@ class HermesAdapter:
 
 def build_hermes_skill_markdown(*, python_cmd: str | None = None) -> str:
     """Render the authentic Hermes Agent `SKILL.md` for the Metis CLI bridge."""
-    py = format_python_command_for_shell(python_cmd)
+    metis = metis_module_command(python_cmd)
     return "\n".join(
         [
             "---",
@@ -222,39 +223,39 @@ def build_hermes_skill_markdown(*, python_cmd: str | None = None) -> str:
             "",
             "1. **Session start (load hot memory):**",
             "   ```bash",
-            f"   {py} -m metis hook session-start --adapter hermes",
+            f"   {metis} hook session-start --adapter hermes",
             "   ```",
             "   Returns JSON `{\"adapter\": \"hermes\", \"event\": \"session-start\", \"context\": \"...\"}`.",
             "",
             "2. **Relevant context retrieval (per turn or on demand):**",
             "   Pipe `{\"prompt\": \"<user topic>\"}` to:",
             "   ```bash",
-            f"   {py} -m metis hook pre-invocation --adapter hermes",
+            f"   {metis} hook pre-invocation --adapter hermes",
             "   ```",
             "   Or run direct tiered search:",
             "   ```bash",
-            f"   {py} -m metis search \"<query>\" --json",
+            f"   {metis} search \"<query>\" --json",
             "   ```",
             "",
             "3. **Safe public note reads & edits (SHA-256 optimistic locking):**",
             "   ```bash",
-            f"   {py} -m metis note read <relative-path> --json",
-            f"   {py} -m metis note edit <relative-path> --expected-sha256 <sha256> --old \"...\" --new \"...\"",
+            f"   {metis} note read <relative-path> --json",
+            f"   {metis} note edit <relative-path> --expected-sha256 <sha256> --old \"...\" --new \"...\"",
             "   ```",
             "   Never edit protected files (`profile.md` and `decisions.md` by default) directly; queue proposals instead:",
             "   ```bash",
-            f"   {py} -m metis distill propose --target decisions --summary \"...\" --rationale \"...\"",
+            f"   {metis} distill propose --target decisions --summary \"...\" --rationale \"...\"",
             "   ```",
             "",
             "4. **Session stop / checkpoint trace (append-only per-device stream):**",
             "   Pipe `{\"session_id\": \"<id>\", \"summary\": \"<concise outcome>\"}` to:",
             "   ```bash",
-            f"   {py} -m metis hook stop --adapter hermes",
+            f"   {metis} hook stop --adapter hermes",
             "   ```",
             "",
             "5. **Read-only health check:**",
             "   ```bash",
-            f"   {py} -m metis doctor --json",
+            f"   {metis} doctor --json",
             "   ```",
             "",
             "## Privacy & Safety Invariants",
@@ -372,6 +373,7 @@ def handle(event_type: str, context: dict[str, Any] | None = None) -> dict[str, 
     py_cmd = os.environ.get("METIS_PYTHON_CMD") or DEFAULT_PYTHON_CMD
     argv = [
         *_resolve_python_argv(py_cmd),
+        "-P",
         "-m",
         "metis",
         "hook",

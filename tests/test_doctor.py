@@ -55,7 +55,7 @@ def _snapshot_tree(root: Path) -> dict[str, tuple[str, int, str]]:
 
 class TestDoctorExportsAndTemplate(unittest.TestCase):
     def test_public_exports_and_version_0_3_0(self) -> None:
-        self.assertEqual(metis.__version__, "0.10.2")
+        self.assertEqual(metis.__version__, "0.10.3")
         self.assertIs(metis.ConfigAudit, ConfigAudit)
         self.assertIs(metis.DoctorReport, DoctorReport)
         self.assertIs(metis.HookAdapterAudit, HookAdapterAudit)
@@ -420,7 +420,7 @@ class TestDoctor(unittest.TestCase):
                 install_hooks(vault, adapters=("antigravity",), python_cmd=str(wrapper))
                 agy_raw = json.loads((vault / ".agents" / "hooks.json").read_text(encoding="utf-8"))
                 self.assertTrue(
-                    agy_raw[ANTIGRAVITY_HOOK_KEY]["SessionStart"][0]["command"].startswith(f'"{wrapper}" -m metis')
+                    agy_raw[ANTIGRAVITY_HOOK_KEY]["SessionStart"][0]["command"].startswith(f'"{wrapper}" -P -m metis')
                 )
 
                 report = run_doctor(cfg, probe_python=True)
@@ -455,8 +455,8 @@ class TestDoctor(unittest.TestCase):
                 self.assertEqual(
                     seen_argvs,
                     [
-                        ([spaced_win, "-c", "import metis"], str(vault.resolve())),
-                        (["py", "-3", "-c", "import metis"], str(vault.resolve())),
+                        ([spaced_win, "-P", "-c", "import metis"], str(vault.resolve())),
+                        (["py", "-3", "-P", "-c", "import metis"], str(vault.resolve())),
                     ],
                 )
 

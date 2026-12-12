@@ -231,7 +231,7 @@ class TestHooks(unittest.TestCase):
             self.assertIn(ANTIGRAVITY_HOOK_KEY, agy)
             agy_group = agy[ANTIGRAVITY_HOOK_KEY]
             self.assertEqual(len(agy_group["SessionStart"]), 1)
-            self.assertIn("python3 -m metis hook session-start --adapter antigravity", agy_group["SessionStart"][0]["command"])
+            self.assertIn("python3 -P -m metis hook session-start --adapter antigravity", agy_group["SessionStart"][0]["command"])
             self.assertEqual(agy_group["SessionStart"][0]["timeout"], 10)
             # 1 preserved user PreInvocation hook + 1 Metis PreInvocation hook (no duplicates!).
             self.assertEqual(len(agy_group["PreInvocation"]), 2)
@@ -240,14 +240,14 @@ class TestHooks(unittest.TestCase):
                 agy_group["PreInvocation"][1],
                 {
                     "type": "command",
-                    "command": "python3 -m metis hook pre-invocation --adapter antigravity",
+                    "command": "python3 -P -m metis hook pre-invocation --adapter antigravity",
                     "timeout": 10,
                 },
             )
             self.assertEqual(len(agy_group["Stop"]), 1)
             self.assertEqual(
                 agy_group["Stop"][0]["command"],
-                "python3 -m metis hook stop --adapter antigravity",
+                "python3 -P -m metis hook stop --adapter antigravity",
             )
 
             claude = json.loads((vault / ".claude" / "settings.json").read_text(encoding="utf-8"))
@@ -266,7 +266,7 @@ class TestHooks(unittest.TestCase):
                     "hooks": [
                         {
                             "type": "command",
-                            "command": "python3 -m metis hook pre-invocation --adapter claude",
+                            "command": "python3 -P -m metis hook pre-invocation --adapter claude",
                         }
                     ],
                 },
@@ -703,12 +703,12 @@ class TestHooks(unittest.TestCase):
             agy = json.loads((vault / ".agents" / "hooks.json").read_text(encoding="utf-8"))
             claude = json.loads((vault / ".claude" / "settings.json").read_text(encoding="utf-8"))
             self.assertTrue(
-                agy[ANTIGRAVITY_HOOK_KEY]["PreInvocation"][0]["command"].startswith(f'"{spaced}" -m metis')
+                agy[ANTIGRAVITY_HOOK_KEY]["PreInvocation"][0]["command"].startswith(f'"{spaced}" -P -m metis')
             )
             self.assertTrue(
                 # Claude Code runs hooks in Git Bash on Windows: forward slashes only (#33).
                 claude["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"].startswith(
-                    '"C:/Program Files/Python313/python.exe" -m metis'
+                    '"C:/Program Files/Python313/python.exe" -P -m metis'
                 )
             )
 
@@ -716,7 +716,7 @@ class TestHooks(unittest.TestCase):
             install_hooks(vault, adapters=("antigravity",), python_cmd="py -3")
             agy_py = json.loads((vault / ".agents" / "hooks.json").read_text(encoding="utf-8"))
             self.assertTrue(
-                agy_py[ANTIGRAVITY_HOOK_KEY]["PreInvocation"][0]["command"].startswith("py -3 -m metis")
+                agy_py[ANTIGRAVITY_HOOK_KEY]["PreInvocation"][0]["command"].startswith("py -3 -P -m metis")
             )
 
             install_hooks(vault, adapters=("antigravity",), python_cmd="   ")
@@ -875,7 +875,7 @@ class TestHooks(unittest.TestCase):
                 codex = json.loads((vault / ".codex" / "hooks.json").read_text(encoding="utf-8"))
                 hermes_skill = (vault / ".hermes" / "skills" / "metis-memory" / "SKILL.md").read_text(encoding="utf-8")
 
-                expected_prefix = f'"{fake_pipx_py}" -m metis hook '
+                expected_prefix = f'"{fake_pipx_py}" -P -m metis hook '
                 self.assertTrue(agy[ANTIGRAVITY_HOOK_KEY]["SessionStart"][0]["command"].startswith(expected_prefix))
                 self.assertTrue(
                     claude["hooks"]["SessionStart"][0]["hooks"][0]["command"].startswith(

@@ -49,6 +49,7 @@ from metis.adapters.hermes import (
     build_hermes_hook_manifest,
     build_hermes_skill_markdown,
 )
+from metis.bridge import outdated_bridge_warnings
 from metis.config import (
     CONFIG_FILENAME,
     ConfigError,
@@ -664,6 +665,9 @@ def upgrade_vault(
         warnings.append(
             "No installed hook adapters detected; run 'metis upgrade --adapter <client>' or 'metis setup' to install one."
         )
+
+    # Bridged repositories live outside the vault, so they are reported but never written.
+    warnings.extend(outdated_bridge_warnings(cfg))
 
     # ---- Write phase. ----
     if not dry_run:

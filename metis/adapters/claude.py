@@ -15,7 +15,7 @@ from metis.adapters import (
     NormalizedStopEvent,
     clean_prompt_query,
     extract_stop_edit_hints,
-    format_python_command_for_shell,
+    metis_module_command,
     normalize_windows_command_path,
     parse_pre_compact_payload,
     payload_session_id,
@@ -138,12 +138,12 @@ def build_claude_hooks_config(
     `extra_args` (e.g. bridge `--vault ... --project ... --bridged`) is appended to every command.
     Windows paths are written with forward slashes because Claude Code runs hooks in Git Bash.
     """
-    py = format_python_command_for_shell(python_cmd)
+    metis = metis_module_command(python_cmd)
     suffix = f" {extra_args.strip()}" if extra_args.strip() else ""
 
     def _entries(hook_command: str) -> list[dict[str, Any]]:
         command = normalize_windows_command_path(
-            f"{py} -m metis hook {hook_command} --adapter claude{suffix}"
+            f"{metis} hook {hook_command} --adapter claude{suffix}"
         )
         return [{"matcher": "", "hooks": [{"type": "command", "command": command}]}]
 
@@ -167,7 +167,7 @@ def _is_metis_claude_entry(entry: Any) -> bool:
     )
 
 
-# Metis-generated commands always look like `<python> -m metis hook <event> --adapter ...`;
+# Metis-generated commands always look like `<python> [-P] -m metis hook <event> --adapter ...`;
 # the stricter match keeps user commands that merely mention "metis hook" (e.g. `echo`).
 _METIS_HOOK_COMMAND_RE = re.compile(r"\bmetis hook [a-z][a-z_-]*\s+--adapter\b")
 

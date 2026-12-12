@@ -124,7 +124,7 @@ class TestBridgeInstallListRemove(_BridgeTestBase):
         stop_cmds = [h["command"] for g in claude["hooks"]["Stop"] for h in g["hooks"]]
         self.assertIn("echo user-stop", stop_cmds)
         self.assertEqual(
-            stop_cmds.count(f"python -m metis hook stop --adapter claude {expected_args}"), 1
+            stop_cmds.count(f"python -P -m metis hook stop --adapter claude {expected_args}"), 1
         )
         ss_cmds = [h["command"] for g in claude["hooks"]["SessionStart"] for h in g["hooks"]]
         # A pre-existing non-bridged Metis entry is never touched by the bridge.

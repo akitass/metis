@@ -116,6 +116,7 @@ metis bridge remove ~/code/my-app --vault ~/my-vault
 - **What the session receives:** global and `[scope: my-app]` rules, your public profile, the project summary note, open public tasks for the project, and the latest public checkpoint that mentions it.
 - **Stop never blocks for repo edits:** the checkpoint gate only fires for edits to files inside the vault.
 - **Non-destructive:** install and remove touch only Metis's own `--bridged` hook entries; your other hooks and settings are preserved, and re-installing is safe. No daemon, no symlinks, and no vault content is copied into the repo.
+- **Refreshing after an update:** `metis upgrade` only writes to the vault. For each bridge with an outdated hook command it prints the `metis bridge install ...` command to re-run.
 - **Keep hook files out of version control:** they contain machine-specific absolute paths, so add them to `.gitignore` or `.git/info/exclude`.
 
 ## Updating & maintenance

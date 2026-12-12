@@ -1957,7 +1957,8 @@ def _probe_python_imports_metis(python_cmd: str, *, cwd: Path) -> str | None:
 
     try:
         proc = subprocess.run(
-            [*argv, "-c", "import metis"],
+            # `-P` matches the generated hook commands: a `metis/` folder in `cwd` must not pass.
+            [*argv, "-P", "-c", "import metis"],
             cwd=str(cwd) if cwd.is_dir() else None,
             capture_output=True,
             text=True,

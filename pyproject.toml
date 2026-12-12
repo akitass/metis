@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "metis"
-version = "0.10.2"
+version = "0.10.3"
 description = "Cross-platform local second-brain engine for Obsidian and CLI AI agents."
 readme = "README.md"
 license = { file = "LICENSE" }

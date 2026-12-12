@@ -4,7 +4,7 @@ Code repositories live outside the vault (workspace boundary). A bridge installs
 Metis hook entries into such a repository so agents working there still receive the
 user's rules, profile, and project context from the vault:
 
-    <python> -m metis hook <event> --adapter <adapter> --vault "<vault_root>" --project "<slug>" --bridged
+    <python> -P -m metis hook <event> --adapter <adapter> --vault "<vault_root>" --project "<slug>" --bridged
 
 Design invariants:
 - No daemons, no symlinks into the vault, no copies of vault content in the repository.
@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import tomllib
 from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
@@ -31,11 +32,15 @@ from pathlib import Path
 from typing import Any
 
 from metis._io import atomic_write_text
-from metis.adapters import format_python_command_for_shell, normalize_windows_command_path
+from metis.adapters import (
+    METIS_MODULE_ARGS,
+    format_python_command_for_shell,
+    normalize_windows_command_path,
+)
 from metis.adapters.antigravity import ANTIGRAVITY_HOOK_KEY, build_antigravity_hooks_config
 from metis.adapters.claude import build_claude_hooks_config
 from metis.adapters.codex import build_codex_hooks_config, ensure_codex_config_toml
-from metis.config import VaultConfig
+from metis.config import ConfigError, VaultConfig
 
 BRIDGE_ADAPTERS: tuple[str, ...] = ("antigravity", "claude", "codex")
 BRIDGE_REGISTRY_FILENAME = "bridges.json"
@@ -535,18 +540,83 @@ def _iter_json_strings(value: Any) -> list[str]:
     return []
 
 
-def _file_has_bridge(path: Path, vault_marker: str) -> bool:
+def _bridge_commands(path: Path, vault_marker: str) -> list[str]:
     try:
         data = _read_json_object(path)
     except ValueError:
-        return False
-    if data is None:
-        return False
-    return any(_is_bridge_command(text, vault_marker) for text in _iter_json_strings(data))
+        return []
+    return [text for text in _iter_json_strings(data) if _is_bridge_command(text, vault_marker)]
+
+
+def _is_outdated_command(command: str) -> bool:
+    return f" {METIS_MODULE_ARGS} hook " not in command
+
+
+def _quote_cli_arg(value: str) -> str:
+    """Quote one argument of a command the user copies into their own shell."""
+    if os.name != "nt":
+        return shlex.quote(value)
+    # Forward slashes and plain quotes survive Git Bash, PowerShell, and cmd.exe alike.
+    value = normalize_windows_command_path(value)
+    return f"'{value}'" if '"' in value else f'"{value}"'
+
+
+def _entry_refresh_commands(config: VaultConfig, entry: dict[str, Any], marker: str) -> list[str]:
+    adapters_by_python: dict[str, list[str]] = {}
+    for item in entry["files"]:
+        adapter = item["adapter"]
+        if adapter not in BRIDGE_ADAPTERS or not str(item["path"]).endswith(".json"):
+            continue
+        for command in _bridge_commands(Path(item["path"]), marker):
+            if not _is_outdated_command(command):
+                continue
+            python_cmd = command.partition(f" -m {HOOK_MARKER} ")[0].strip()
+            adapters = adapters_by_python.setdefault(python_cmd, [])
+            if adapter not in adapters:
+                adapters.append(adapter)
+
+    commands: list[str] = []
+    for python_cmd, adapters in adapters_by_python.items():
+        # `"C:/Program Files/.../python.exe"`: unwrap so quotes are never nested.
+        if re.fullmatch(r'"[^"]+"', python_cmd):
+            python_cmd = python_cmd[1:-1]
+        commands.append(
+            f"metis bridge install {_quote_cli_arg(entry['repo_path'])} "
+            f"--project {validate_project_slug(entry['project'])} "
+            f"--vault {_quote_cli_arg(str(config.vault_root.resolve()))} "
+            f"--adapter {' '.join(adapters)} --python {_quote_cli_arg(python_cmd)}"
+        )
+    return commands
+
+
+def outdated_bridge_warnings(config: VaultConfig) -> list[str]:
+    """Describe how to refresh outdated bridges (read-only; a damaged record never raises)."""
+    # RecursionError: deeply nested JSON. The others: hand-edited records and unreadable files.
+    damaged = (ConfigError, OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError)
+    try:
+        marker = _vault_marker(config)
+        entries = load_bridge_registry(config)
+    except damaged as exc:
+        return [f"Could not read the bridge registry ({type(exc).__name__}); bridges were not checked."]
+    warnings: list[str] = []
+    for entry in entries:
+        try:
+            commands = _entry_refresh_commands(config, entry, marker)
+        except damaged as exc:
+            warnings.append(
+                f"Could not check the bridge in {entry['repo_path']} ({type(exc).__name__}); "
+                "re-run 'metis bridge install' for it."
+            )
+            continue
+        warnings.extend(
+            f"Bridge in {entry['repo_path']} uses an outdated hook command. Refresh it with: {command}"
+            for command in commands
+        )
+    return warnings
 
 
 def list_bridges(config: VaultConfig) -> list[dict[str, Any]]:
-    """Return registered bridges with a live status (`ok`, `repo-missing`, `hooks-missing`)."""
+    """Return registered bridges with a live status (`ok`, `outdated`, `repo-missing`, `hooks-missing`)."""
     marker = _vault_marker(config)
     out: list[dict[str, Any]] = []
     for entry in sorted(load_bridge_registry(config), key=lambda b: str(b.get("repo_path")).lower()):
@@ -556,12 +626,15 @@ def list_bridges(config: VaultConfig) -> list[dict[str, Any]]:
             for f in entry.get("files", [])
             if isinstance(f, dict) and str(f.get("path", "")).endswith(".json")
         ]
+        commands = [_bridge_commands(p, marker) for p in hook_files]
         if not repo.is_dir():
             status = "repo-missing"
-        elif hook_files and all(_file_has_bridge(p, marker) for p in hook_files):
-            status = "ok"
-        else:
+        elif not commands or not all(commands):
             status = "hooks-missing"
+        elif any(_is_outdated_command(cmd) for cmds in commands for cmd in cmds):
+            status = "outdated"
+        else:
+            status = "ok"
         out.append(
             {
                 "repo_path": str(repo),

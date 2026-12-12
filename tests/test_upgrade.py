@@ -244,7 +244,7 @@ class TestHookRefresh(UpgradeTestCase):
         self.assertIn("echo user-stop", stop_commands)
         self.assertEqual(sum("metis hook stop" in c for c in stop_commands), 1)
         # The existing Python command is reused.
-        self.assertTrue(all(c.startswith("custom-python -m metis") for c in stop_commands if "metis" in c))
+        self.assertTrue(all(c.startswith("custom-python -P -m metis") for c in stop_commands if "metis" in c))
         for other in (".agents", ".codex", ".hermes"):
             self.assertFalse((self.vault / other).exists(), other)
 
@@ -257,7 +257,7 @@ class TestHookRefresh(UpgradeTestCase):
         self.assertEqual([h.adapter for h in report.hooks], ["antigravity"])
         self.assertEqual(report.hooks[0].source, "explicit")
         agy = json.loads((self.vault / ".agents" / "hooks.json").read_text(encoding="utf-8"))
-        self.assertTrue(agy["metis-memory"]["Stop"][0]["command"].startswith("other-python -m metis"))
+        self.assertTrue(agy["metis-memory"]["Stop"][0]["command"].startswith("other-python -P -m metis"))
 
     def test_invalid_json_is_never_overwritten(self) -> None:
         self._init(adapters=("claude",))

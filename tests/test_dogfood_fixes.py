@@ -125,7 +125,7 @@ class TestClaudeHookPaths(_VaultTestCase):
         commands = _commands({"hooks": config})
         self.assertEqual(len(commands), 4)
         for command in commands:
-            self.assertTrue(command.startswith(f"{POSIX_PY} -m metis hook "), command)
+            self.assertTrue(command.startswith(f"{POSIX_PY} -P -m metis hook "), command)
             self.assertTrue(command.endswith('--adapter claude --vault "C:/My Vault"'), command)
 
     def test_setup_writes_forward_slashes(self) -> None:
@@ -158,7 +158,7 @@ class TestClaudeHookPaths(_VaultTestCase):
         metis_commands = [c for c in _commands(healed) if "metis hook" in c]
         self.assertEqual(len(metis_commands), 4)
         for command in metis_commands:
-            self.assertTrue(command.startswith(f"{POSIX_PY} -m metis hook "), command)
+            self.assertTrue(command.startswith(f"{POSIX_PY} -P -m metis hook "), command)
         # The user's own hook is neither rewritten nor reported.
         self.assertIn(user_hook, healed["hooks"]["Stop"])
         self.assertEqual(self._hook_errors(), [])

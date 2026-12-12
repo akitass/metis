@@ -392,7 +392,7 @@ class TestClaudePreCompactConfigAndDoctor(_VaultCase):
         cfg = build_claude_hooks_config(python_cmd="python3")
         self.assertEqual(
             cfg["PreCompact"][0]["hooks"][0]["command"],
-            "python3 -m metis hook pre-compact --adapter claude",
+            "python3 -P -m metis hook pre-compact --adapter claude",
         )
         user_hook = {"matcher": "manual", "hooks": [{"type": "command", "command": "echo mine"}]}
         merged = merge_claude_settings_config(

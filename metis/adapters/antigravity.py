@@ -18,7 +18,7 @@ from metis.adapters import (
     payload_session_id,
     payload_transcript_path,
     extract_stop_edit_hints,
-    format_python_command_for_shell,
+    metis_module_command,
 )
 
 ANTIGRAVITY_HOOK_KEY = "metis-memory"
@@ -161,28 +161,28 @@ def build_antigravity_hooks_config(
     extra_args: str = "",
 ) -> dict[str, Any]:
     """Build the Metis entry for `.agents/hooks.json` (`extra_args` is appended to every command)."""
-    py = format_python_command_for_shell(python_cmd)
+    metis = metis_module_command(python_cmd)
     extra_args = f" {extra_args.strip()}" if extra_args.strip() else ""
     return {
         ANTIGRAVITY_HOOK_KEY: {
             "SessionStart": [
                 {
                     "type": "command",
-                    "command": f"{py} -m metis hook session-start --adapter antigravity{extra_args}",
+                    "command": f"{metis} hook session-start --adapter antigravity{extra_args}",
                     "timeout": timeout,
                 }
             ],
             "PreInvocation": [
                 {
                     "type": "command",
-                    "command": f"{py} -m metis hook pre-invocation --adapter antigravity{extra_args}",
+                    "command": f"{metis} hook pre-invocation --adapter antigravity{extra_args}",
                     "timeout": timeout,
                 }
             ],
             "Stop": [
                 {
                     "type": "command",
-                    "command": f"{py} -m metis hook stop --adapter antigravity{extra_args}",
+                    "command": f"{metis} hook stop --adapter antigravity{extra_args}",
                     "timeout": timeout,
                 }
             ],

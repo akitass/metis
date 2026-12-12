@@ -25,7 +25,7 @@ from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
 from metis._io import rel_posix
-from metis.adapters import format_python_command_for_shell
+from metis.adapters import METIS_MODULE_ARGS, format_python_command_for_shell
 from metis.config import ConfigError, VaultConfig
 from metis.distill import is_protected_distill_target
 
@@ -183,11 +183,11 @@ def _build_hermes_schedule(
     time_str = f"{hour:02d}:{minute:02d}"
     cron_expr = f"{minute} {hour} * * *"
 
-    maintain_cmd = f"{py_posix} -m metis maintain --vault {vault_posix} --json"
-    distill_prepare_cmd = f"{py_posix} -m metis distill prepare --vault {vault_posix}"
-    distill_done_cmd = f"{py_posix} -m metis distill mark-done --vault {vault_posix}"
-    note_cmd = f"{py_posix} -m metis note read|create|edit --vault {vault_posix}"
-    proposals_list_cmd = f"{py_posix} -m metis proposals list --vault {vault_posix}"
+    maintain_cmd = f"{py_posix} {METIS_MODULE_ARGS} maintain --vault {vault_posix} --json"
+    distill_prepare_cmd = f"{py_posix} {METIS_MODULE_ARGS} distill prepare --vault {vault_posix}"
+    distill_done_cmd = f"{py_posix} {METIS_MODULE_ARGS} distill mark-done --vault {vault_posix}"
+    note_cmd = f"{py_posix} {METIS_MODULE_ARGS} note read|create|edit --vault {vault_posix}"
+    proposals_list_cmd = f"{py_posix} {METIS_MODULE_ARGS} proposals list --vault {vault_posix}"
 
     inbox_rel = rel_posix(config.inbox_dir, vault_root)
     stream_rel = rel_posix(config.stream_dir, vault_root)
@@ -221,7 +221,7 @@ def _build_hermes_schedule(
     is_default_protected = protected_rels == (profile_rel, decisions_rel)
     target_placeholder = "profile|decisions" if is_default_protected else "<target>"
     distill_propose_cmd = (
-        f'{py_posix} -m metis distill propose --vault {vault_posix} '
+        f'{py_posix} {METIS_MODULE_ARGS} distill propose --vault {vault_posix} '
         f'--target {target_placeholder} --summary "<concise summary>" --rationale "<reason>"'
     )
 
@@ -332,7 +332,7 @@ def _build_cron_schedule(
     time_str = f"{hour:02d}:{minute:02d}"
     cron_expr = f"{minute} {hour} * * *"
 
-    raw_cmd = f"{py_posix} -m metis maintain --vault {_quote_posix_arg(vault_str)}"
+    raw_cmd = f"{py_posix} {METIS_MODULE_ARGS} maintain --vault {_quote_posix_arg(vault_str)}"
     # POSIX crontab treats unescaped `%` as newline; escape `%` safely.
     cron_cmd = raw_cmd.replace("%", r"\%")
     cron_line = f"{cron_expr} {cron_cmd}"
@@ -383,7 +383,7 @@ def _build_windows_schedule(
     time_str = f"{hour:02d}:{minute:02d}"
     cron_expr = f"{minute} {hour} * * *"
 
-    tr_inner = f"{py_shell} -m metis maintain --vault {_quote_windows_arg(vault_str)}"
+    tr_inner = f"{py_shell} {METIS_MODULE_ARGS} maintain --vault {_quote_windows_arg(vault_str)}"
     tr_arg = _format_schtasks_tr_arg(tr_inner)
     create_cmd = (
         f'schtasks /Create /SC DAILY /TN "{job_name}" '
@@ -455,7 +455,7 @@ def _build_launchd_schedule(
     time_str = f"{hour:02d}:{minute:02d}"
     cron_expr = f"{minute} {hour} * * *"
 
-    program_args = [*py_argv, "-m", "metis", "maintain", "--vault", vault_str]
+    program_args = [*py_argv, *METIS_MODULE_ARGS.split(), "maintain", "--vault", vault_str]
     arg_lines = "\n".join(f"    <string>{xml_escape(arg)}</string>" for arg in program_args)
 
     warnings: list[str] = []

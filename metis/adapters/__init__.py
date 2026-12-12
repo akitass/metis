@@ -214,6 +214,17 @@ def format_python_command_for_shell(python_cmd: str | None) -> str:
     return cleaned
 
 
+# `-P` (Python 3.11+) keeps the working directory off `sys.path`. Hooks run with cwd set to
+# the user's project, where a local `metis/` or `json.py` would otherwise shadow the real module.
+METIS_MODULE_ARGS = "-P -m metis"
+
+
+def metis_module_command(python_cmd: str | None) -> str:
+    """Return the shell-ready `<python> -P -m metis` prefix for generated commands."""
+    py = format_python_command_for_shell(python_cmd)
+    return f"{py.removesuffix(' -P').rstrip()} {METIS_MODULE_ARGS}"
+
+
 # `C:\dir` or `\\server\share`; a lone `\` may be a legitimate POSIX escape (`My\ Dir`).
 _WINDOWS_BACKSLASH_PATH_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:\\|(?<![^\s\"'])\\\\[^\\\s]")
 
