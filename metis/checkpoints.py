@@ -460,6 +460,11 @@ def _parse_iso_timestamp(raw_ts: str) -> datetime | None:
         return None
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
+    try:
+        dt.astimezone(timezone.utc)
+    except OverflowError:
+        # Callers compare in UTC; a date outside the supported range counts as unparseable.
+        return None
     return dt
 
 

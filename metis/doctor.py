@@ -47,10 +47,9 @@ from metis.adapters.hermes import (
 )
 from metis.compact import compact_vault
 from metis.config import DEVICE_ID_ENV_VAR, ConfigError, VaultConfig
-from metis.hooks import _probe_python_imports_metis, _read_mind_body
+from metis.hooks import _probe_python_imports_metis, measure_session_start_fit
 from metis.lint import LintReport, run_lint
 from metis.privacy import PrivacyGuard
-from metis.search import estimate_tokens
 from metis.tasks import TaskAuditSummary, audit_tasks_readonly
 
 # `-P` is optional so hooks written before v0.10.3 are still recognized.
@@ -166,7 +165,11 @@ class SearchIndexAudit:
 
 @dataclass(frozen=True)
 class MemoryHygieneAudit:
-    """Read-only compaction hygiene audit based on `[compact]` thresholds."""
+    """Read-only memory hygiene audit: `[compact]` thresholds and real `SessionStart` truncation.
+
+    `needs_compact` is True only when `metis compact` would rewrite a `mind/` file or move old
+    stream files. Oversized files it cannot reduce appear only in `budget_warnings`.
+    """
 
     archive_dir: str
     needs_compact: bool
@@ -1510,6 +1513,8 @@ def _audit_memory_hygiene(
 
     budget_warnings_list: list[dict[str, Any]] = []
     budget_warned_files: set[str] = set()
+    trim_files: list[str] = []  # Still too long after whatever `metis compact` can archive.
+    dropped_files: list[str] = []  # No budget left; their own length is not the cause.
 
     for item in compact_report.mind_results:
         if item.max_chars > 0 and item.current_chars > item.max_chars:
@@ -1524,11 +1529,18 @@ def _audit_memory_hygiene(
                 }
             )
             budget_warned_files.add(item.file)
+            if item.kept_chars > item.max_chars:
+                trim_files.append(item.file)
             if item.changed:
+                still_over = (
+                    f", then shorten it ({item.kept_chars} chars would remain)"
+                    if item.kept_chars > item.max_chars
+                    else ""
+                )
                 warnings.append(
                     f"Active mind file {item.file} exceeds max_chars "
                     f"({item.current_chars}/{item.max_chars} chars); "
-                    "run 'metis compact' to archive older entries."
+                    f"run 'metis compact' to archive older entries{still_over}."
                 )
             else:
                 if item.total_entries == 0:
@@ -1546,78 +1558,69 @@ def _audit_memory_hygiene(
                         "(cannot reduce below 1 entry via 'metis compact')."
                     )
 
+    # Files the dry-run would really rewrite; the only ones `metis compact` can help with.
+    compactable_files = {item.file for item in compact_report.mind_results if item.changed}
     guard = PrivacyGuard(config)
     root = config.vault_root.resolve()
-    ss = config.session_start
-    specs = (
-        (config.rules_file, ss.rules_weight, False),
-        (config.handoff_file, ss.handoff_weight, True),
-        (config.state_file, ss.state_weight, True),
-        (config.memory_file, ss.memory_weight, True),
-        (config.profile_file, ss.profile_weight, False),
-    )
-    total_weight = sum(w for _, w, _ in specs if w > 0)
-    if total_weight > 0:
-        for file_path, weight, is_compactable in specs:
-            if weight <= 0:
-                continue
-            if guard.is_private_path(file_path) or guard.is_hidden_path(file_path):
-                continue
-            body = _read_mind_body(guard, file_path)
-            if not body:
-                continue
-            budget_tokens = max(1, int(config.retrieval.max_tokens * (weight / total_weight)))
-            est_tokens = estimate_tokens(body)
-            if est_tokens > budget_tokens:
-                rel_file = rel_posix(file_path, root)
-                budget_warnings_list.append(
-                    {
-                        "file": rel_file,
-                        "reason": "session_start_budget",
-                        "estimated_tokens": est_tokens,
-                        "budget_tokens": budget_tokens,
-                        "current_chars": len(body),
-                        "compactable": is_compactable,
-                    }
-                )
-                budget_warned_files.add(rel_file)
-                if is_compactable:
-                    warnings.append(
-                        f"Active mind file {rel_file} (~{est_tokens}/{budget_tokens} tokens) "
-                        "exceeds its SessionStart budget share; run 'metis compact' or trim it."
-                    )
-                else:
-                    warnings.append(
-                        f"Active mind file {rel_file} (~{est_tokens}/{budget_tokens} tokens) "
-                        "exceeds its SessionStart budget share; trim or split it "
-                        "(not managed by 'metis compact')."
-                    )
+    for fit in measure_session_start_fit(config, now=now):
+        if not fit.truncated or fit.source is None:
+            continue
+        if guard.is_private_path(fit.source) or guard.is_hidden_path(fit.source):
+            continue
+        rel_file = rel_posix(fit.source, root)
+        is_compactable = rel_file in compactable_files
+        budget_warnings_list.append(
+            {
+                "file": rel_file,
+                "reason": "session_start_budget",
+                "estimated_tokens": fit.needed_tokens,
+                "budget_tokens": fit.allocated_tokens,
+                "current_chars": fit.chars,
+                "compactable": is_compactable,
+            }
+        )
+        budget_warned_files.add(rel_file)
+        if fit.allocated_tokens == 0:
+            dropped_files.append(rel_file)
+            warnings.append(
+                f"Active mind file {rel_file} (~{fit.needed_tokens} tokens) is left out of "
+                "SessionStart: the header and other sections use the whole budget."
+            )
+            continue
+        if is_compactable:
+            action = (
+                "run 'metis compact' to archive older entries, then shorten it if it is still cut."
+            )
+        else:
+            trim_files.append(rel_file)
+            action = "shorten or split it ('metis compact' has nothing to archive here)."
+        warnings.append(
+            f"Active mind file {rel_file} (~{fit.needed_tokens}/{fit.allocated_tokens} tokens) "
+            f"is cut to fit the SessionStart budget; {action}"
+        )
 
     budget_warnings = tuple(budget_warnings_list)
     old_stream_count = compact_report.total_moved_streams
-    has_compactable_overflow = (
-        compact_report.total_archived_entries > 0
-        or old_stream_count > 0
-        or bool(mind_overflows)
-    )
-    needs_compact = has_compactable_overflow or bool(budget_warnings)
-    if has_compactable_overflow:
-        recommendation = "Run 'metis compact' to archive overflowing entries and old stream logs."
-    elif budget_warnings:
-        recommendation = (
-            "Run 'metis compact' or trim oversized active mind/ files "
-            "to fit within caps and SessionStart budget."
-        )
-    else:
-        recommendation = ""
-
+    needs_compact = bool(mind_overflows) or old_stream_count > 0
+    recommendations: list[str] = []
     if needs_compact:
-        if not budget_warnings:
-            warnings.append(recommendation)
-        elif old_stream_count > 0 or any(
+        compact_advice = "Run 'metis compact' to archive overflowing entries and old stream logs."
+        recommendations.append(compact_advice)
+        if old_stream_count > 0 or any(
             overflow["file"] not in budget_warned_files for overflow in mind_overflows
         ):
-            warnings.append(recommendation)
+            warnings.append(compact_advice)
+    if trim_files:
+        recommendations.append(
+            "Shorten or split oversized active mind files: "
+            f"{', '.join(dict.fromkeys(trim_files))}."
+        )
+    if dropped_files and not recommendations:
+        recommendations.append(
+            f"Raise [retrieval].max_tokens: SessionStart has no room for "
+            f"{', '.join(dict.fromkeys(dropped_files))}."
+        )
+    recommendation = " ".join(recommendations)
 
     return (
         MemoryHygieneAudit(
@@ -1798,6 +1801,8 @@ def format_doctor_report(report: DoctorReport) -> str:
         mh_status = "ISSUES FOUND"
     elif mh.needs_compact:
         mh_status = "COMPACT RECOMMENDED"
+    elif mh.budget_warnings:
+        mh_status = "TRIM RECOMMENDED"
     else:
         mh_status = "OK"
     lines.append(f"4. Memory Hygiene [{mh_status}]")
@@ -1893,7 +1898,7 @@ def format_doctor_report(report: DoctorReport) -> str:
         recommendations.append("Run 'metis index' to build or synchronize the FTS5 index.")
     if (not any_hook_installed and not any_hook_issues) or any_hook_issues:
         recommendations.append("Run 'metis setup' to install or repair harness hooks.")
-    if mh.needs_compact:
+    if mh.recommendation:
         recommendations.append(mh.recommendation)
     if lr.proposals_count > 0:
         recommendations.append("Run 'metis proposals list' to review pending proposals.")

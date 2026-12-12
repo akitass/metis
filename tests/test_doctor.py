@@ -17,7 +17,8 @@ from unittest import mock
 
 import metis
 from metis.__main__ import main as cli_main
-from metis.config import CONFIG_FILENAME, STATE_DIR_ENV_VAR, VaultPaths, load_config
+from metis.compact import compact_vault
+from metis.config import CONFIG_FILENAME, STATE_DIR_ENV_VAR, VaultConfig, VaultPaths, load_config
 from metis.doctor import (
     ConfigAudit,
     DoctorReport,
@@ -27,9 +28,15 @@ from metis.doctor import (
     format_doctor_report,
     run_doctor,
 )
-from metis.hooks import ANTIGRAVITY_HOOK_KEY, install_hooks, setup_vault_hooks
+from metis.hooks import (
+    ANTIGRAVITY_HOOK_KEY,
+    build_session_context,
+    install_hooks,
+    setup_vault_hooks,
+)
 from metis.onboarding import OnboardingAnswers, initialize_vault, render_vault_agents_markdown
-from metis.search import index_vault
+from metis.search import estimate_tokens, index_vault
+from metis.tasks import create_task
 
 
 def _write(path: Path, content: str) -> Path:
@@ -55,7 +62,7 @@ def _snapshot_tree(root: Path) -> dict[str, tuple[str, int, str]]:
 
 class TestDoctorExportsAndTemplate(unittest.TestCase):
     def test_public_exports_and_version_0_3_0(self) -> None:
-        self.assertEqual(metis.__version__, "0.10.4")
+        self.assertEqual(metis.__version__, "1.0.0")
         self.assertIs(metis.ConfigAudit, ConfigAudit)
         self.assertIs(metis.DoctorReport, DoctorReport)
         self.assertIs(metis.HookAdapterAudit, HookAdapterAudit)
@@ -912,7 +919,12 @@ class TestDoctor(unittest.TestCase):
                 state_ss = next(
                     item for item in bw if item["file"] == "mind/state.md" and item["reason"] == "session_start_budget"
                 )
-                self.assertTrue(state_ss["compactable"])
+                # One entry only: `metis compact` cannot archive it (#38).
+                self.assertFalse(state_ss["compactable"])
+                handoff_ss = next(
+                    item for item in bw if item["file"] == "mind/handoff.md" and item["reason"] == "session_start_budget"
+                )
+                self.assertTrue(handoff_ss["compactable"])
 
                 # Text formatting shows COMPACT RECOMMENDED and budget_warnings cleanly.
                 rendered = format_doctor_report(report)
@@ -936,7 +948,7 @@ class TestDoctor(unittest.TestCase):
                 self.assertEqual(_snapshot_tree(vault), vault_before)
                 self.assertEqual(_snapshot_tree(state_dir), state_before)
 
-                # Non-compactable-only budget warning (e.g. only rules.md oversized) uses trim+compact recommendation,
+                # Non-compactable-only budget warning (e.g. only rules.md oversized) recommends trimming, not compact,
                 # while rejected frontmatter & empty template boilerplate stay ignored.
                 rules_only = Path(tmp) / "rules-only"
                 _write(rules_only / CONFIG_FILENAME, "[retrieval]\nmax_tokens = 100\n")
@@ -951,10 +963,224 @@ class TestDoctor(unittest.TestCase):
                 )
                 r_rules = run_doctor(load_config(rules_only, require_file=True), probe_python=False)
                 self.assertFalse(r_rules.has_issues)
-                self.assertTrue(r_rules.memory_hygiene.needs_compact)
-                self.assertIn("trim", r_rules.memory_hygiene.recommendation)
+                self.assertFalse(r_rules.memory_hygiene.needs_compact)
+                self.assertIn("Shorten or split", r_rules.memory_hygiene.recommendation)
+                self.assertNotIn("metis compact", r_rules.memory_hygiene.recommendation)
                 self.assertEqual(len(r_rules.memory_hygiene.budget_warnings), 1)
                 self.assertEqual(r_rules.memory_hygiene.budget_warnings[0]["file"], "mind/rules.md")
+
+
+class TestDoctorSessionStartFit(unittest.TestCase):
+    """#38: compact advice and SessionStart warnings follow the real dry-run and allocation."""
+
+    NOW = datetime(2026, 12, 12, 10, 0, tzinfo=timezone.utc)
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.vault = Path(tmp.name) / "vault"
+        env = mock.patch.dict(os.environ, {STATE_DIR_ENV_VAR: str(Path(tmp.name) / "state")})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def _config(self, max_tokens: int, extra: str = "") -> VaultConfig:
+        _write(
+            self.vault / CONFIG_FILENAME,
+            f"[vault]\nname = 'Fit'\ntimezone = 'UTC'\n[retrieval]\nmax_tokens = {max_tokens}\n{extra}",
+        )
+        return load_config(self.vault, require_file=True)
+
+    def _mind(self, name: str, words: int, *, marker: str = "EndMarker") -> None:
+        _write(self.vault / "mind" / f"{name}.md", f"# {name}\n\n- " + "word " * words + f"{marker}\n")
+
+    def _audit(self, cfg: VaultConfig) -> tuple[DoctorReport, str]:
+        """Run doctor; assert it is read-only and agrees with the compact dry-run and the hook."""
+        before = _snapshot_tree(self.vault)
+        report = run_doctor(cfg, now=self.NOW, probe_python=False)
+        self.assertEqual(_snapshot_tree(self.vault), before)
+        self.assertFalse(report.has_issues)
+
+        mh = report.memory_hygiene
+        dry = compact_vault(cfg, dry_run=True, now=self.NOW)
+        useful = any(item.changed for item in dry.mind_results) or bool(dry.moved_files)
+        rendered = format_doctor_report(report)
+        self.assertEqual(mh.needs_compact, useful)
+        self.assertEqual("COMPACT RECOMMENDED" in rendered, useful)
+        self.assertEqual("run 'metis compact'" in rendered.lower(), useful)
+
+        titles = {
+            "User Rules": "mind/rules.md",
+            "Session Handoff": "mind/handoff.md",
+            "Active State": "mind/state.md",
+            "Long-Term Memory": "mind/memory.md",
+            "User Profile": "mind/profile.md",
+        }
+        ctx = build_session_context(cfg, now=self.NOW)
+        by_path = {path: title for title, path in titles.items()}
+        for path, item in self._cut(report).items():
+            # Reported numbers describe the section as the hook really renders it.
+            heading = f"\n## {by_path[path]}\n"
+            if item["budget_tokens"] == 0:
+                self.assertNotIn(heading, ctx)
+                continue
+            shown = ctx.split(heading, 1)[1]
+            for other in (*titles, "Open Tasks", "Latest Checkpoint"):
+                shown = shown.split(f"\n\n## {other}\n", 1)[0]
+            self.assertTrue(shown.endswith(" ..."))
+            self.assertLessEqual(estimate_tokens(shown), item["budget_tokens"])
+            self.assertGreaterEqual(estimate_tokens(shown), item["budget_tokens"] - 3)
+            full = (self.vault / path).read_text(encoding="utf-8").strip()
+            if "\n## " in full:
+                continue  # Handoff cards are re-joined without the file heading.
+            self.assertEqual(item["current_chars"], len(full))
+            self.assertEqual(item["estimated_tokens"], estimate_tokens(full))
+        health = next((ln for ln in ctx.splitlines() if ln.startswith("- Health warning:")), "")
+        self.assertEqual(
+            set(self._cut(report)), {path for title, path in titles.items() if title in health}
+        )
+        return report, rendered
+
+    @staticmethod
+    def _cut(report: DoctorReport) -> dict[str, dict[str, object]]:
+        return {
+            item["file"]: item
+            for item in report.memory_hygiene.budget_warnings
+            if item["reason"] == "session_start_budget"
+        }
+
+    def test_budget_overflow_compact_cannot_fix_recommends_trimming(self) -> None:
+        cfg = self._config(600)
+        self._mind("handoff", 500)  # One entry under handoff_max_chars: compact has nothing to do.
+        self._mind("state", 300)
+        report, rendered = self._audit(cfg)
+        mh = report.memory_hygiene
+        self.assertEqual(set(self._cut(report)), {"mind/handoff.md", "mind/state.md"})
+        self.assertFalse(mh.needs_compact)
+        self.assertFalse(any(item["compactable"] for item in mh.budget_warnings))
+        self.assertEqual(
+            mh.recommendation,
+            "Shorten or split oversized active mind files: mind/handoff.md, mind/state.md.",
+        )
+        self.assertIn("4. Memory Hygiene [TRIM RECOMMENDED]", rendered)
+        self.assertIn(f"  - {mh.recommendation}", rendered)
+
+    def test_archivable_overflow_still_recommends_compact(self) -> None:
+        cfg = self._config(600)
+        cards = "\n\n".join(
+            f"## 2026-12-{day:02d} 10:00 · claude · s{day:07d}\n- " + "word " * 50
+            for day in range(1, 13)
+        )
+        _write(self.vault / "mind" / "handoff.md", f"# Handoff\n\n{cards}\n")
+        report, rendered = self._audit(cfg)
+        self.assertTrue(self._cut(report)["mind/handoff.md"]["compactable"])
+        self.assertTrue(report.memory_hygiene.needs_compact)
+        self.assertNotIn("Shorten or split", report.memory_hygiene.recommendation)
+        self.assertIn("4. Memory Hygiene [COMPACT RECOMMENDED]", rendered)
+
+    def test_compact_and_trim_advice_are_combined(self) -> None:
+        cfg = self._config(400)
+        self._mind("rules", 500)
+        _write(self.vault / "stream" / "2020-01-01.md", "# Old\n- Entry\n")
+        report, _ = self._audit(cfg)
+        mh = report.memory_hygiene
+        self.assertTrue(mh.needs_compact)
+        self.assertIn("Run 'metis compact'", mh.recommendation)
+        self.assertIn("Shorten or split oversized active mind files: mind/rules.md.", mh.recommendation)
+
+    def test_unused_share_covers_file_above_its_fixed_weight(self) -> None:
+        cfg = self._config(2000)
+        self._mind("handoff", 600)  # Fixed share is 400 tokens.
+        for name in ("rules", "state", "memory", "profile"):
+            self._mind(name, 10, marker="Short")
+        report, rendered = self._audit(cfg)
+        self.assertIn("EndMarker", build_session_context(cfg, now=self.NOW))
+        self.assertEqual(report.memory_hygiene.budget_warnings, ())
+        self.assertEqual(report.memory_hygiene.recommendation, "")
+        self.assertIn("4. Memory Hygiene [OK]", rendered)
+
+    def test_real_truncation_reports_granted_tokens(self) -> None:
+        cfg = self._config(1000)
+        for name in ("handoff", "state", "memory"):
+            self._mind(name, 500)
+        self._mind("rules", 10)
+        report, _ = self._audit(cfg)
+        cut = self._cut(report)
+        self.assertEqual(set(cut), {"mind/handoff.md", "mind/state.md", "mind/memory.md"})
+        for item in cut.values():
+            self.assertGreater(item["budget_tokens"], 0)
+            self.assertGreater(item["estimated_tokens"], item["budget_tokens"])
+
+    def test_generated_sections_count_against_the_budget(self) -> None:
+        cfg = self._config(700)
+        self._mind("state", 430)
+        report, _ = self._audit(cfg)
+        self.assertEqual(self._cut(report), {})
+        for idx in range(8):
+            create_task(cfg, task_id=f"T-{idx}", title="Long open task title " * 4, status="active")
+        report, _ = self._audit(cfg)
+        self.assertEqual(set(self._cut(report)), {"mind/state.md"})
+
+    def test_rules_and_profile_only_overflow(self) -> None:
+        cfg = self._config(500)
+        self._mind("rules", 400)
+        self._mind("profile", 400)
+        report, rendered = self._audit(cfg)
+        self.assertEqual(set(self._cut(report)), {"mind/rules.md", "mind/profile.md"})
+        self.assertFalse(report.memory_hygiene.needs_compact)
+        self.assertIn("TRIM RECOMMENDED", rendered)
+
+    def test_sections_dropped_by_an_oversized_header_stay_visible(self) -> None:
+        cfg = self._config(20)
+        self._mind("state", 10)
+        report = run_doctor(cfg, now=self.NOW, probe_python=False)
+        self.assertEqual(self._cut(report)["mind/state.md"]["budget_tokens"], 0)
+        # Shortening a 4-token file cannot help.
+        self.assertNotIn("Shorten", report.memory_hygiene.recommendation)
+        self.assertIn("[retrieval].max_tokens", report.memory_hygiene.recommendation)
+
+    def test_small_dropped_file_is_not_blamed_for_a_large_one(self) -> None:
+        cfg = self._config(2000)
+        self._mind("handoff", 3000)
+        _write(self.vault / "mind" / "profile.md", "# p\n- Ali\n")
+        report, _ = self._audit(cfg)
+        self.assertEqual(self._cut(report)["mind/profile.md"]["budget_tokens"], 0)
+        self.assertEqual(
+            report.memory_hygiene.recommendation,
+            "Shorten or split oversized active mind files: mind/handoff.md.",
+        )
+        self.assertTrue(any("profile.md" in w and "left out" in w for w in report.warnings))
+
+    def test_compact_that_is_not_enough_also_recommends_trimming(self) -> None:
+        cfg = self._config(8000)
+        _write(self.vault / "mind" / "memory.md", "# Memory\n\n- Old.\n- " + "word " * 1000 + "\n")
+        report, _ = self._audit(cfg)
+        mh = report.memory_hygiene
+        self.assertTrue(mh.needs_compact)
+        self.assertIn("Run 'metis compact'", mh.recommendation)
+        self.assertIn("Shorten or split oversized active mind files: mind/memory.md.", mh.recommendation)
+
+    def test_out_of_range_checkpoint_timestamp_does_not_crash(self) -> None:
+        cfg = self._config(2000)
+        record = {
+            "event_id": "e1", "timestamp": "0001-01-01T00:00:00+14:00", "summary": "hi",
+            "session": "s", "harness": "c", "refs": [],
+        }
+        _write(self.vault / "stream" / "checkpoints.jsonl", json.dumps(record) + "\n")
+        self._audit(cfg)
+
+    def test_private_files_are_never_reported(self) -> None:
+        cfg = self._config(400, "[privacy]\nexclude_paths = ['mind/state.md']\n")
+        _write(
+            self.vault / "mind" / "handoff.md",
+            "---\nvisibility: private\n---\n# Handoff\n\n- " + "SecretHandoff " * 500 + "\n",
+        )
+        self._mind("state", 500, marker="SecretState")
+        self._mind("rules", 500)
+        report, rendered = self._audit(cfg)
+        self.assertEqual(set(self._cut(report)), {"mind/rules.md"})
+        payload = json.dumps(report.to_dict()["memory_hygiene"]) + rendered
+        for leaked in ("handoff.md", "state.md", "SecretHandoff", "SecretState"):
+            self.assertNotIn(leaked, payload)
 
 
 if __name__ == "__main__":

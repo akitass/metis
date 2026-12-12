@@ -2,6 +2,8 @@
 
 # Metis
 
+> **Durum:** Metis kararlı. Aktif geliştirme v1.0.0 ile durdu.
+
 ![Metis: yapay zeka ajanları arasında paylaşılan yerel Markdown hafızası](docs/assets/banner.png)
 
 **Kullandığın tüm yapay zeka ajanları arasında paylaşılan tek bir yerel Markdown hafızası.**

@@ -2,6 +2,8 @@
 
 # Metis
 
+> **Status:** Metis is stable. Active development has stopped with v1.0.0.
+
 ![Metis: shared local Markdown memory across AI agents](docs/assets/banner.png)
 
 **One local Markdown memory shared across every AI agent you use.**

@@ -22,6 +22,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
 from typing import Any
@@ -277,6 +278,18 @@ def _build_latest_checkpoint_section(
     return "\n".join(lines)
 
 
+@dataclass(frozen=True)
+class SessionSectionFit:
+    """How one `SessionStart` section fared in the final token allocation (body tokens only)."""
+
+    title: str
+    source: Path | None  # Backing `mind/` file; None for generated sections.
+    chars: int
+    needed_tokens: int
+    allocated_tokens: int  # 0 when the section was omitted.
+    truncated: bool
+
+
 def build_session_context(
     config: VaultConfig,
     *,
@@ -290,9 +303,43 @@ def build_session_context(
     `recovery_notice` (a single `- Recovery notice: ...` line) is placed right after
     `- Pending queue:` / `- Health warning:` and counts against the token budget.
     """
+    context, _ = _compose_session_context(
+        config,
+        max_tokens=max_tokens,
+        now=now,
+        active_project=active_project,
+        recovery_notice=recovery_notice,
+    )
+    return context
+
+
+def measure_session_start_fit(
+    config: VaultConfig,
+    *,
+    now: datetime | None = None,
+) -> tuple[SessionSectionFit, ...]:
+    """Strictly read-only: how each section fits a `SessionStart` opened in the vault folder.
+
+    Runs the same composition as `build_session_context`, so the header, health warning, open
+    tasks, and latest checkpoint use their current size. Per-session inputs are left out: no
+    active project (every scoped rule is loaded) and no one-time recovery notice.
+    """
+    _, fits = _compose_session_context(config, now=to_local(config, now))
+    return fits
+
+
+def _compose_session_context(
+    config: VaultConfig,
+    *,
+    max_tokens: int | None = None,
+    now: datetime | None = None,
+    active_project: str | None = None,
+    recovery_notice: str = "",
+) -> tuple[str, tuple[SessionSectionFit, ...]]:
+    """Return the `SessionStart` packet plus the fit of every non-empty section in it."""
     budget = max_tokens if max_tokens is not None else config.retrieval.max_tokens
     if budget <= 0:
-        return ""
+        return "", ()
 
     guard = PrivacyGuard(config)
 
@@ -325,9 +372,6 @@ def build_session_context(
     header = "\n".join(header_lines)
     notice_line = _WHITESPACE_RE.sub(" ", recovery_notice or "").strip()
     notice_suffix = f"\n{notice_line}" if notice_line else ""
-    if estimate_tokens(header + notice_suffix) >= budget:
-        trimmed, _ = truncate_to_tokens(header + notice_suffix, budget)
-        return trimmed
 
     # Order prioritizes user rules, latest handoff cards, active state, distilled memory, then profile.
     ss = config.session_start
@@ -341,6 +385,7 @@ def build_session_context(
 
     # Collect non-empty sections first so unused share is redistributed cleanly.
     loaded: list[tuple[str, str, float]] = []
+    sources: dict[str, Path] = {}
     for title, file_path, weight, is_rules in sections_spec:
         if weight <= 0.0:
             continue
@@ -358,6 +403,7 @@ def build_session_context(
                 body = "\n\n".join(card.raw for card in ordered_cards)
         if body:
             loaded.append((title, body, weight))
+            sources[title] = file_path
 
     mind_weight_sum = sum(w for _, _, w in loaded)
     if open_tasks_count > 0:
@@ -374,8 +420,26 @@ def build_session_context(
     max_weight = max((w for _, _, w in loaded), default=1.0) or 1.0
     norm_loaded = [(t, b, w / max_weight) for t, b, w in loaded]
 
+    def _fits(titles: list[str], body_allocs: list[int]) -> tuple[SessionSectionFit, ...]:
+        return tuple(
+            SessionSectionFit(
+                title=title,
+                source=sources.get(title),
+                chars=len(body),
+                needed_tokens=estimate_tokens(body),
+                allocated_tokens=alloc,
+                truncated=title in titles,
+            )
+            for (title, body, _), alloc in zip(norm_loaded, body_allocs)
+        )
+
     final_header = header + notice_suffix
-    rendered_blocks, truncated_titles = _render_session_sections(
+    if estimate_tokens(final_header) >= budget:
+        # The header alone uses the whole budget: every section is dropped.
+        trimmed, _ = truncate_to_tokens(final_header, budget)
+        return trimmed, _fits([t for t, _, _ in norm_loaded], [0] * len(norm_loaded))
+
+    rendered_blocks, truncated_titles, body_allocs = _render_session_sections(
         norm_loaded, budget - estimate_tokens(final_header)
     )
 
@@ -397,9 +461,9 @@ def build_session_context(
             warn_cost = estimate_tokens(warn_header)
             if warn_cost >= budget:
                 break
-            blocks, titles = _render_session_sections(norm_loaded, budget - warn_cost)
+            blocks, titles, allocs = _render_session_sections(norm_loaded, budget - warn_cost)
             stable = titles == truncated_titles
-            rendered_blocks, truncated_titles = blocks, titles
+            rendered_blocks, truncated_titles, body_allocs = blocks, titles, allocs
             if stable:
                 final_header = warn_header
                 break
@@ -410,11 +474,12 @@ def build_session_context(
                 + _format_health_warning(truncated_titles, compact_overflows)
                 + notice_suffix
             )
-            rendered_blocks, _ = _render_session_sections(
+            rendered_blocks, truncated_titles, body_allocs = _render_session_sections(
                 norm_loaded, budget - estimate_tokens(final_header)
             )
 
-    return "".join([final_header, *rendered_blocks]).strip()
+    context = "".join([final_header, *rendered_blocks]).strip()
+    return context, _fits(truncated_titles, body_allocs)
 
 
 def _project_token_re(project: str) -> re.Pattern[str]:
@@ -586,7 +651,7 @@ def build_bridged_session_context(
 
     max_weight = max((w for _, _, w in loaded), default=1.0) or 1.0
     norm_loaded = [(t, b, w / max_weight) for t, b, w in loaded]
-    blocks, _ = _render_session_sections(norm_loaded, budget - estimate_tokens(header))
+    blocks, _, _ = _render_session_sections(norm_loaded, budget - estimate_tokens(header))
     context = "".join([header, *blocks]).strip()
     # Hard cap: estimate drift across blocks must never exceed the bridge budget.
     if estimate_tokens(context) > budget:
@@ -609,10 +674,11 @@ def _format_health_warning(
 def _render_session_sections(
     sections: list[tuple[str, str, float]],
     available: int,
-) -> tuple[list[str], list[str]]:
+) -> tuple[list[str], list[str], list[int]]:
     """Render `## <title>` blocks within `available` tokens using water-filling allocation.
 
-    Returns rendered blocks plus the titles of sections truncated or omitted for budget.
+    Returns rendered blocks, the titles of sections truncated or omitted for budget, and the
+    body tokens granted to each input section (0 when omitted).
     """
     headings = [f"\n\n## {title}\n" for title, _, _ in sections]
     # Heading + body estimated separately: an upper bound on the combined block estimate,
@@ -626,6 +692,7 @@ def _render_session_sections(
     remaining = max(0, available)
     blocks: list[str] = []
     truncated: list[str] = []
+    body_allocs = [0] * len(sections)
     for idx, (title, body, _) in enumerate(sections):
         heading = headings[idx]
         heading_cost = estimate_tokens(heading)
@@ -642,10 +709,11 @@ def _render_session_sections(
             continue
         if was_truncated:
             truncated.append(title)
+        body_allocs[idx] = alloc
         block = f"{heading}{fitted_body}"
         blocks.append(block)
         remaining = max(0, remaining - estimate_tokens(block))
-    return blocks, truncated
+    return blocks, truncated, body_allocs
 
 
 def format_session_start_output(context: str, *, adapter: str) -> dict[str, Any]:

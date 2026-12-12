@@ -2,6 +2,22 @@
 
 All notable changes to Metis are documented in this file.
 
+## [1.0.0] - 2026-12-12
+
+Stable closing release. Metis is stable and active development has stopped.
+
+### Fixed
+- **`metis doctor` no longer recommends a `metis compact` that does nothing (#38):** `metis compact` is recommended only when its dry-run would rewrite a `mind/` file or move old stream files. Files it cannot shorten enough get advice to shorten or split them. When that is the only advice, the section status is the new `TRIM RECOMMENDED`.
+- **SessionStart budget warnings match what is really cut:** `metis doctor` now runs the same composition as the `SessionStart` hook, including the redistribution of unused budget, instead of comparing each file with a fixed weight share. A file is reported only when its section is shortened or dropped.
+- A checkpoint with a date outside the supported range (for example `0001-01-01T00:00:00+14:00`) no longer crashes the `SessionStart` hook. It is treated like any other unreadable timestamp.
+
+### Changed
+- `metis doctor --json`, `memory_hygiene` (no fields removed):
+  - `needs_compact` is `true` only when `metis compact` would change something. Before, any budget warning set it. `metis maintain --json` repeats this value in `summary.needs_compact`.
+  - `budget_warnings[].compactable` for `session_start_budget` now comes from the compact dry-run.
+  - `budget_warnings[].budget_tokens` is the number of tokens the section really gets (`0` when it is dropped), not its fixed share. `estimated_tokens` and `current_chars` measure the section text as loaded by the hook.
+  - `recommendation` can be non-empty (shorten files, or raise `[retrieval].max_tokens`) even when `needs_compact` is `false`.
+
 ## [0.10.4] - 2026-12-12
 
 ### Fixed
