@@ -35,12 +35,15 @@ from metis.checkpoints import (
     record_checkpoint,
 )
 from metis.compact import compact_vault, format_compact_report
-from metis.config import ConfigError, DEFAULT_ASSISTANT_NAME, find_vault_root, load_config
+from metis.config import ConfigError, DEFAULT_ASSISTANT_NAME, VaultConfig, find_vault_root, load_config
 from metis.distill import (
+    DistillBundle,
+    ReviewPacket,
     append_proposal,
     collect_distill_bundle,
     collect_review_packet,
     mark_distilled,
+    record_prepared_packet,
     render_distill_prompt,
     render_review_packet,
 )
@@ -458,6 +461,18 @@ def _cmd_setup(args: argparse.Namespace) -> int:
     return 0
 
 
+def _record_prepared_packet(cfg: VaultConfig, packet: DistillBundle | ReviewPacket) -> None:
+    """Persist the packet manifest; a read-only state dir (sandbox) must not fail `prepare`."""
+    try:
+        record_prepared_packet(cfg, packet)
+    except OSError as exc:
+        print(
+            f"warning: could not record the prepared packet ({exc}); 'metis distill mark-done' "
+            "will not mark its sources. Re-run 'metis distill prepare' where the state directory is writable.",
+            file=sys.stderr,
+        )
+
+
 def _cmd_distill_prepare(args: argparse.Namespace) -> int:
     vault_root = _resolve_vault_arg(getattr(args, "vault", None))
     cfg = load_config(vault_root, require_file=getattr(args, "strict", False))
@@ -471,6 +486,7 @@ def _cmd_distill_prepare(args: argparse.Namespace) -> int:
             _print_json_safe(packet.to_dict())
         else:
             _print_text_safe(render_review_packet(packet, cfg))
+        _record_prepared_packet(cfg, packet)
         return 0
     bundle = collect_distill_bundle(
         cfg,
@@ -478,9 +494,10 @@ def _cmd_distill_prepare(args: argparse.Namespace) -> int:
         max_tokens=getattr(args, "max_tokens", None),
     )
     if getattr(args, "json", False):
-        print(json.dumps(bundle.to_dict(), indent=2, ensure_ascii=False))
+        _print_json_safe(bundle.to_dict())
     else:
-        print(render_distill_prompt(bundle, cfg))
+        _print_text_safe(render_distill_prompt(bundle, cfg))
+    _record_prepared_packet(cfg, bundle)
     return 0
 
 
@@ -492,12 +509,24 @@ def _cmd_distill_mark_done(args: argparse.Namespace) -> int:
         idx_stats = index_vault(cfg)
         result["index_stats"] = idx_stats.to_dict()
     if getattr(args, "json", False):
-        print(json.dumps(result, indent=2, ensure_ascii=False))
-    else:
-        print(
-            f"Marked {result['tracked_files']} inbox/stream file(s) as distilled "
-            f"at {result['last_distilled_at']}."
+        _print_json_safe(result)
+        return 0
+    if not result["marked"]:
+        _print_text_safe(
+            "No prepared distill packet to mark done; nothing was marked. "
+            "Run 'metis distill prepare' (or 'prepare --review') first."
         )
+        return 0
+    lines = [
+        f"Marked the prepared {result['mode']} packet as done at {result['last_distilled_at']}: "
+        f"{len(result['marked_files'])} inbox/stream file(s), {result['marked_handoff_cards']} handoff card(s), "
+        f"{result['marked_checkpoints']} checkpoint(s)."
+    ]
+    if result["changed_since_prepare"]:
+        lines.append(f"  Changed since prepare, still pending: {', '.join(result['changed_since_prepare'])}")
+    if result["truncated_sources"]:
+        lines.append(f"  Only partly shown in the packet: {', '.join(result['truncated_sources'])}")
+    _print_text_safe("\n".join(lines))
     return 0
 
 
@@ -1613,7 +1642,7 @@ def build_parser() -> argparse.ArgumentParser:
     dp_prepare.add_argument("--review", action="store_true", default=argparse.SUPPRESS)
     dp_prepare.set_defaults(func=_cmd_distill_prepare)
 
-    dp_done = distill_sub.add_parser("mark-done", help="Advance out-of-vault distill cursor and refresh index.")
+    dp_done = distill_sub.add_parser("mark-done", help="Mark the sources of the last prepared packet as processed and refresh index.")
     dp_done.add_argument("--vault", default=argparse.SUPPRESS)
     dp_done.add_argument("--strict", action="store_true", default=argparse.SUPPRESS)
     dp_done.add_argument("--no-index", action="store_true", default=False, help="Skip refreshing FTS5 index.")

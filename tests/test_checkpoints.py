@@ -389,7 +389,7 @@ class TestDoctorWorkspaceBoundary(unittest.TestCase):
             state_dir = Path(tmp) / "state"
             _write(
                 vault / CONFIG_FILENAME,
-                '[vault]\nname = "DailyOutcomesVault"\n[privacy]\nexclude_paths = ["secret-area"]\n',
+                '[vault]\nname = "DailyOutcomesVault"\ntimezone = "UTC"\n[privacy]\nexclude_paths = ["secret-area"]\n',
             )
             _write(vault / "02-projects" / "app.md", "# App\nCore project doc.\n")
             png_path = vault / "02-projects" / "diagram.png"

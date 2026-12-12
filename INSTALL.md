@@ -15,6 +15,7 @@ Follow the steps in order. Do not skip the preview steps. Talk to the user in th
 - **Never delete, move, or rewrite user notes.** Every Metis command below is non-destructive; use `--dry-run` first whenever this protocol says so.
 - **Always pass `--non-interactive` to `metis init`** so it never waits for terminal input.
 - **Adapter:** use the one that matches you: Claude Code → `claude`, Codex → `codex`, Google Antigravity → `antigravity`, Hermes Agent → `hermes`. Call it `<client>` below.
+- **Install first, interview last.** Finish **all** installation steps (Steps 1-4: install, vault files, adapter setup, and `metis doctor --strict`) before you ask the user any onboarding or introduction question. `metis init` creates an `AGENTS.md` and an empty profile file; the first-run introduction described in that `AGENTS.md` does **not** apply during installation. Do not start it mid-install: it happens once, in Step 5.
 - **Stop and report** if a command exits with a non-zero code you cannot explain. Do not improvise workarounds that edit files by hand.
 
 ## Step 1 — Check Python and install Metis
@@ -56,11 +57,18 @@ If `config.toml` exists but has no `[vault]` / `[paths]` table, it belongs to an
 
 ## Step 3C — Create a new vault
 
-1. Ask the onboarding questions from Step 4 first, so the answers go straight into the profile.
-2. Run: `metis init --vault "<vault>" --non-interactive --adapter <client> --language <code> --user "<name>" --assistant "<assistant name>" --focus "<focus>" --style "<style>"`
-   - `<code>` is the user's language code (for example `en` or `tr`). Omit any flag whose answer the user skipped.
+1. Run: `metis init --vault "<vault>" --non-interactive --adapter <client> --language <code>`
+   - `<code>` is the language the user is writing to you in (for example `en` or `tr`). Do not ask for it.
+2. Do not ask for names, focus, or style yet, even though the new profile file is empty and the new `AGENTS.md` mentions an introduction. Continue with Step 4.
 
-## Step 4 — Onboarding questions (only when the profile is empty)
+## Step 4 — Verify the installation
+
+1. Make sure the adapter is set up: the output of Step 3 must list the hook file for `<client>`. If it does not, run `metis setup --vault "<vault>" --adapter <client>`.
+2. Run `metis doctor --vault "<vault>" --strict`.
+   - Exit code `0` means healthy. If it reports issues, show them to the user verbatim and stop. Do not start onboarding on a broken install.
+   - A warning that the search index could not be built in a sandbox is not fatal: the index builds on the next session start, or the user can run `metis index --vault "<vault>"` in their own terminal.
+
+## Step 5 — Onboarding questions (only after `metis doctor --strict` passes, only when the profile is empty)
 
 Find the profile file: it is `<paths.mind>/<mind_files.profile>` from `<vault>/config.toml` (`mind/profile.md` by default; never assume the default if the config says otherwise). If it has content, skip this step and never re-interview the user.
 
@@ -70,15 +78,15 @@ If it is empty or missing, ask **at most 3 short questions in the user's languag
 2. What is your main focus right now (work, projects, studies)?
 3. How do you prefer me to communicate (for example: brief and direct, detailed, casual)?
 
-Then:
-- **Case C:** pass the answers as `metis init` flags (Step 3C).
-- **Cases A and B:** the profile is a protected file, so never write it directly. Queue each answer with `metis proposals add --vault "<vault>" --target profile --summary "<one fact>" --quote "<the user's own words>"` (the `profile` shorthand resolves the configured path). Show the queued items with `metis proposals list --vault "<vault>"`, and approve them with `metis proposals approve <id> --vault "<vault>"` only after the user confirms. Record only what the user said; never add guesses.
+The profile is a protected file, so never write it directly. Queue each answer with `metis proposals add --vault "<vault>" --target profile --summary "<one fact>" --quote "<the user's own words>"` (the `profile` shorthand resolves the configured path). Show the queued items with `metis proposals list --vault "<vault>"`, and approve them with `metis proposals approve <id> --vault "<vault>"` only after the user confirms. If the user names the assistant, also set `name` under `[assistant]` in `<vault>/config.toml`. Record only what the user said; never add guesses. This replaces the `AGENTS.md` first-run introduction, so do not repeat it.
 
-## Step 5 — Verify and print a setup receipt
+## Step 6 — Final checklist and setup receipt
 
-1. Run `metis doctor --vault "<vault>" --strict`.
-   - Exit code `0` means healthy. If it reports issues, show them to the user verbatim and stop.
-   - A warning that the search index could not be built in a sandbox is not fatal: the index builds on the next session start, or the user can run `metis index --vault "<vault>"` in their own terminal.
+1. Confirm every item, in this order:
+   - [ ] `metis --version` works.
+   - [ ] The vault files exist and the `<client>` hook file is installed.
+   - [ ] `metis doctor --vault "<vault>" --strict` exited with code `0`.
+   - [ ] Only after all of the above: onboarding questions asked, or skipped because the profile already has content or the user declined.
 2. Print a short receipt in the user's language, using this structure:
 
 ```text

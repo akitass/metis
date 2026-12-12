@@ -68,6 +68,7 @@ from metis.handoff import (
     parse_handoff_cards,
 )
 from metis.lint import _count_pending_proposals
+from metis.localtime import to_local
 from metis.privacy import PrivacyGuard
 from metis.sessions import record_session_event, sanitize_session_id, session_start_recovery
 from metis.search import (
@@ -303,7 +304,7 @@ def build_session_context(
     proposals_count = len(_count_pending_proposals(guard))
     open_task_counts = summarize_open_tasks(config)
     open_tasks_count = sum(open_task_counts.values())
-    ts = now if now is not None else datetime.now(timezone.utc).astimezone()
+    ts = now if now is not None else to_local(config)
     current_time = ts.strftime("%Y-%m-%d %H:%M %Z").strip()
 
     header_lines = [
@@ -526,7 +527,7 @@ def build_bridged_session_context(
 
     slug = sanitize_project_slug(project or "")
     guard = PrivacyGuard(config)
-    ts = now if now is not None else datetime.now(timezone.utc).astimezone()
+    ts = now if now is not None else to_local(config)
     current_time = ts.strftime("%Y-%m-%d %H:%M %Z").strip()
 
     title = f"# Metis Bridged Project Context — {config.vault_name}"
@@ -1042,7 +1043,7 @@ def record_stop_event(
 
     raw_short_id = event.session_id[:8] if event.session_id else "session"
     short_id = _WHITESPACE_RE.sub(" ", raw_short_id.replace("`", "")).strip() or "session"
-    ts = now if now is not None else datetime.now(timezone.utc).astimezone()
+    ts = to_local(config, now)
     day_str = ts.strftime("%Y-%m-%d")
     time_str = ts.strftime("%H:%M:%S")
     device = device_slug or get_device_slug()

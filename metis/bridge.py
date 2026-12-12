@@ -24,7 +24,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import sys
 import tomllib
 from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
@@ -32,7 +31,7 @@ from pathlib import Path
 from typing import Any
 
 from metis._io import atomic_write_text
-from metis.adapters import default_python_command, format_python_command_for_shell
+from metis.adapters import format_python_command_for_shell, normalize_windows_command_path
 from metis.adapters.antigravity import ANTIGRAVITY_HOOK_KEY, build_antigravity_hooks_config
 from metis.adapters.claude import build_claude_hooks_config
 from metis.adapters.codex import build_codex_hooks_config, ensure_codex_config_toml
@@ -146,19 +145,8 @@ def _quote_arg(value: str, *, label: str) -> str:
 
 
 def bridge_python_command(python_cmd: str | None) -> str:
-    """Python command for bridge hooks; an interpreter file path uses forward slashes on Windows.
-
-    Forward slashes run unchanged under Git Bash, cmd.exe, and PowerShell, whereas
-    unquoted backslashes are eaten by POSIX shells.
-    """
-    resolved = python_cmd.strip() if isinstance(python_cmd, str) and python_cmd.strip() else default_python_command()
-    if sys.platform == "win32":
-        try:
-            if Path(resolved).is_file():
-                resolved = Path(resolved).as_posix()
-        except (OSError, ValueError):
-            pass
-    return format_python_command_for_shell(resolved)
+    """Python command for bridge hooks, with forward-slash paths on Windows."""
+    return normalize_windows_command_path(format_python_command_for_shell(python_cmd))
 
 
 def build_bridge_hook_args(config: VaultConfig, project: str) -> str:

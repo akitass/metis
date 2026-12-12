@@ -16,7 +16,7 @@ from unittest import mock
 
 from metis.__main__ import main as cli_main
 from metis.config import CONFIG_FILENAME, STATE_DIR_ENV_VAR, load_config
-from metis.distill import mark_distilled
+from metis.distill import collect_distill_bundle, mark_distilled, record_prepared_packet
 from metis.hooks import setup_vault_hooks
 from metis.maintain import format_maintain_report, run_maintain
 
@@ -189,6 +189,7 @@ class TestMaintain(unittest.TestCase):
                 self.assertTrue(report.summary.distill_needed)
 
                 # Once distill cursor catches up, `distill_needed` becomes False!
+                record_prepared_packet(cfg, collect_distill_bundle(cfg))
                 mark_distilled(cfg)
                 report2 = run_maintain(
                     cfg,

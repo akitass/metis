@@ -34,6 +34,7 @@ from metis._io import (
 )
 from metis.config import VaultConfig
 from metis.handoff import extract_handoff_decisions, parse_handoff_cards
+from metis.localtime import to_local
 from metis.privacy import PrivacyGuard
 
 _H2_RE = re.compile(r"^##\s+")
@@ -975,7 +976,8 @@ def compact_vault(
         config,
         guard,
         dry_run=dry_run,
-        today=today,
+        # Daily stream files are named by local date, so their age is measured in local days.
+        today=to_local(config, now).date(),
     )
 
     return CompactReport(

@@ -22,6 +22,7 @@ from metis.distill import (
     collect_distill_bundle,
     collect_review_packet,
     mark_distilled,
+    record_prepared_packet,
     render_review_packet,
 )
 from metis.handoff import upsert_handoff_card
@@ -114,6 +115,7 @@ class TestDistillReview(unittest.TestCase):
 
     def test_cursor_skips_processed_sources_but_keeps_active_learnings(self) -> None:
         learning_id = self._seed_activity()
+        record_prepared_packet(self.cfg, collect_review_packet(self.cfg))
         mark_distilled(self.cfg, now=self.now + timedelta(minutes=5))
         packet = collect_review_packet(self.cfg)
         self.assertEqual(packet.handoff_cards, ())
@@ -254,6 +256,7 @@ class TestDistillReview(unittest.TestCase):
 
     def test_mark_done_records_handoff_cursor_and_reads_legacy_state(self) -> None:
         self._seed_activity()
+        record_prepared_packet(self.cfg, collect_review_packet(self.cfg))
         state_path = mark_distilled(self.cfg, now=self.now)["state_path"]
         state = json.loads(Path(state_path).read_text(encoding="utf-8"))
         self.assertEqual(len(state["processed_handoff_cards"]), 1)

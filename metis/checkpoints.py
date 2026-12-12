@@ -20,6 +20,7 @@ Design invariants:
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import re
 from dataclasses import dataclass, field
@@ -33,6 +34,7 @@ from metis._io import atomic_write_text, rel_posix
 from metis.config import VaultConfig
 from metis.frontmatter import parse_frontmatter
 from metis.handoff import HandoffCard, parse_handoff_cards
+from metis.localtime import format_local_time, local_day, to_local
 from metis.privacy import PrivacyGuard
 from metis.tasks import summarize_open_tasks
 
@@ -690,9 +692,8 @@ def _append_daily_checkpoint_markdown(
     parsed_ts = _parse_iso_timestamp(record.timestamp)
     if parsed_ts is None:
         return None
-    utc_dt = parsed_ts.astimezone(timezone.utc)
-    day_str = utc_dt.strftime("%Y-%m-%d")
-    time_str = utc_dt.strftime("%H:%M")
+    local_dt = to_local(config, parsed_ts)
+    day_str = local_dt.strftime("%Y-%m-%d")
 
     daily_path = _resolve_daily_log_path(
         config, guard, day_str, _daily_log_device(config, device_slug)
@@ -749,7 +750,7 @@ def _append_daily_checkpoint_markdown(
     clean_harness = _WHITESPACE_RE.sub(
         " ", raw_harness.replace("`", "").replace("[", "").replace("]", "")
     ).strip()
-    heading = f"## {time_str} UTC · {clean_event_id}"
+    heading = f"## {format_local_time(local_dt)} · {clean_event_id}"
     if clean_harness:
         heading = f"{heading} ({clean_harness})"
 
@@ -1025,12 +1026,18 @@ def record_checkpoint(
             existing_daily_rel: str | None = None
             existing_dt = _parse_iso_timestamp(existing.timestamp)
             if existing_dt is not None:
-                day_key = existing_dt.astimezone(timezone.utc).strftime("%Y-%m-%d")
+                # Entries written before v0.10.2 live under the UTC date.
+                day_keys = dict.fromkeys(
+                    [
+                        local_day(config, existing_dt),
+                        existing_dt.astimezone(timezone.utc).strftime("%Y-%m-%d"),
+                    ]
+                )
                 clean_eid = _WHITESPACE_RE.sub(
                     " ", existing.event_id.replace("`", "").replace("[", "").replace("]", "")
                 ).strip()
                 devices = list(dict.fromkeys([_daily_log_device(config, device_slug), None]))
-                for device in devices:
+                for day_key, device in itertools.product(day_keys, devices):
                     cand_daily = _resolve_daily_log_path(config, guard, day_key, device)
                     if cand_daily is None or not cand_daily.is_file():
                         continue

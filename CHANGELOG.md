@@ -2,6 +2,22 @@
 
 All notable changes to Metis are documented in this file.
 
+## [0.10.2] - 2026-12-12
+
+### Added
+- Optional `[vault] timezone` (IANA name, for example `Europe/Istanbul`) for the dates of daily stream files. When it is unset, unknown, or the IANA database is missing (Windows without `tzdata`), the system local timezone is used. `UTC` always works.
+- `metis doctor` fails when a Metis hook command in `.claude/settings.json` or `.claude/settings.local.json` contains a Windows backslash path, and says how to fix it.
+
+### Fixed
+- **Claude Code hooks on Windows (#33):** hook commands in `.claude/settings.json` are now written with forward slashes. Claude Code runs hooks in Git Bash, which strips unquoted backslashes, so `C:\...\python.exe` failed with `command not found`. `metis setup`, `metis upgrade`, and `metis bridge` share the same normalization, and `metis upgrade` repairs existing vaults.
+- **Daily stream files follow the local date (#34):** `metis checkpoint` and the opt-in Stop trace name `stream/YYYY-MM-DD[...].md` by local date instead of UTC, so work done just after local midnight no longer lands in the previous day's file. Entry headings show the local time with its offset (`## 00:45 UTC+03:00 · ...`). `metis compact` measures stream file age in local days. Timestamps in JSONL ledgers and runtime state stay in UTC.
+- **`metis distill mark-done` marks only what was in the packet (#35):** `metis distill prepare` (default and `--review`) now records a manifest of the included sources (paths, content hashes, handoff cards, checkpoint ids) in the out-of-vault distill state. `mark-done` marks exactly those. Inbox notes that a `--review` packet never contained, files added after `prepare`, files edited after `prepare`, and items omitted for budget all stay pending. Without a prepared packet, `mark-done` marks nothing and says so.
+- **No onboarding interview in the middle of an install (#36):** `INSTALL.md` now requires every installation step, including adapter setup and `metis doctor --strict`, before any onboarding question. Verification is Step 4, onboarding is Step 5, and the final checklist repeats the order. New vaults record the answers through `metis proposals`, like upgraded and adopted vaults.
+
+### Changed
+- `metis distill mark-done --json` adds `marked`, `mode`, `marked_files`, `marked_handoff_cards`, `marked_checkpoints`, `changed_since_prepare`, and `truncated_sources`.
+- Library callers of `mark_distilled()` must call the new `record_prepared_packet()` first.
+
 ## [0.10.1] - 2026-12-12
 
 ### Changed

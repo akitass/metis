@@ -16,6 +16,7 @@ from metis.adapters import (
     clean_prompt_query,
     extract_stop_edit_hints,
     format_python_command_for_shell,
+    normalize_windows_command_path,
     parse_pre_compact_payload,
     payload_session_id,
     payload_transcript_path,
@@ -135,54 +136,22 @@ def build_claude_hooks_config(
     """Build the Metis `hooks` entries for `.claude/settings.json`.
 
     `extra_args` (e.g. bridge `--vault ... --project ... --bridged`) is appended to every command.
+    Windows paths are written with forward slashes because Claude Code runs hooks in Git Bash.
     """
     py = format_python_command_for_shell(python_cmd)
-    extra_args = f" {extra_args.strip()}" if extra_args.strip() else ""
+    suffix = f" {extra_args.strip()}" if extra_args.strip() else ""
+
+    def _entries(hook_command: str) -> list[dict[str, Any]]:
+        command = normalize_windows_command_path(
+            f"{py} -m metis hook {hook_command} --adapter claude{suffix}"
+        )
+        return [{"matcher": "", "hooks": [{"type": "command", "command": command}]}]
+
     return {
-        "SessionStart": [
-            {
-                "matcher": "",
-                "hooks": [
-                    {
-                        "type": "command",
-                        "command": f"{py} -m metis hook session-start --adapter claude{extra_args}",
-                    }
-                ],
-            }
-        ],
-        "UserPromptSubmit": [
-            {
-                "matcher": "",
-                "hooks": [
-                    {
-                        "type": "command",
-                        "command": f"{py} -m metis hook pre-invocation --adapter claude{extra_args}",
-                    }
-                ],
-            }
-        ],
-        "PreCompact": [
-            {
-                "matcher": "",
-                "hooks": [
-                    {
-                        "type": "command",
-                        "command": f"{py} -m metis hook pre-compact --adapter claude{extra_args}",
-                    }
-                ],
-            }
-        ],
-        "Stop": [
-            {
-                "matcher": "",
-                "hooks": [
-                    {
-                        "type": "command",
-                        "command": f"{py} -m metis hook stop --adapter claude{extra_args}",
-                    }
-                ],
-            }
-        ],
+        "SessionStart": _entries("session-start"),
+        "UserPromptSubmit": _entries("pre-invocation"),
+        "PreCompact": _entries("pre-compact"),
+        "Stop": _entries("stop"),
     }
 
 
@@ -207,6 +176,24 @@ def _is_metis_claude_handler(handler: Any) -> bool:
     return isinstance(handler, dict) and bool(
         _METIS_HOOK_COMMAND_RE.search(str(handler.get("command", "")))
     )
+
+
+def find_backslash_hook_commands(settings: dict[str, Any]) -> list[tuple[str, str]]:
+    """Return `(event, command)` for Metis handlers whose Windows paths break in Git Bash."""
+    hooks_section = settings.get("hooks")
+    if not isinstance(hooks_section, dict):
+        return []
+    found: list[tuple[str, str]] = []
+    for event_name, entries in hooks_section.items():
+        for entry in entries if isinstance(entries, list) else []:
+            handlers = entry.get("hooks") if isinstance(entry, dict) else None
+            for handler in handlers if isinstance(handlers, list) else []:
+                if not _is_metis_claude_handler(handler):
+                    continue
+                command = str(handler["command"])
+                if normalize_windows_command_path(command) != command:
+                    found.append((str(event_name), command))
+    return found
 
 
 def _strip_metis_claude_handlers(entry: Any) -> tuple[bool, Any]:

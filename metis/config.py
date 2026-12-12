@@ -228,6 +228,7 @@ class VaultConfig:
     vault_name: str = DEFAULT_VAULT_NAME
     language: str = DEFAULT_LANGUAGE
     note_language: str = ""
+    timezone: str = ""
     assistant_name: str = DEFAULT_ASSISTANT_NAME
     paths: VaultPaths = VaultPaths()
     mind_files: MindFiles = MindFiles()
@@ -566,6 +567,7 @@ class VaultConfig:
             "vault_name": self.vault_name,
             "language": self.language,
             "note_language": self.effective_note_language,
+            "timezone": self.timezone,
             "assistant_name": self.assistant_name,
             "paths": {
                 "mind": str(self.mind_dir),
@@ -859,6 +861,7 @@ def build_config_from_raw(vault_root: str | Path, raw: dict[str, Any]) -> VaultC
     note_language = _get_optional_str(vault_tbl, "note_language", "", section="vault")
     if not note_language and "note_language" in retrieval_tbl:
         note_language = _get_optional_str(retrieval_tbl, "note_language", "", section="retrieval")
+    timezone = _get_optional_str(vault_tbl, "timezone", "", section="vault")
     assistant_name = _get_optional_str(
         assistant_tbl, "name", DEFAULT_ASSISTANT_NAME, section="assistant"
     )
@@ -1049,6 +1052,7 @@ def build_config_from_raw(vault_root: str | Path, raw: dict[str, Any]) -> VaultC
         vault_name=vault_name,
         language=language,
         note_language=note_language,
+        timezone=timezone,
         assistant_name=assistant_name,
         paths=paths,
         mind_files=mind_files,
@@ -1149,6 +1153,7 @@ def render_default_config_toml(
             f"name = {_toml_quote(vault_name)}",
             f"language = {_toml_quote(language)}",
             f"# note_language = {_toml_quote(language)}  # optional: primary language of vault notes",
+            '# timezone = "Europe/Istanbul"  # optional: IANA name for daily stream dates (default: system local)',
             "",
             "[assistant]",
             f"name = {_toml_quote(assistant_name)}",

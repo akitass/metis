@@ -29,7 +29,7 @@ from metis.config import (
     load_config,
     render_default_config_toml,
 )
-from metis.distill import collect_review_packet, mark_distilled
+from metis.distill import collect_review_packet, mark_distilled, record_prepared_packet
 from metis.doctor import run_doctor
 from metis.hooks import _has_fresh_checkpoint
 from metis.learn import add_learning, dismiss_learning, list_learnings
@@ -281,6 +281,7 @@ class TestShardCompatibility(_ShardBase):
 
     def test_distill_review_surfaces_late_synced_shard_checkpoints(self) -> None:
         record_checkpoint(self.cfg, summary="Laptop checkpoint", event_id="chk-laptop", now=T0, device_slug="mac")
+        record_prepared_packet(self.cfg, collect_review_packet(self.cfg))
         mark_distilled(self.cfg, now=T0 + timedelta(minutes=20))
         self.assertEqual(collect_review_packet(self.cfg).checkpoints, ())
         # The server recorded this at T0+10m while offline; its shard arrives after the cursor moved.

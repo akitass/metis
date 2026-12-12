@@ -20,6 +20,7 @@ from metis.distill import (
     get_distill_state_path,
     is_protected_distill_target,
     mark_distilled,
+    record_prepared_packet,
     render_distill_prompt,
 )
 from metis.lint import run_lint
@@ -59,6 +60,7 @@ class TestDistill(unittest.TestCase):
                 )
 
                 # Mark distilled -> state file lives strictly outside vault.
+                record_prepared_packet(cfg, b1)
                 res = mark_distilled(cfg)
                 self.assertEqual(res["tracked_files"], 2)
                 state_path = get_distill_state_path(cfg)

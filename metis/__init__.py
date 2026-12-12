@@ -84,6 +84,7 @@ from metis.distill import (
     get_distill_state_path,
     is_protected_distill_target,
     mark_distilled,
+    record_prepared_packet,
     render_distill_prompt,
     render_review_packet,
 )
@@ -262,7 +263,7 @@ from metis.writer import (
     resolve_note_path,
 )
 
-__version__ = "0.10.1"
+__version__ = "0.10.2"
 
 __all__ = [
     "ALLOWED_PROPOSAL_TARGETS",
@@ -455,6 +456,7 @@ __all__ = [
     "read_note",
     "read_wiki_catalog",
     "record_checkpoint",
+    "record_prepared_packet",
     "record_stop_trace",
     "redact_secrets",
     "reject_proposal",

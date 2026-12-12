@@ -706,7 +706,10 @@ class TestHooks(unittest.TestCase):
                 agy[ANTIGRAVITY_HOOK_KEY]["PreInvocation"][0]["command"].startswith(f'"{spaced}" -m metis')
             )
             self.assertTrue(
-                claude["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"].startswith(f'"{spaced}" -m metis')
+                # Claude Code runs hooks in Git Bash on Windows: forward slashes only (#33).
+                claude["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"].startswith(
+                    '"C:/Program Files/Python313/python.exe" -m metis'
+                )
             )
 
             # Multi-token launcher like "py -3" stays unquoted; whitespace-only falls back to default.
@@ -874,7 +877,11 @@ class TestHooks(unittest.TestCase):
 
                 expected_prefix = f'"{fake_pipx_py}" -m metis hook '
                 self.assertTrue(agy[ANTIGRAVITY_HOOK_KEY]["SessionStart"][0]["command"].startswith(expected_prefix))
-                self.assertTrue(claude["hooks"]["SessionStart"][0]["hooks"][0]["command"].startswith(expected_prefix))
+                self.assertTrue(
+                    claude["hooks"]["SessionStart"][0]["hooks"][0]["command"].startswith(
+                        expected_prefix.replace("\\", "/")
+                    )
+                )
                 self.assertTrue(codex["hooks"]["SessionStart"][0]["hooks"][0]["command"].startswith(expected_prefix))
                 self.assertIn(expected_prefix, hermes_skill)
 

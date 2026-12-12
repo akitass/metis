@@ -214,6 +214,22 @@ def format_python_command_for_shell(python_cmd: str | None) -> str:
     return cleaned
 
 
+# `C:\dir` or `\\server\share`; a lone `\` may be a legitimate POSIX escape (`My\ Dir`).
+_WINDOWS_BACKSLASH_PATH_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:\\|(?<![^\s\"'])\\\\[^\\\s]")
+
+
+def normalize_windows_command_path(command: str) -> str:
+    """Return `command` with forward-slash paths when it carries Windows backslash paths.
+
+    Claude Code on Windows runs hook commands in Git Bash, where unquoted backslashes are
+    eaten (`C:\\Py\\python.exe` -> `C:Pypython.exe`). Forward slashes run unchanged under
+    Git Bash, cmd.exe, and PowerShell.
+    """
+    if sys.platform == "win32" or _WINDOWS_BACKSLASH_PATH_RE.search(command):
+        return command.replace("\\", "/")
+    return command
+
+
 def clean_prompt_query(raw: Any) -> str:
     """Return a usable stripped query string or `""` if empty / too short."""
     if not isinstance(raw, str):
@@ -495,6 +511,7 @@ __all__ = [
     "get_adapter",
     "get_adapter_events",
     "install_adapter_config",
+    "normalize_windows_command_path",
     "parse_pre_compact_payload",
     "payload_meta",
     "payload_session_id",

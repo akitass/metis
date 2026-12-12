@@ -18,7 +18,7 @@ import json
 import os
 import re
 import sqlite3
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path, PureWindowsPath
 from typing import Any
@@ -33,6 +33,7 @@ from metis.adapters.claude import (
     CLAUDE_EXPECTED_EVENTS,
     CLAUDE_OPTIONAL_EVENTS,
     _is_metis_claude_entry,
+    find_backslash_hook_commands,
 )
 from metis.adapters.codex import (
     CODEX_ALLOWED_ROOT_KEYS,
@@ -884,6 +885,30 @@ def _audit_claude_hooks(
     )
 
 
+def _audit_claude_backslash_commands(config: VaultConfig) -> tuple[str, ...]:
+    """Flag Metis hook commands with Windows backslash paths (broken under Git Bash)."""
+    issues: list[str] = []
+    claude_dir = config.vault_root.resolve() / ".claude"
+    for name, remedy in (
+        ("settings.json", "Run 'metis upgrade' or 'metis setup --adapter claude' to rewrite them"),
+        # Metis never writes this file inside a vault, so no command can repair it.
+        ("settings.local.json", "Edit the file to use forward slashes ('/') or remove these entries"),
+    ):
+        path = claude_dir / name
+        if not path.is_file():
+            continue
+        parsed, _ = _read_hook_json_readonly(path)
+        found = find_backslash_hook_commands(parsed or {})
+        if found:
+            events = ", ".join(dict.fromkeys(event for event, _ in found))
+            issues.append(
+                f"Claude Code hook command(s) in {path} use Windows backslash paths "
+                f"(event(s): {events}; e.g. {found[0][1]}). Claude Code runs hooks in Git Bash, "
+                f"which strips backslashes, so they fail with 'command not found'. {remedy}."
+            )
+    return tuple(issues)
+
+
 def _audit_codex_hooks(
     config: VaultConfig,
     *,
@@ -1182,6 +1207,9 @@ def _audit_hooks(
 ) -> tuple[dict[str, HookAdapterAudit], list[str]]:
     agy_audit, agy_warnings = _audit_antigravity_hooks(config, probe_python=probe_python)
     claude_audit, claude_warnings = _audit_claude_hooks(config, probe_python=probe_python)
+    backslash_issues = _audit_claude_backslash_commands(config)
+    if backslash_issues:
+        claude_audit = replace(claude_audit, issues=(*claude_audit.issues, *backslash_issues))
     codex_audit, codex_warnings = _audit_codex_hooks(config, probe_python=probe_python)
     hermes_audit, hermes_warnings = _audit_hermes_hooks(config, probe_python=probe_python)
 

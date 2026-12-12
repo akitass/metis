@@ -126,15 +126,17 @@ def _load_distill_state(config: VaultConfig) -> dict[str, Any]:
         "processed_hashes": {},
         "processed_handoff_cards": [],
         "processed_checkpoint_ids": None,
+        "prepared_packet": None,
     }
     if not path.is_file():
         return empty
     try:
         parsed = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return empty
     if not isinstance(parsed, dict):
         return empty
+    prepared = parsed.get("prepared_packet")
     hashes = parsed.get("processed_hashes")
     cards = parsed.get("processed_handoff_cards")
     return {
@@ -150,7 +152,15 @@ def _load_distill_state(config: VaultConfig) -> dict[str, Any]:
             if isinstance(parsed.get("processed_checkpoint_ids"), list)
             else None
         ),
+        # Manifest of the last `distill prepare` packet not yet marked done (v0.10.2+).
+        "prepared_packet": prepared if isinstance(prepared, dict) else None,
     }
+
+
+def _save_distill_state(config: VaultConfig, state: dict[str, Any]) -> Path:
+    path = get_distill_state_path(config)
+    atomic_write_text(path, json.dumps(state, indent=2, ensure_ascii=False) + "\n")
+    return path
 
 
 def _rel_posix(path: Path, root: Path) -> str:
@@ -301,41 +311,130 @@ def collect_distill_bundle(
     )
 
 
+def record_prepared_packet(
+    config: VaultConfig,
+    packet: DistillBundle | ReviewPacket,
+    *,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Store the manifest of an emitted packet so `mark_distilled` marks exactly its sources.
+
+    The manifest replaces any earlier pending one; the processed cursor itself is unchanged.
+    """
+    ts = (now if now is not None else datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+    if isinstance(packet, ReviewPacket):
+        mode = "review"
+        sources = [(item["path"], item["sha256"], item["truncated"]) for item in packet.stream_logs]
+        cards = [item["digest"] for item in packet.handoff_cards]
+        checkpoint_ids = [item["event_id"] for item in packet.checkpoints]
+    else:
+        mode = "distill"
+        sources = [(item.path, item.sha256, item.truncated) for item in packet.items]
+        cards = []
+        checkpoint_ids = []
+    manifest: dict[str, Any] = {
+        "mode": mode,
+        "prepared_at": ts,
+        "sources": {rel: digest for rel, digest, _ in sources},
+        "truncated_sources": [rel for rel, _, was_cut in sources if was_cut],
+        "handoff_cards": cards,
+        "checkpoint_ids": checkpoint_ids,
+    }
+    state = _load_distill_state(config)
+    state["prepared_packet"] = manifest
+    _save_distill_state(config, state)
+    return manifest
+
+
+def _manifest_strings(manifest: dict[str, Any], key: str) -> list[str]:
+    raw = manifest.get(key)
+    return [item for item in raw if isinstance(item, str)] if isinstance(raw, list) else []
+
+
 def mark_distilled(
     config: VaultConfig,
     *,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Record current SHA-256 watermarks of public `inbox` and `stream` notes outside the vault."""
-    guard = PrivacyGuard(config)
+    """Mark exactly the sources of the last prepared packet as processed (state outside the vault).
+
+    Hashes come from the manifest, not from disk, so a source edited after `prepare` stays
+    pending. Without a pending manifest nothing changes and the result has `marked: False`.
+    """
     # Lazy import: `checkpoints -> tasks -> writer -> distill` would otherwise form a cycle.
-    from metis.checkpoints import iter_public_checkpoints
+    from metis.checkpoints import _parse_iso_timestamp, iter_public_checkpoints
 
-    sources = _scan_public_sources(config, guard)
-    hashes = {rel: digest for _, rel, digest, _ in sources}
-    ts = (now if now is not None else datetime.now(timezone.utc)).isoformat()
+    state = _load_distill_state(config)
+    manifest = state["prepared_packet"]
+    if manifest is None:
+        return {
+            "marked": False,
+            "state_path": str(get_distill_state_path(config)),
+            "last_distilled_at": state["last_distilled_at"],
+            "tracked_files": len(state["processed_hashes"]),
+        }
 
-    payload = {
-        "last_distilled_at": ts,
-        "processed_hashes": hashes,
-        "processed_handoff_cards": sorted(
-            {_handoff_card_digest(card) for card in _load_public_handoff_cards(config, guard)}
-        ),
-        # Event ids (not a time cursor) so checkpoints from a device shard that syncs late still surface.
-        "processed_checkpoint_ids": sorted(
-            {rec.event_id for rec in iter_public_checkpoints(config, guard=guard)}
-        ),
+    guard = PrivacyGuard(config)
+    raw_sources = manifest.get("sources")
+    prepared_hashes = {
+        rel: digest
+        for rel, digest in (raw_sources.items() if isinstance(raw_sources, dict) else ())
+        if isinstance(digest, str)
     }
-    state_path = get_distill_state_path(config)
-    state_path.parent.mkdir(parents=True, exist_ok=True)
-    state_path.write_text(
-        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
+    prepared_cards = _manifest_strings(manifest, "handoff_cards")
+    prepared_cp_ids = _manifest_strings(manifest, "checkpoint_ids")
+
+    # Keep only currently public files, so moved, deleted, or newly private notes are not tracked.
+    current_hashes = {rel: digest for _, rel, digest, _ in _scan_public_sources(config, guard)}
+    hashes = {
+        rel: digest
+        for rel, digest in {**state["processed_hashes"], **prepared_hashes}.items()
+        if rel in current_hashes
+    }
+    changed = sorted(
+        rel for rel, digest in prepared_hashes.items() if current_hashes.get(rel, digest) != digest
+    )
+    current_cards = {_handoff_card_digest(card) for card in _load_public_handoff_cards(config, guard)}
+
+    processed_cp_ids = state["processed_checkpoint_ids"]
+    if processed_cp_ids is None:
+        # Pre-v0.9.0 cursor: turn its time cursor into ids before `last_distilled_at` moves,
+        # otherwise checkpoints that were never in a packet would count as processed.
+        last_raw = state["last_distilled_at"]
+        cursor_dt = _parse_iso_timestamp(last_raw) if isinstance(last_raw, str) else None
+        processed_cp_ids = []
+        if cursor_dt is not None:
+            for rec in iter_public_checkpoints(config, guard=guard):
+                rec_dt = _parse_iso_timestamp(rec.timestamp)
+                if rec_dt is None or rec_dt <= cursor_dt:
+                    processed_cp_ids.append(rec.event_id)
+
+    ts = (now if now is not None else datetime.now(timezone.utc)).isoformat()
+    state_path = _save_distill_state(
+        config,
+        {
+            "last_distilled_at": ts,
+            "processed_hashes": hashes,
+            "processed_handoff_cards": sorted(
+                {*state["processed_handoff_cards"], *prepared_cards} & current_cards
+            ),
+            # Event ids (not a time cursor) so checkpoints from a device shard that syncs late still surface.
+            "processed_checkpoint_ids": sorted({*processed_cp_ids, *prepared_cp_ids}),
+            "prepared_packet": None,
+        },
     )
     return {
+        "marked": True,
         "state_path": str(state_path),
         "last_distilled_at": ts,
         "tracked_files": len(hashes),
+        "mode": manifest.get("mode"),
+        "prepared_at": manifest.get("prepared_at"),
+        "marked_files": sorted(prepared_hashes),
+        "marked_handoff_cards": len(prepared_cards),
+        "marked_checkpoints": len(prepared_cp_ids),
+        "changed_since_prepare": changed,
+        "truncated_sources": _manifest_strings(manifest, "truncated_sources"),
     }
 
 
@@ -537,7 +636,8 @@ def render_distill_prompt(bundle: DistillBundle, config: VaultConfig) -> str:
         f"- Never permanently delete user notes; move processed inbox items to `{archive_rel}/`.",
         write_boundary_line,
         "- **Privacy boundary:** Never read, reference, or copy anything from private paths or `visibility: private` notes.",
-        "- After distilling, run `metis distill mark-done`, `metis index`, and `metis doctor`.",
+        "- After distilling, run `metis distill mark-done` (marks only the sources in this packet), "
+        "`metis index`, and `metis doctor`.",
         "",
         "## Queue Summary",
         f"- Pending sources: {bundle.inbox_count} inbox, {bundle.stream_count} stream "
@@ -833,7 +933,7 @@ def _build_review_instructions(config: VaultConfig, learning_ids: list[str]) -> 
         "list each conflict with both versions and ask the user which is correct; never resolve silently.",
         "(d) After the approved changes are written, dismiss each processed learning with "
         f'`metis learn dismiss <id> --reason "..."`, then advance the cursor with '
-        f"`metis distill mark-done`.{dismiss_hint}",
+        f"`metis distill mark-done` (it marks only the sources in this packet).{dismiss_hint}",
     )
 
 
@@ -883,6 +983,7 @@ def collect_review_packet(
         if safe_body is None or safe_heading is None:
             continue
         record = {
+            "digest": _handoff_card_digest(card),
             "heading": safe_heading,
             "timestamp": card.timestamp,
             "label": card.label,
@@ -1092,7 +1193,8 @@ def render_review_packet(packet: ReviewPacket, config: VaultConfig) -> str:
     if packet.stream_logs or packet.omitted.get("stream_logs"):
         lines.extend(["", f"### Stream Logs (`{stream_rel}/`)"])
         lines.extend(
-            f"#### `{item['path']}`\n{_demote_embedded_headings(item['content']) or '_(empty)_'}"
+            f"#### `{item['path']}`{' [truncated]' if item.get('truncated') else ''}\n"
+            f"{_demote_embedded_headings(item['content']) or '_(empty)_'}"
             for item in packet.stream_logs
         )
         lines.extend(_omitted_note("stream_logs"))
