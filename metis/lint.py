@@ -6,7 +6,8 @@ resolves all paths from `config.toml`, and strictly honors `PrivacyGuard`.
 Checks performed:
 1. Unprocessed notes waiting in the configured `inbox` directory.
 2. Pending user-approval proposals in the configured `mind.proposals` file.
-3. Broken `[[wikilink]]` references across public vault Markdown notes.
+3. Broken `[[wikilink]]` references across public vault Markdown notes
+   (informational in append-only history: `paths.stream` and `compact.archive_dir`).
 4. Sync drift between public pages in `wiki` and the `wiki/index.md` catalog.
 """
 
@@ -40,6 +41,14 @@ class BrokenLink:
     target: str
     raw: str
     line: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "source": self.source,
+            "target": self.target,
+            "raw": self.raw,
+            "line": self.line,
+        }
 
 
 @dataclass(frozen=True)
@@ -78,6 +87,8 @@ class LintReport:
             wiki_page_count=0,
         )
     )
+    # Broken links in append-only history; informational, never a health issue.
+    historical_broken_links: tuple[BrokenLink, ...] = ()
 
     @property
     def inbox_count(self) -> int:
@@ -110,14 +121,9 @@ class LintReport:
                 "count": self.proposals_count,
                 "items": list(self.proposals_pending),
             },
-            "broken_links": [
-                {
-                    "source": item.source,
-                    "target": item.target,
-                    "raw": item.raw,
-                    "line": item.line,
-                }
-                for item in self.broken_links
+            "broken_links": [item.to_dict() for item in self.broken_links],
+            "historical_broken_links": [
+                item.to_dict() for item in self.historical_broken_links
             ],
             "wiki_index": {
                 "disabled": self.wiki_index.disabled,
@@ -283,6 +289,27 @@ def _check_broken_links(
     return tuple(broken)
 
 
+def _split_historical_links(
+    config: VaultConfig,
+    links: tuple[BrokenLink, ...],
+) -> tuple[tuple[BrokenLink, ...], tuple[BrokenLink, ...]]:
+    """Split links into (live, historical) by whether their source is append-only history.
+
+    Daily logs and compacted archives are never rewritten, so a link there goes stale
+    as soon as its target note is removed and cannot be repaired by the user.
+    """
+    root = config.vault_root.resolve()
+    history_dirs = (config.stream_dir.resolve(), config.compact_archive_dir.resolve())
+
+    live: list[BrokenLink] = []
+    historical: list[BrokenLink] = []
+    for link in links:
+        source = root / link.source
+        is_history = any(source.is_relative_to(folder) for folder in history_dirs)
+        (historical if is_history else live).append(link)
+    return tuple(live), tuple(historical)
+
+
 def _extract_index_targets(index_text: str) -> list[str]:
     """Extract wikilink and relative Markdown link targets from `wiki/index.md`."""
     fm = parse_frontmatter(index_text)
@@ -430,7 +457,9 @@ def run_lint(config: VaultConfig) -> LintReport:
         else ()
     )
     proposals = _count_pending_proposals(guard)
-    broken = _check_broken_links(guard, public_md_files)
+    broken, historical_broken = _split_historical_links(
+        config, _check_broken_links(guard, public_md_files)
+    )
     wiki_index = _check_wiki_index(guard)
 
     return LintReport(
@@ -439,6 +468,7 @@ def run_lint(config: VaultConfig) -> LintReport:
         inbox_pending=inbox_files,
         proposals_pending=proposals,
         broken_links=broken,
+        historical_broken_links=historical_broken,
         wiki_index=wiki_index,
     )
 
@@ -462,6 +492,11 @@ def format_lint_report(report: LintReport) -> str:
     lines.append(f"Broken wikilinks: {len(report.broken_links)}")
     for link in report.broken_links:
         lines.append(f"  - {link.source}:{link.line} -> {link.raw}")
+    if report.historical_broken_links:
+        lines.append(
+            f"Broken wikilinks in history: {len(report.historical_broken_links)} "
+            "(informational; append-only logs and archives)"
+        )
 
     wi = report.wiki_index
     if wi.disabled:

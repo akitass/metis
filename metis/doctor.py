@@ -1841,6 +1841,11 @@ def format_doctor_report(report: DoctorReport) -> str:
     lines.append(f"   - broken wikilinks: {len(lr.broken_links)}")
     for link in lr.broken_links:
         lines.append(f"     * {link.source}:{link.line} -> {link.raw}")
+    if lr.historical_broken_links:
+        lines.append(
+            f"   - broken wikilinks in history: {len(lr.historical_broken_links)} "
+            "(informational; append-only logs and archives)"
+        )
     wi = lr.wiki_index
     if wi.disabled:
         lines.append("   - wiki index: disabled")

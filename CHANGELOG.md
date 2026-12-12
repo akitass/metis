@@ -2,6 +2,14 @@
 
 All notable changes to Metis are documented in this file.
 
+## [0.10.4] - 2026-12-12
+
+### Fixed
+- **Removed notes no longer leave permanent health errors (#39):** broken `[[wikilinks]]` inside append-only history (`paths.stream` and `compact.archive_dir`) are now informational. `metis lint` and `metis doctor` show their count but stay `[OK]`, and `--strict` no longer fails because of them. Before, removing a note that an old daily log mentioned made `metis doctor --strict` fail for good, because history is never rewritten. Broken links in every other public note are still errors.
+
+### Changed
+- `metis lint --json` and `metis doctor --json` add `historical_broken_links`. `broken_links` now lists only links outside history.
+
 ## [0.10.3] - 2026-12-12
 
 ### Fixed

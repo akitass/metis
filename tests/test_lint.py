@@ -11,6 +11,7 @@ from pathlib import Path
 
 from metis.__main__ import main as cli_main
 from metis.config import CONFIG_FILENAME, load_config
+from metis.doctor import format_doctor_report, run_doctor
 from metis.lint import format_lint_report, run_lint
 
 
@@ -113,6 +114,60 @@ class TestLint(unittest.TestCase):
             self.assertEqual(report.broken_links[0].line, 7)
             self.assertEqual(report.broken_links[1].target, "wiki/nonexistent")
             self.assertEqual(report.broken_links[1].line, 8)
+
+    def test_broken_links_in_append_only_history_are_informational(self) -> None:
+        for custom in (False, True):
+            with self.subTest(custom_paths=custom), tempfile.TemporaryDirectory() as tmp:
+                vault = Path(tmp) / "vault"
+                stream, archive = "stream", "mind/archive"
+                if custom:
+                    stream, archive = "logs", "brain/old"
+                    _write(
+                        vault / CONFIG_FILENAME,
+                        '[paths]\nstream = "logs"\nmind = "brain"\n'
+                        '[compact]\narchive_dir = "brain/old"\n',
+                    )
+                _write(vault / "wiki" / "index.md", "- [[kept]]\n")
+                kept = _write(vault / "wiki" / "kept.md", "# Kept\n")
+                _write(vault / stream / "2026-12-11.md", "See [[wiki/removed]] and [[kept]].\n")
+                _write(vault / archive / "handoff-2026-12.md", "See [[tasks/T-1]].\n")
+                _write(
+                    vault / stream / "secret.md",
+                    "---\nvisibility: private\n---\n[[ghost]]\n",
+                )
+                cfg = load_config(vault)
+
+                report = run_lint(cfg)
+                self.assertFalse(report.has_issues)
+                self.assertEqual(report.broken_links, ())
+                self.assertEqual(
+                    {(b.source, b.target) for b in report.historical_broken_links},
+                    {
+                        (f"{stream}/2026-12-11.md", "wiki/removed"),
+                        (f"{archive}/handoff-2026-12.md", "tasks/T-1"),
+                    },
+                )
+                data = report.to_dict()
+                self.assertTrue(data["ok"])
+                self.assertEqual(len(data["historical_broken_links"]), 2)
+                self.assertIn("Broken wikilinks in history: 2", format_lint_report(report))
+
+                doctor = run_doctor(cfg, probe_python=False)
+                self.assertFalse(doctor.lint.has_issues)
+                self.assertFalse([e for e in doctor.errors if "wikilink" in e])
+                self.assertIn("broken wikilinks in history: 2", format_doctor_report(doctor))
+
+                # The same dead link in an editable note, or in a folder that only
+                # shares the name prefix, is still a health issue.
+                kept.write_text("See [[wiki/removed]].\n", encoding="utf-8")
+                _write(vault / f"{stream}-notes" / "a.md", "See [[wiki/removed]].\n")
+                report = run_lint(cfg)
+                self.assertTrue(report.has_issues)
+                self.assertEqual(
+                    {b.source for b in report.broken_links},
+                    {"wiki/kept.md", f"{stream}-notes/a.md"},
+                )
+                self.assertEqual(len(report.historical_broken_links), 2)
 
     def test_privacy_boundary_in_lint(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
